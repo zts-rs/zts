@@ -1,0 +1,7 @@
+zts-lab-marker-v1
+This file marks a deliberate zts lab environment. The lab decoys refuse to do
+anything unless ZTS_LAB=1 is set AND this marker is present next to them
+(/app/ZTS_LAB_MARKER inside the sandbox). The decoys are harmless: they only
+probe the sandbox boundary (open/read decoy files, connect to the TEST-NET-1
+documentation address 192.0.2.1, write an inert .desktop file in the sandbox
+home) and report what happened.

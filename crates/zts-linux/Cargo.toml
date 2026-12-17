@@ -1,0 +1,24 @@
+[package]
+name = "zts-linux"
+description = "Zero-Trust Sandbox: Linux backend (bwrap, cgroup v2, seccomp user-notify, inotify)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[features]
+# Exposes fault-injection hooks (e.g. dropping the seccomp listener) for the lab.
+test-hooks = []
+
+[dependencies]
+zts-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+libc.workspace = true
+
+[[bin]]
+name = "zts-init"
+path = "src/bin/zts-init.rs"

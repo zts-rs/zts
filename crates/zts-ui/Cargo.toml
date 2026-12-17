@@ -1,0 +1,15 @@
+[package]
+name = "zts-ui"
+description = "Command and view model for the zts desktop app"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+zts-core.workspace = true

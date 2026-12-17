@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=zts
+Comment=Run apps with sandbox protection
+Exec=zts-ui
+TryExec=zts-ui
+Icon=zts
+Terminal=false
+Categories=System;Security;

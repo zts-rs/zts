@@ -1,0 +1,35 @@
+[package]
+name = "zts-desktop"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+license = "MIT OR Apache-2.0"
+description = "Tauri desktop launcher for zts"
+repository = "https://github.com/abdallahraw/zts"
+homepage = "https://abdallahraw.github.io/zts/"
+publish = false
+build = "build.rs"
+
+[[bin]]
+name = "zts-ui"
+path = "src/main.rs"
+
+[dependencies]
+tauri = "2"
+tauri-plugin-dialog = "2"
+zts-ui = { path = ".." }
+zts-core = { path = "../../zts-core" }
+
+[build-dependencies]
+tauri-build = "2"
+
+[features]
+custom-protocol = ["tauri/custom-protocol"]
+
+# Cargo resolves optional dependencies even when disabled. Keeping the
+# adapter in its own workspace lets the parent workspace resolve offline.
+[workspace]
+
+[profile.release]
+lto = "thin"
+strip = true

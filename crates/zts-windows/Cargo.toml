@@ -1,0 +1,46 @@
+[package]
+name = "zts-windows"
+description = "Zero-Trust Sandbox: Windows backend (Sandboxie-Plus boxes, job objects, ETW)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+zts-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+# The real Win32 code is compiled on Windows. On other hosts it can still be
+# type-checked with: RUSTFLAGS="--cfg zts_win_typecheck" cargo check -p zts-windows
+[target.'cfg(any(windows, zts_win_typecheck))'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Security_WinTrust",
+    "Win32_Security_Cryptography",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Diagnostics_Etw",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_EventLog",
+    "Win32_System_JobObjects",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Pipes",
+    "Win32_System_Registry",
+    "Win32_System_Services",
+    "Win32_System_Threading",
+    "Win32_System_Time",
+    "Win32_System_SystemInformation",
+    "Win32_System_WindowsProgramming",
+    "Win32_System_Environment",
+    "Win32_System_Ioctl",
+    "Win32_System_IO",
+    "Win32_UI_Shell",
+] }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(zts_win_typecheck)"] }

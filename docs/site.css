@@ -1,0 +1,161 @@
+/* Shared layout, UI controls and accessible defaults */
+:root {
+  color-scheme: dark;
+  --sans: "Inter Variable", Inter, system-ui, sans-serif;
+  --mono: "JetBrainsMono Nerd Font Mono", "Adwaita Mono", Consolas, monospace;
+  --max: 1160px;
+  --gutter: clamp(20px,5vw,88px);
+}
+* {box-sizing:border-box}
+html {scroll-padding-top:24px}
+body {margin:0; background:var(--bg); color:var(--ink); font:400 16px/1.65 var(--sans); -webkit-font-smoothing:antialiased}
+button,a {font:inherit; color:inherit; touch-action:manipulation}
+button {background:none; border:0; padding:0; cursor:pointer}
+a {text-decoration:none}
+a,button {transition:background-color .18s,color .18s,box-shadow .18s,transform .18s}
+a:hover {color:var(--accent)}
+:focus-visible {outline:3px solid var(--accent); outline-offset:4px}
+::selection {color:var(--bg); background:var(--accent)}
+[hidden] {display:none!important}
+.skip,.sr {position:absolute; width:1px; height:1px; overflow:hidden; clip-path:inset(50%); white-space:nowrap}
+.skip:focus {clip-path:none; width:auto; height:auto; padding:12px; background:var(--bg); z-index:5; left:12px; top:10px}
+.symbols {position:absolute}
+.icon {display:inline-block; width:1.25em; height:1.25em; flex:none; stroke:currentColor; fill:none; stroke-width:1.75; stroke-linecap:round; stroke-linejoin:round; vertical-align:middle}
+.github,.windows,.linux,.play {fill:currentColor; stroke:none; fill-rule:evenodd}
+.linux {stroke:currentColor; stroke-width:.7}
+.logo {stroke-width:1.9; color:var(--accent)}
+.arrow {width:1.05em; height:1.05em}
+.wrap {width:min(var(--max),100% - 2 * var(--gutter)); margin-inline:auto}
+h1,h2,h3,p,ul,ol {margin:0}
+h1,h2,h3 {line-height:1.12; text-wrap:balance}
+h1 {font-weight:650; letter-spacing:-.058em}
+h2 {font-size:clamp(32px,4vw,50px); font-weight:600; letter-spacing:-.045em; margin-bottom:40px}
+h3 {font-size:21px; font-weight:600; letter-spacing:-.026em; margin-bottom:12px; line-height:1.3}
+p,td,li {color:var(--muted)}
+strong,b,th {color:var(--ink); font-weight:600}
+code,samp {font-family:var(--mono); font-size:.9em; color:var(--ink); overflow-wrap:anywhere}
+.navbar,.brand,.navbar nav,.repo,.actions,.btn,.badges,.badges li,.kicker,.titlebar,.release,footer .wrap,footer nav {display:flex; align-items:center}
+.navbar {justify-content:space-between; min-height:84px; gap:24px}
+.brand {gap:9px; font-size:32px; font-weight:720; line-height:1; letter-spacing:-.075em}
+.brand .logo {width:33px; height:36px}
+.navbar nav {gap:clamp(22px,3vw,46px); color:var(--muted); font-size:14px; font-weight:500}
+nav a {padding:10px 0}
+.repo {font-size:14px; gap:9px; font-weight:550; padding:8px 15px; border:1px solid var(--rim); border-radius:var(--button)}
+.repo .arrow {color:var(--muted)}
+.pitch p {font-size:clamp(17px,1.45vw,21px); line-height:1.58; letter-spacing:-.015em; margin-top:22px; text-wrap:pretty}
+.actions {gap:12px; flex-wrap:wrap; margin-top:32px}
+.btn,.release {padding:0 21px; min-height:52px; border-radius:var(--button); border:1px solid transparent; justify-content:center; gap:10px; font-size:15px; line-height:1.3; font-weight:600; letter-spacing:-.015em}
+.btn .icon {width:20px; height:20px}
+.primary,.release {background:var(--cta,var(--accent)); color:var(--dark)}
+.secondary,.source {background:var(--panel); border-color:var(--rim)}
+.btn:hover,.release:hover {transform:translateY(-2px); color:var(--ink); background:var(--hover); box-shadow:0 0 0 1px var(--accent)}
+.primary:hover,.release:hover {background:white; color:var(--dark)}
+.badges {flex-wrap:wrap; gap:12px 20px; list-style:none; padding:0; font-size:13px; margin-top:25px; font-weight:500}
+.badges li {display:flex; gap:7px; color:var(--muted); line-height:1.4}
+.kicker {gap:10px; font:500 14px/1.5 var(--mono); margin-bottom:24px}
+.titlebar {padding:0 1.4em; height:3.6em; gap:.6em; font-size:.87em; border-bottom:1px solid var(--rim); color:var(--muted)}
+.titlebar b {font-size:1.27em; letter-spacing:-.045em}
+.titlebar span {margin-left:.4em; padding-left:1em; border-left:1px solid var(--rim); line-height:1.2}
+.titlebar .logo {width:1.55em; height:1.55em}
+.controls {margin-left:auto; color:var(--muted); line-height:1}
+.showcase {position:relative; overflow:hidden; user-select:none; max-width:100%; text-align:left}
+em {display:inline-block; width:.62em; height:.62em; background:var(--green); border-radius:50%; box-shadow:0 0 10px color-mix(in srgb,var(--green) 48%,transparent)}
+.block {padding-block:88px; border-top:1px solid var(--rim)}
+.steps,.layers,.bounds {display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:20px; list-style:none; padding:0}
+.steps li h3 {color:var(--ink)}
+.stepnum {display:flex; align-items:center; gap:16px; color:var(--accent); margin-bottom:24px; font:500 16px var(--mono)}
+.stepnum .icon,.layers article>.icon {width:30px; height:30px; color:var(--accent)}
+.layers article,.bounds>div {padding:30px; border-radius:var(--radius); background:var(--panel); border:1px solid var(--rim)}
+.layers article>.icon {margin-bottom:25px}
+.layers p,.steps p,.bounds li {font-size:15px; line-height:1.7}
+table {width:100%; table-layout:fixed; text-align:left; border-spacing:0; font-size:15px; border:1px solid var(--rim); border-radius:var(--radius); overflow:hidden}
+th,td {padding:22px 26px; border-bottom:1px solid var(--rim); vertical-align:top; overflow-wrap:anywhere}
+th:first-child {width:19%}
+thead {background:var(--panel)}
+thead .icon {margin-right:10px; color:var(--accent)}
+tbody tr:last-child>* {border:0}
+.bounds {grid-template-columns:1fr 1fr}
+.bounds .icon,aside>.icon {color:var(--accent); margin-right:12px}
+.bounds div+div .icon {color:var(--warning)}
+.bounds ul,.instructions ol {padding-left:1.25em}
+.bounds li+li,.instructions li+li {margin-top:12px}
+li::marker {color:var(--accent)}
+aside {margin-top:20px; padding:24px 30px; border:1px solid color-mix(in srgb,var(--accent) 40%,transparent); background:color-mix(in srgb,var(--accent) 7%,var(--bg)); border-radius:var(--radius); display:flex; align-items:flex-start; gap:4px}
+aside strong {color:var(--accent); font-size:17px}
+aside p {margin-top:4px; color:var(--ink)}
+aside>.icon {width:24px; height:24px; margin-top:3px}
+.note {font-size:14px; margin-top:22px}
+.note a,li a {text-decoration:underline; text-underline-offset:3px; color:var(--accent)}
+.tablist {display:flex; gap:4px; border-bottom:1px solid var(--rim); margin-bottom:32px}
+.tablist button {display:flex; gap:10px; align-items:center; justify-content:center; color:var(--muted); font-weight:550; padding:12px 20px; border-bottom:2px solid transparent}
+.tablist [aria-selected=true] {color:var(--accent); border-color:var(--accent)}
+.tablist button:hover,.command button:hover {background:var(--hover)}
+[role=tabpanel] {display:grid; grid-template-columns:1fr 1.1fr; gap:5%; align-items:start}
+.instructions {font-size:15px}
+.instructions li {padding-left:6px}
+.release {display:inline-flex; margin-top:24px; min-height:46px}
+div.terminal,.console {background:var(--dark); border:1px solid var(--rim); border-radius:var(--radius); font-size:15px; overflow:hidden}
+.terminal>div:first-child,.console>div {background:var(--panel); display:flex; gap:10px; align-items:center; padding:13px 20px; color:var(--muted); font:500 14px var(--mono)}
+.command {display:flex; align-items:center; gap:8px; justify-content:space-between; padding:10px 14px 10px 20px; border-top:1px solid var(--rim)}
+.command button {min-width:78px; min-height:40px; display:flex; align-items:center; gap:6px; color:var(--accent); font-size:13px; justify-content:center; border-radius:var(--button)}
+#feedback {min-height:1.65em; color:var(--accent); font-size:14px}
+footer {border-top:1px solid var(--rim)}
+footer .wrap {padding-block:34px; gap:22px; color:var(--muted); font-size:14px; flex-wrap:wrap}
+footer .brand {color:var(--ink); font-size:26px}
+footer nav {gap:22px; flex-wrap:wrap; margin-left:auto}
+@media (max-width:1000px) {
+  .layers {grid-template-columns:repeat(2,minmax(0,1fr))}
+  .navbar nav {gap:18px}
+  .bounds>div,.layers article {padding:24px}
+  th,td {padding:18px}
+  [role=tabpanel] {gap:24px}
+}
+@media (max-width:800px) {
+  .navbar {flex-wrap:wrap; padding-block:18px 4px; gap:10px}
+  .navbar nav {order:3; width:100%; justify-content:space-between; font-size:14px}
+  .brand {font-size:28px}
+  .brand .logo {width:29px; height:32px}
+  .repo {padding:6px 10px}
+  .block {padding-block:60px}
+  h2 {margin-bottom:30px}
+  .steps,.bounds,[role=tabpanel] {grid-template-columns:1fr}
+  .stepnum {margin-bottom:14px}
+  th:first-child {width:24%}
+  th,td {padding:14px}
+  footer nav {margin:0; width:100%; gap:18px}
+}
+@media (max-width:600px) {
+  .navbar nav {gap:4px; font-size:clamp(11px,3.25vw,14px)}
+  .layers {grid-template-columns:1fr}
+  .actions {flex-direction:column; align-items:stretch; gap:10px}
+  .btn {min-height:48px; font-size:15px}
+  .badges {display:grid; grid-template-columns:auto auto; gap:12px 20px; justify-content:center; font-size:12px}
+  .pitch p br {display:none}
+  .pitch p {margin-top:18px; font-size:16px}
+  .layers article,.bounds>div,aside {padding:20px}
+  .layers article>.icon {margin-bottom:16px}
+  table,tbody,tr,th,td {display:block}
+  thead {position:absolute; clip-path:inset(50%); width:1px; height:1px; overflow:hidden}
+  tbody th:first-child {background:var(--panel); width:100%; border-top:1px solid var(--rim)}
+  tbody tr:first-child th {border-top:0}
+  tbody td {border:0; font-size:14px; padding:14px 16px}
+  td+td {padding-top:0}
+  td::before {display:block; color:var(--accent); font-weight:600; content:"Linux"}
+  td+td::before {content:"Windows"}
+  .tablist button {flex:1; font-size:14px; padding:12px}
+  .command {padding:8px 6px 8px 14px; font-size:14px}
+  .command button {min-width:72px}
+  footer .wrap,footer nav {gap:12px; font-size:13px}
+}
+@media (max-width:365px) {
+  .badges {gap:10px 12px; font:500 11px var(--sans)}
+  .badges li {gap:5px}
+}
+@media (prefers-reduced-motion:no-preference) {
+  html {scroll-behavior:smooth}
+  .showcase {animation:appear .55s ease-out both}
+  @keyframes appear {from {opacity:0; transform:translateY(9px)}}
+}
+@media (prefers-reduced-motion:reduce) {
+  * {transition:none!important}
+}

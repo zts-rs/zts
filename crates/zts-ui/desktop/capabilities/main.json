@@ -1,0 +1,6 @@
+{
+  "identifier": "main-window",
+  "description": "Open a local file picker and receive app events.",
+  "windows": ["main"],
+  "permissions": ["core:event:allow-listen", "core:event:allow-unlisten", "dialog:allow-open"]
+}

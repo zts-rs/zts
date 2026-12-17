@@ -1,0 +1,136 @@
+//! `zts-init`: first program inside the sandbox.
+//!
+//! `zts-init --ctl <socket> -- <program> [args…]`
+//!
+//! 1. connect to the supervisor's control socket (before any filter exists),
+//! 2. install the seccomp user-notify filter and send the listener fd
+//!    (or an error code if the kernel refused),
+//! 3. wait for "go"; anything else → exit without running the program,
+//! 4. close the socket and the listener (CLOEXEC as well), exec the program.
+//!    For Wine, stay alive to flush its registry before the namespace exits.
+//!
+//! The program can therefore never run unmonitored unless the supervisor
+//! explicitly allowed it (lab test hook), and it never holds the listener.
+
+#[cfg(target_os = "linux")]
+fn shutdown_wine(wineserver: &std::ffi::OsStr) -> std::io::Result<()> {
+    use std::io;
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    // SIGINT gives wineserver a chance to save the registry. An unqualified
+    // `-k` can escalate to SIGKILL before the save finishes.
+    for arg in ["-k2", "-w"] {
+        let mut helper = Command::new(wineserver)
+            .arg(arg)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?;
+        loop {
+            if let Some(status) = helper.try_wait()? {
+                if arg == "-w" && !status.success() {
+                    return Err(io::Error::other(format!("wineserver wait returned {status}")));
+                }
+                break;
+            }
+            if Instant::now() >= deadline {
+                let _ = helper.kill();
+                // The outer supervisor will kill the whole cgroup.
+                return Err(io::Error::new(io::ErrorKind::TimedOut, "wineserver shutdown timed out"));
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn main() {
+    use std::ffi::OsString;
+    use std::io::{Read, Write};
+    use std::os::fd::AsRawFd;
+    use std::os::unix::net::UnixStream;
+    use std::os::unix::process::{CommandExt, ExitStatusExt};
+    use std::time::Duration;
+    use zts_linux::fdpass::{send_with_fd, MSG_ERROR, MSG_NOTIFY_FD, REPLY_GO};
+    use zts_linux::seccomp::install_notify_filter;
+
+    fn fail(msg: impl std::fmt::Display) -> ! {
+        eprintln!("zts-init: {msg}");
+        std::process::exit(125);
+    }
+
+    let args: Vec<OsString> = std::env::args_os().skip(1).collect();
+    let (ctl, wineserver, cmd) = match args.as_slice() {
+        [flag, ctl, dd, cmd @ ..] if flag == "--ctl" && dd == "--" && !cmd.is_empty() => (ctl, None, cmd),
+        [flag, ctl, wine_flag, server, dd, cmd @ ..]
+            if flag == "--ctl" && wine_flag == "--wineserver" && dd == "--" && !cmd.is_empty() =>
+        {
+            (ctl, Some(server), cmd)
+        }
+        _ => fail("usage: zts-init --ctl <socket> [--wineserver <path>] -- <program> [args…]"),
+    };
+
+    let mut sock = UnixStream::connect(ctl).unwrap_or_else(|e| fail(format!("connect {}: {e}", ctl.to_string_lossy())));
+    let _ = sock.set_read_timeout(Some(Duration::from_secs(30)));
+
+    match install_notify_filter() {
+        Ok(listener) => {
+            if let Err(e) = send_with_fd(&sock, &[MSG_NOTIFY_FD], listener.as_raw_fd()) {
+                fail(format!("sending listener: {e}"));
+            }
+            // Our copy must be gone before exec: whoever holds the listener could answer its own notifications.
+            drop(listener);
+        }
+        Err(e) => {
+            let errno = e.raw_os_error().unwrap_or(libc::ENOSYS);
+            let mut msg = vec![MSG_ERROR];
+            msg.extend_from_slice(&errno.to_ne_bytes());
+            if let Err(e) = sock.write_all(&msg) {
+                fail(format!("reporting seccomp failure: {e}"));
+            }
+        }
+    }
+
+    let mut reply = [0u8; 1];
+    if let Err(e) = sock.read_exact(&mut reply) {
+        fail(format!("no reply from supervisor ({e}); not starting the program"));
+    }
+    if reply[0] != REPLY_GO {
+        fail("supervisor refused the launch; not starting the program");
+    }
+    drop(sock);
+
+    let mut target = std::process::Command::new(&cmd[0]);
+    target.args(&cmd[1..]);
+    if let Some(server) = wineserver {
+        let status = target.status().unwrap_or_else(|e| fail(format!("starting Wine: {e}")));
+        // Both helpers stay in the same monitored, killable sandbox as Wine.
+        // Policy kills and explicit kills still act on the cgroup immediately.
+        if status.success() {
+            if let Err(e) = shutdown_wine(server) {
+                eprintln!("zts-init: Wine registry shutdown: {e}");
+            }
+        }
+        if let Some(signal) = status.signal() {
+            // SAFETY: restore the default disposition before re-raising the
+            // signal, so the launcher sees the target's termination status.
+            unsafe {
+                libc::signal(signal, libc::SIG_DFL);
+                libc::raise(signal);
+            }
+            std::process::exit(128 + signal);
+        }
+        std::process::exit(status.code().unwrap_or(125));
+    }
+    let err = target.exec();
+    fail(format!("exec {}: {err}", cmd[0].to_string_lossy()));
+}
+
+#[cfg(not(target_os = "linux"))]
+fn main() {
+    eprintln!("zts-init only runs on Linux");
+    std::process::exit(69);
+}

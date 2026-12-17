@@ -1,0 +1,112 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>zts</title>
+  <link rel="icon" href="zts.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="styles.css">
+  <script src="app.js" defer></script>
+</head>
+<body>
+  <header class="bar">
+    <div class="brand">
+      <img src="zts.svg" width="34" height="34" alt=""><span>zts</span>
+      <small>Zero-Trust Sandbox</small>
+    </div>
+    <div class="actions">
+      <button id="protection" class="protection" type="button" data-status="checking"><span></span>Checking protection</button>
+      <button id="open-alerts" type="button" class="quiet">
+        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 10a7 7 0 0 1 14 0c0 4 1 5 2 7H3c1-2 2-3 2-7Zm5 10q2 3 4 0"/></svg>
+        Alerts
+      </button>
+    </div>
+  </header>
+
+  <main class="library">
+    <div class="heading">
+      <h1><span aria-hidden="true">//</span> Your apps</h1>
+      <button id="open-import" class="primary" type="button">
+        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v16M4 12h16"/></svg>
+        Add app
+      </button>
+    </div>
+    <p id="notice" class="notice" role="status" hidden></p>
+    <section id="frozen" aria-label="Apps needing action"></section>
+    <section id="cards" class="cards" aria-label="App library"></section>
+    <section id="empty" class="empty" hidden>
+      <svg class="icon drop-icon" viewBox="0 0 32 32" aria-hidden="true">
+        <path d="M3 25V6h10l3 3h13v16H3Zm1-12h24M12 20l4-4 4 4m-4-4v13"/>
+      </svg>
+      <h2>No apps yet</h2>
+      <p>Drop an app file or folder here, or choose <strong>Add app</strong>.</p>
+    </section>
+  </main>
+
+  <dialog id="import" aria-labelledby="import-title">
+    <div class="dialog-heading">
+      <h2 id="import-title">Add an app</h2>
+      <button class="icon-button" type="button" data-dismiss="import" aria-label="Close">×</button>
+    </div>
+    <p id="selection">Choose an app file or folder, or drop it into the window.</p>
+    <div class="actions pickers">
+      <button class="quiet" id="pick-file" type="button">
+        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 3h9l5 5v13H5zM14 3v6h5"/></svg>
+        Choose file
+      </button>
+      <button class="quiet" id="pick-folder" type="button">
+        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M2 5h8l2 2h10v13H2zM2 11h20"/></svg>
+        Choose folder
+      </button>
+    </div>
+    <form id="import-form" hidden>
+      <label class="check" id="whole-folder-row" hidden><input id="app-whole-folder" type="checkbox"> <span id="whole-folder-text"></span></label>
+      <label>App name <input id="app-name" maxlength="64" required spellcheck="false"></label>
+      <label>Executable <input id="app-executable" list="executables" required spellcheck="false"></label>
+      <datalist id="executables"></datalist>
+      <label>Platform <select id="app-platform"><option value="linux">Linux</option><option value="windows">Windows</option></select></label>
+      <label class="check"><input id="app-quiet" type="checkbox"> <span>Quiet mode: only a critical alert interrupts this app; everything else is logged</span></label>
+      <button type="submit" class="primary" id="add-app">Add &amp; check</button>
+    </form>
+    <p id="import-result" class="feedback" role="status" hidden></p>
+  </dialog>
+
+  <dialog id="alerts" class="drawer" aria-labelledby="alerts-title">
+    <div class="dialog-heading">
+      <h2 id="alerts-title">Alerts</h2>
+      <button class="icon-button" type="button" data-dismiss="alerts" aria-label="Close">×</button>
+    </div>
+    <p id="alert-summary" class="feedback" role="status"></p>
+    <ol class="timeline" id="timeline"></ol>
+  </dialog>
+
+  <dialog id="readiness" aria-labelledby="readiness-title">
+    <div class="dialog-heading">
+      <h2 id="readiness-title">Protection status</h2>
+      <button class="icon-button" type="button" data-dismiss="readiness" aria-label="Close">×</button>
+    </div>
+    <div id="diagnostics" class="feedback" role="status"></div>
+    <button id="recheck" class="quiet" type="button">Check again</button>
+  </dialog>
+
+  <dialog id="remove" aria-labelledby="remove-title">
+    <h2 id="remove-title">Remove this app?</h2>
+    <p>zts deletes its stored copy of the app and the app's saves. The files you added it from are not touched.</p>
+    <p id="remove-error" class="feedback" role="status" hidden></p>
+    <div class="actions quit-actions">
+      <button id="remove-confirm" class="danger" type="button">Remove</button>
+      <button class="quiet" type="button" data-dismiss="remove">Cancel</button>
+    </div>
+  </dialog>
+
+  <dialog id="quit" aria-labelledby="quit-title">
+    <h2 id="quit-title">Close zts?</h2>
+    <p>Stop the protected apps or let them continue running with their protection active.</p>
+    <p id="quit-error" class="feedback" role="status" hidden></p>
+    <div class="actions quit-actions">
+      <button id="stop-quit" class="danger" type="button">Stop app &amp; Quit</button>
+      <button id="close-only" class="quiet" type="button">Close UI only</button>
+    </div>
+  </dialog>
+</body>
+</html>

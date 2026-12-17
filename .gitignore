@@ -1,0 +1,12 @@
+/target
+Cargo.lock.bak
+
+# Local test infrastructure and release staging
+/win-runner/
+/dist/
+
+# Local development notes
+/AGENTS.md
+/CLAUDE.md
+/PLAN-*.md
+/T10-WINDOWS-RUNBOOK.md

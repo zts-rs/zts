@@ -1,0 +1,26 @@
+[package]
+name = "zts-lab"
+description = "Containment and telemetry integration tests for zts"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[features]
+# Without this feature the lab tests do not even compile into the test binary.
+lab = ["zts-linux/test-hooks"]
+
+[dependencies]
+zts-core.workspace = true
+zts-linux.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+# T10a parses the Windows probe's output with the gate's parser.
+zts-windows.workspace = true
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(zts_win_typecheck)"] }

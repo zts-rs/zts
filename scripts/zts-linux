@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+bin=$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+case ${1:-} in
+    run|doctor)
+        # A writable scope can still contain other processes. A dedicated scope
+        # lets zts move itself to a leaf and enable controllers for the sandbox.
+        exec /usr/bin/systemd-run --user --scope --quiet -p Delegate=yes -- "$bin/zts-bin" "$@"
+        ;;
+    *)
+        exec "$bin/zts-bin" "$@"
+        ;;
+esac

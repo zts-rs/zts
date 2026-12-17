@@ -1,0 +1,208 @@
+:root {
+  --bg:#111214; --dark:#0b0c0e; --ink:#f7f3ed; --muted:#c3c1bd;
+  --accent:#ffa463; --ice:#a6d8ed; --green:#a6d8ed; --warning:#ffd19c;
+  --rim:#353538; --panel:#1b1c1f; --hover:#342a24;
+  --radius:6px; --button:5px; --max:1220px;
+}
+.navbar {min-height:76px}
+.navbar nav,.repo,.btn,.badges,.flow,.tablist,.release,footer nav {font-family:var(--mono)}
+.brand {font-family:var(--mono); font-weight:800; letter-spacing:-.09em}
+.navbar nav {font-size:13px}
+.hero {position:relative; isolation:isolate; border-block:1px solid var(--rim); background:var(--bg); overflow:hidden}
+/* Keep the speech tail, sprite and sunset on one responsive coordinate system. */
+.scene {
+  --offset:17vw;
+  --speech-accent:var(--accent);
+  position:absolute; inset:0 -200vw 0 calc(-200vw + 2 * var(--offset)); margin:auto;
+  height:100%; aspect-ratio:360 / 128; pointer-events:none;
+}
+.scene::before,.hero::after {content:""; position:absolute; inset:0; pointer-events:none}
+.scene::before {background:url("assets/ember.png") center / 100% 100% no-repeat; image-rendering:pixelated; z-index:-2}
+.hero::after {z-index:-1}
+.actor {position:absolute; inset:0; width:100%; height:100%; overflow:visible}
+.ice,.signal {visibility:hidden}
+[data-scene="1"] .signal,[data-scene="2"] .ice {visibility:visible}
+[data-scene="2"] {--speech-accent:var(--ice)}
+[data-scene="2"] .traveler {filter:saturate(.45)}
+[data-scene="2"] .embers {display:none}
+.dialogue {
+  --paper:#201b24;
+  --edge:polygon(0 8px,4px 8px,4px 4px,8px 4px,8px 0,calc(100% - 8px) 0,calc(100% - 8px) 4px,calc(100% - 4px) 4px,calc(100% - 4px) 8px,100% 8px,100% calc(100% - 8px),calc(100% - 4px) calc(100% - 8px),calc(100% - 4px) calc(100% - 4px),calc(100% - 8px) calc(100% - 4px),calc(100% - 8px) 100%,8px 100%,8px calc(100% - 4px),4px calc(100% - 4px),4px calc(100% - 8px),0 calc(100% - 8px));
+  position:absolute; bottom:calc(58.6% + 32px); left:50.4%; width:clamp(277px,21vw,326px);
+  transform:translateX(-50%); padding:16px 19px 7px;
+  font:500 clamp(14px,1.04vw,16px)/1.5 var(--mono); letter-spacing:-.025em;
+  filter:drop-shadow(0 4px 0 #1a101c88); pointer-events:auto;
+}
+.dialogue::before,.dialogue::after {
+  content:""; position:absolute; z-index:-1; inset:0;
+  clip-path:var(--edge); background:var(--speech-accent);
+}
+.dialogue::after {inset:2px; background:var(--paper)}
+.dialogue p {color:#fff3df; text-wrap:balance}
+.dialogue-controls {display:flex; align-items:center; justify-content:space-between; margin-top:2px}
+.dialogue-controls::after {
+  content:""; position:absolute; top:calc(100% - 3px); left:calc(50% - 12px);
+  width:24px; height:19px; background:var(--paper);
+  clip-path:polygon(0 0,100% 0,100% 6px,75% 6px,75% 12px,50% 12px,50% 100%,25% 100%,25% 6px,0 6px);
+}
+.dialogue-controls::before {
+  content:""; position:absolute; top:100%; left:calc(50% - 14px);
+  width:28px; height:18px; background:var(--speech-accent);
+  clip-path:polygon(0 0,100% 0,100% 5px,79% 5px,79% 11px,57% 11px,57% 100%,21% 100%,21% 5px,0 5px);
+}
+.dialogue button {display:flex; align-items:center; gap:9px; padding:0 6px 0 12px; min-height:35px; margin-right:-5px; font:600 13px var(--mono); color:var(--speech-accent)}
+.dialogue .advance::after {content:""; width:8px; height:12px; background:currentColor; clip-path:polygon(0 0,37.5% 0,37.5% 25%,75% 25%,75% 37.5%,100% 37.5%,100% 62.5%,75% 62.5%,75% 75%,37.5% 75%,37.5% 100%,0 100%)}
+.dialogue .playback {margin:0 0 0 auto; padding:0; width:35px; justify-content:center}
+.playback::before {content:""; width:4px; height:12px; border-inline:3px solid currentColor}
+.paused .playback::before {width:0; height:0; border:6px solid transparent; border-left:10px solid currentColor; margin-left:6px}
+.scene.paused .actor * {animation-play-state:paused}
+.scene.paused .signal,.scene.paused .ice {animation:none}
+.dialogue button:hover {color:white}
+.dialogue button:focus-visible {outline:2px solid var(--speech-accent); outline-offset:0}
+.progress {display:flex; gap:5px}
+.progress i {width:7px; height:7px; background:#83798a}
+[data-scene="0"] i:first-child,[data-scene="1"] i:nth-child(2),[data-scene="2"] i:last-child {background:var(--speech-accent)}
+@media(prefers-reduced-motion:no-preference) {
+  .scene:not([data-scene="2"]) .scarf {animation:wind 1.2s steps(1) infinite}
+  @keyframes wind {
+    33% {d:path("M180 67h-10v-1h-8v1h-4v-1h-6v-1h-6v2h3v2h5v1h5v1h7v-1h5v-1h9z")}
+    66% {d:path("M180 67h-10v-1h-8v-2h-4v1h-6v1h-6v2h3v1h5v-1h5v1h7v1h5v-1h9z")}
+  }
+  .scene:not([data-scene="2"]) .eyes {animation:blink 4s steps(1) infinite}
+  .embers path {animation:drift 3.8s steps(9) infinite}
+  .embers path+path {animation-delay:-1.9s}
+  [data-scene="1"] .signal {animation:contact .55s steps(4)}
+  [data-scene="2"] .ice {animation:freeze .42s steps(6)}
+  .dialogue .advance:hover::after {transform:translateX(2px)}
+  @keyframes blink {0%,95%,100% {opacity:1} 96% {opacity:0}}
+  @keyframes drift {0% {transform:translate(0,3px); opacity:0} 30%,70% {opacity:1} 100% {transform:translate(-5px,-6px); opacity:0}}
+  @keyframes contact {from {clip-path:inset(0 44% 0 0)} to {clip-path:inset(0 33% 0 0)}}
+  @keyframes freeze {from {clip-path:inset(74% 0 0)} to {clip-path:inset(35% 0 0)}}
+}
+.hero::after {background:linear-gradient(90deg,#111214 0%,#111214fc 23%,#111214ee 34%,#111214b8 45%,transparent 65%),repeating-linear-gradient(#11121415 0 1px,transparent 1px 4px)}
+.pitch {padding:clamp(54px,4.5vw,88px) 0; max-width:635px}
+.kicker {color:var(--ice); font-size:14px}
+.kicker .icon,.kicker span,.period {color:var(--accent)}
+h1 {font:750 min(5.3vw,84px)/1.09 var(--mono); letter-spacing:-.078em}
+.headline-row {display:flex; align-items:center; white-space:nowrap}
+.or {font-size:.56em; font-weight:500; letter-spacing:-.05em; margin-inline:.38em; color:#e3d9ce}
+.setup-badge {
+  display:inline-flex; align-items:center; gap:.37em; padding:.34em .62em;
+  color:#ffd6a1; background:#2e211c; border:1px solid #e28a50; border-radius:1.5em;
+  box-shadow:inset 0 0 .65em #ff914416, 0 0 .6em #ff843921;
+  font:650 .32em/1 var(--mono); letter-spacing:-.035em;
+}
+.setup-badge svg {width:1em; height:1.25em}
+.gamepad {width:1.26em; height:.84em}
+.headline-row svg {flex:none; shape-rendering:crispEdges}
+.period {margin-left:-.06em}
+.pitch p {font-size:clamp(17px,1.35vw,20px); max-width:46ch; color:#efebe6; text-shadow:0 1px 5px #161210}
+.actions {gap:10px; margin-top:26px}
+.btn {font-size:13px; padding:0 14px; min-height:48px}
+.secondary,.source {background:#191a1c; border-color:#555154}
+.badges {gap:16px; font-size:12px}
+.badges li {color:#dedddc}
+.badges .icon {color:var(--ice)}
+.flow,.flow div,.running,.running small {display:flex; align-items:center}
+.flow {justify-content:space-between; padding-block:38px; gap:18px}
+.flow div {gap:16px}
+.flow div>.icon {width:36px; height:36px; color:var(--accent); stroke-width:1.5}
+.flow small,.flow strong {display:block}
+.flow small {color:var(--muted); font-size:12px}
+.flow strong {font-size:clamp(15px,1.3vw,20px); letter-spacing:-.045em}
+.flow>.icon {color:var(--ice); width:clamp(28px,3.6vw,55px); height:32px; stroke-width:1.25}
+.pair {display:grid; grid-template-columns:1fr 1fr; gap:18px; padding-bottom:60px}
+.craft-window,.console {background:#161719; border:1px solid var(--rim); border-radius:6px; font-size:15px}
+.titlebar,.console>div {font:13px var(--mono); background:#212226; color:var(--muted); height:42px; border-bottom:1px solid var(--rim)}
+.console {background:var(--dark)}
+.console>div .icon,.console b {color:var(--accent)}
+.console samp {display:block; padding:20px 22px; line-height:1.8; font-size:14px}
+.console samp span {color:var(--ice)}
+.console u {display:inline-block; width:.6em; height:1.1em; background:var(--accent); vertical-align:middle}
+.running {padding:22px; gap:20px}
+.running img {width:35%; height:104px; object-fit:cover; image-rendering:pixelated; border-radius:4px}
+.running b {font-size:18px}
+.running small {gap:7px; color:var(--muted)}
+.running>small {color:var(--ice); margin-left:auto; font-family:var(--mono)}
+h2,h3 {font-family:var(--mono); letter-spacing:-.055em}
+h2 {font-size:clamp(29px,3.1vw,43px)}
+h2::before {content:"// "; color:var(--accent); font-weight:400}
+h3 {font-size:19px}
+.block {padding:66px 0}
+#how {display:grid; grid-template-columns:32% 1fr}
+.steps {grid-template-columns:1fr; gap:0}
+.steps li {display:flex; gap:32px; padding:26px 0; border-top:1px dashed #434447}
+.steps li:first-child {border:0; padding-top:0}
+.stepnum {flex-direction:column; gap:10px; margin:0; font-size:13px}
+.stepnum span {color:var(--ice)}
+.steps h3 {margin-bottom:6px}
+.layers {grid-template-columns:1fr 1fr; gap:14px}
+.layers article {display:flex; align-items:flex-start; gap:20px}
+.layers article>.icon {color:var(--ice); margin:0}
+.layers article:nth-child(4n+1)>.icon,.layers article:nth-child(4n)>.icon {color:var(--accent)}
+th {font-family:var(--mono)}
+thead .icon,.tablist [aria-selected=true] {color:var(--ice)}
+.tablist [aria-selected=true] {border-color:var(--ice)}
+@media(min-width:1650px) {
+  .scene {width:clamp(1820px,78%,2250px); height:auto}
+  .scene::before {mask-image:linear-gradient(90deg,transparent,black 24%)}
+}
+@media(max-width:1230px) {
+  .scene {--offset:20vw}
+  .hero::after {background:linear-gradient(90deg,#111214 5%,#111214eb 32%,#111214b8 49%,transparent 72%)}
+  .btn {font-size:12px; padding:0 12px}
+  .running {gap:12px}
+  .running>small {display:none}
+}
+@media(max-width:1000px) {
+  .flow {gap:10px}
+  .flow div {gap:10px}
+  .flow div>.icon {width:28px}
+  .flow>.icon {width:22px}
+  .scene {--offset:23vw}
+  .hero::after {background:linear-gradient(90deg,#111214fa,#111214dc 49%,transparent 74%)}
+  .pitch p {max-width:40ch}
+  #how {display:block}
+  .layers article {display:block}
+  .layers article>.icon {margin-bottom:18px}
+}
+@media(min-width:801px) and (max-width:990px) {
+  .pitch p,.actions {max-width:49vw}
+  .actions .source {min-height:40px}
+  .badges {gap:11px}
+}
+@media(max-width:800px) {
+  h1 {font-size:min(10.35vw,64px)}
+  .scene {--offset:0px; top:auto; width:100%; height:auto}
+  .dialogue {bottom:calc(58.6% + 28px); font-size:13px; padding:13px 15px 5px; width:min(274px,86vw)}
+  .hero::after {background:linear-gradient(to top,transparent 20vw,#111214 35vw)}
+  .pitch {padding:42px 0 calc(20vw + 160px)}
+  .flow {gap:6px}
+  .flow div {flex-direction:column; text-align:center; gap:5px}
+  .flow strong {font-size:14px}
+  .pair {grid-template-columns:1fr}
+  .running>small {display:flex}
+  .block {padding:48px 0}
+  .steps li {gap:20px}
+}
+@media(max-width:600px) {
+  .navbar nav {font:500 clamp(11px,3.25vw,14px) var(--sans)}
+  .kicker {font-size:12px}
+  .btn {font-size:14px}
+  .scene {width:148%}
+  .hero::after {background:linear-gradient(to top,transparent 32vw,#111214 52vw)}
+  .pitch {padding-bottom:calc(29vw + 160px)}
+  .badges {justify-content:start}
+  .flow {display:flex; flex-direction:column; align-items:stretch; margin-inline:auto; padding-left:10%}
+  .flow div {flex-direction:row; text-align:left; gap:20px}
+  .flow>.icon {display:block; transform:rotate(90deg); margin-left:4px; height:20px}
+  .flow strong {font-size:18px}
+  .running {padding:18px}
+  .running b {font-size:16px}
+  .running>small {display:none}
+  .titlebar {font-size:11px}
+  .layers {grid-template-columns:1fr}
+}
+@media(max-width:365px) {
+  .badges {font:500 11px var(--sans); gap:10px 12px}
+}
