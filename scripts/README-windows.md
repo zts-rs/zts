@@ -39,7 +39,7 @@ From an elevated PowerShell window in the unpacked release directory, run
 powershell -ExecutionPolicy Bypass -File .\install-windows-ui.ps1
 ```
 
-For a [source build](https://github.com/abdallahraw/zts#building-from-source),
+For a [source build](https://github.com/zts-rs/zts#building-from-source),
 run this from the repository root instead.
 
 ```powershell

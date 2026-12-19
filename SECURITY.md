@@ -2,7 +2,7 @@
 
 Please report sandbox escapes, host data exposure and failures to enforce
 policy privately. Use **Report a vulnerability** on the
-[Security tab](https://github.com/abdallahraw/zts/security) if available.
+[Security tab](https://github.com/zts-rs/zts/security) if available.
 If private reporting is unavailable, open an issue asking for a private
 contact channel. Keep exploit details out of the public issue.
 

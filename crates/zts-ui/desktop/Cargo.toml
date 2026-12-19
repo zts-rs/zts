@@ -5,8 +5,8 @@ edition = "2021"
 rust-version = "1.89"
 license = "MIT OR Apache-2.0"
 description = "Tauri desktop launcher for zts"
-repository = "https://github.com/abdallahraw/zts"
-homepage = "https://abdallahraw.github.io/zts/"
+repository = "https://github.com/zts-rs/zts"
+homepage = "https://zts-rs.github.io/zts/"
 publish = false
 build = "build.rs"
 

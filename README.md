@@ -3,7 +3,7 @@
 `zts` runs an untrusted application in a private, offline sandbox on Linux or Windows.
 It checks the imported files before each launch and can log, freeze or stop the app when a monitor reports a policy violation.
 
-[Website](https://abdallahraw.github.io/zts/) · [Latest release](https://github.com/abdallahraw/zts/releases/latest) · [Source](https://github.com/abdallahraw/zts)
+[Website](https://zts-rs.github.io/zts/) · [Latest release](https://github.com/zts-rs/zts/releases/latest) · [Source](https://github.com/zts-rs/zts)
 
 ## Quick start
 
@@ -44,7 +44,7 @@ also need Wine.
 ### Windows setup
 
 Install Sandboxie-Plus and the WebView2 Runtime. Unpack the
-[Windows release](https://github.com/abdallahraw/zts/releases/latest) and follow
+[Windows release](https://github.com/zts-rs/zts/releases/latest) and follow
 the [Windows installation guide](scripts/README-windows.md) to set up the
 store, group membership and binaries. The installer needs elevation once.
 Run `zts doctor` and launch applications as a standard user.
