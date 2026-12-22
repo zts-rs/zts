@@ -21,6 +21,9 @@ zts alerts --app demo --verify
 profile. If the executable needs adjacent files, import the directory instead,
 for example `zts add demo ./Demo --exe bin/Demo.exe`. Import untrusted installers
 the same way. Running an installer on the host first defeats the sandbox.
+After an installer has run, `zts programs demo` lists what it put in the box and
+`zts programs demo --use <path>` makes `zts run` start that program from now on.
+The desktop launcher offers the same choice.
 
 Use `zts run demo --silent` for Quiet Mode. Routine blocks go to the log and
 critical stops still show up. From another terminal, use `zts list` to check
@@ -36,10 +39,12 @@ seccomp user notification and cgroup v2 delegation. The supplied launcher uses
 `systemd-run --user` to request a delegated scope. [Build and install from source](#building-from-source)
 and put `~/.local/bin` on your `PATH`.
 
-Linux profiles start without a display and use software rendering. For a
-graphical app, install gamescope and set `mode = "gamescope"` in the profile's
-`[display]` section. GPU device access is opt-in. Windows executables on Linux
-also need Wine.
+A title added in the desktop launcher gets a window, sound and the graphics card.
+From a terminal they are off until you ask for them, with
+`zts add <name> <file> --window --sound --gpu` or later with `zts settings <name>`.
+`zts settings` also chooses the card on a PC with two of them. The window needs
+gamescope, sound needs PipeWire (`pw-cat`), and Windows programs need Wine.
+AppImages work; they unpack themselves into the app's private home.
 
 ### Windows setup
 
@@ -72,21 +77,26 @@ The app shares the host kernel. A kernel, driver or sandbox escape can defeat
 isolation, as can a compromised host or an administrator outside the sandbox.
 Only grant access to devices the app needs.
 
+The sandbox is always offline. Online play and in-game downloads do not work, and
+a web link in an app is not opened in your browser. On Linux, game controllers are
+not passed into the sandbox.
+
 Windows testing used Windows 11 with Sandboxie-Plus 1.19.1.
 
 - **Short-lived processes.** In three tests with a 0 ms delay between a closed-path
   access and exit, the file was denied every time. Only one attempt produced an
   alert. Sandboxie's asynchronous trace can arrive too late to record a policy kill.
   Registry changes reverted between polls can also go unseen.
-- **Copy-on-write (CoW).** Writes to `C:\Windows\Sandboxie.ini` and
-  `C:\Program Files\zts\zts.exe` succeeded inside the box. Sandboxie redirected
-  them to private copies. Both host files stayed byte-identical. The app could
-  read the host's Sandboxie configuration.
+- **Copy-on-write (CoW).** A write to `C:\Program Files\zts\zts.exe` succeeded
+  inside the box. Sandboxie redirected it to a private copy, and the host file
+  stayed byte-identical. `Sandboxie.ini`, which lists every box and its rules, is
+  closed: the app can neither read nor write it.
 - **Shared resources.** Sandboxie starts the app outside the launcher's Job
   Object, so its memory and process limits do not apply to the app. The box
   shares the desktop and GPU. Screen capture and keyboard monitoring remain possible.
 - **Saved data.** Saves live in the Sandboxie box. Deleting the box deletes
-  them. `zts remove` leaves the box data in place.
+  them. `zts remove` leaves the box data in place unless you add `--delete-box`;
+  Remove in the launcher deletes it.
 
 See [SECURITY.md](SECURITY.md) to report a vulnerability.
 
@@ -98,6 +108,8 @@ The desktop shell has its own Cargo workspace and lockfile.
 ### Linux build
 
 The desktop build needs GTK 3, WebKitGTK 4.1, librsvg and pkg-config development files.
+The sound plugin needs a C compiler and the ALSA headers, and their 32-bit versions
+for the sound of 32-bit Windows games.
 
 ```sh
 cargo build --release --locked -p zts-cli -p zts-linux --bins
@@ -107,7 +119,8 @@ bash scripts/install-linux-ui.sh
 ```
 
 The installer copies the CLI wrapper, supervisor, `zts-init`, desktop launcher
-and desktop entry under `~/.local`. Set `ZTS_UI_PREFIX` to change the prefix.
+and desktop entry under `~/.local`, and builds the sound plugin into
+`~/.local/lib/zts`. Without the plugin an app can play only one sound stream at a time. Set `ZTS_UI_PREFIX` to change the prefix.
 
 ### Windows build
 

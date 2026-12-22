@@ -33,8 +33,9 @@ use crate::host::{HostFs, HostInfo};
 use crate::layout::{audit_store, check_store, secure_store, StoreAccess};
 use crate::monitors::{session_name, startup_snapshot, TraceClasses, CREDENTIAL_STORES, SBIE_TRACE};
 use crate::pipe::{self, PipeRequest};
-use crate::platform::{ControlRequest, JobLimits, LaunchSpec, MonitorPlan, Platform, ProcId, Watchdog};
+use crate::platform::{ControlRequest, JobLimits, LaunchSpec, MonitorPlan, Platform, ProcId, Watchdog, MAX_START_FOLDER};
 use crate::probe::{self, ProbeSetup, TestFile};
+use crate::programs;
 use crate::winpath;
 
 /// How long `zts kill` waits for the box to empty.
@@ -237,10 +238,15 @@ struct Context {
     handle: ControlHandle,
     files_dir: String,
     home: String,
+    /// What the run starts, as the title sees it: the added file, or the program chosen from the box.
     exe: String,
 }
 
 impl Context {
+    fn place<'a>(&'a self, box_root: &'a str) -> programs::BoxPlace<'a> {
+        programs::BoxPlace { box_root, store_root: &self.store_root, home: &self.home }
+    }
+
     fn input(&self, siblings: Vec<String>) -> BoxInput<'_> {
         BoxInput {
             host: &self.host,
@@ -738,17 +744,48 @@ impl SandboxieBackend {
         let me = self.plat.current_process();
         let own = winpath::join(&winpath::join(&store_root, WIN_APPS), &tid);
         let files_dir = winpath::join(&own, "app\\files");
-        let exe = winpath::join(&files_dir, &profile.app.executable.replace('/', "\\"));
+        let exe = match &profile.app.program {
+            Some(p) => p.clone(),
+            None => winpath::join(&files_dir, &profile.app.executable.replace('/', "\\")),
+        };
         Ok(Context { home: winpath::join(&own, "home"), handle: ControlHandle::new(&tid, me.pid), host, store_root, chain, tid, siblings, files_dir, exe })
     }
 
-    fn launch_spec(&self, ctx: &Context, profile: &Profile) -> LaunchSpec {
+    /// A chosen program must still be in the box: it is the title's own file, which an uninstall or an update inside
+    /// the box can take away.
+    fn check_chosen_program(&self, ctx: &Context, profile: &Profile) -> Result<()> {
+        let Some(program) = &profile.app.program else { return Ok(()) };
+        let app = &profile.app.name;
+        programs::check(self.plat.fs(), &ctx.place(&boxcfg::box_root(&ctx.host, &ctx.tid)), program)
+            .map_err(|e| refuse(format!("{e}; choose another one with `zts programs {app}`, or go back to the added file with `zts programs {app} --use-added`")))
+    }
+
+    /// How the title is started, in its program's own folder (where games look for their data).
+    ///
+    /// Start.exe starts a program in the folder it was itself started in, so that one must exist on the host: for a
+    /// program in the box it is the folder's box copy, which the box sees at its real place. A longer folder than
+    /// Start.exe can hand on goes through `zts-probe.exe start`, which changes to it inside the box.
+    fn launch_spec(&self, ctx: &Context, profile: &Profile) -> Result<LaunchSpec> {
         let mut env = folders::box_env(&ctx.host, &ctx.home);
         for (k, v) in &profile.sandbox.env {
             env.retain(|(n, _)| !n.eq_ignore_ascii_case(k));
             env.push((k.clone(), v.clone()));
         }
-        LaunchSpec { box_name: ctx.handle.box_name.clone(), exe: ctx.exe.clone(), args: profile.app.args.clone(), cwd: parent_of(&ctx.exe), env }
+        // The profile's arguments were given for the added file.
+        let args = if profile.app.program.is_some() { Vec::new() } else { profile.app.args.clone() };
+        let folder = parent_of(&ctx.exe);
+        let on_host = if profile.app.program.is_some() {
+            self.box_copy(ctx, &folder).ok_or_else(|| refuse(format!("{folder} has no place in the box")))?
+        } else {
+            folder.clone()
+        };
+        let box_name = ctx.handle.box_name.clone();
+        if on_host.encode_utf16().count() <= MAX_START_FOLDER {
+            return Ok(LaunchSpec { box_name, exe: ctx.exe.clone(), args, cwd: on_host, hidden: false, env });
+        }
+        let helper = self.plat.probe_exe().map_err(|e| ZtsError::io("finding zts-probe.exe", e))?;
+        let args = ["start".to_string(), folder, ctx.exe.clone()].into_iter().chain(args).collect();
+        Ok(LaunchSpec { box_name, exe: helper, args, cwd: "C:\\".into(), hidden: true, env })
     }
 
     /// A supervisor that was killed could not stop its ETW session. Left alone, such sessions pile up until ETW
@@ -792,13 +829,22 @@ impl SandboxieBackend {
     }
 
     fn exec_allow(&self, ctx: &Context, profile: &Profile) -> Vec<(String, String)> {
-        let mut v = vec![(ctx.exe.clone(), format!("{APP_PREFIX}{}", profile.app.executable.replace('/', "\\")))];
+        // The added file is allowed either way: a program may start it again (a repair, an update).
+        let added = profile.app.executable.replace('/', "\\");
+        let mut v = vec![(winpath::join(&ctx.files_dir, &added), format!("{APP_PREFIX}{added}"))];
+        if let Some(program) = &profile.app.program {
+            v.extend(self.box_copy(ctx, program).map(|inside| (inside, program.clone())));
+        }
         for e in &profile.policy.windows.exec_allow {
             let host_path = match e.strip_prefix(APP_PREFIX) {
                 Some(rest) => winpath::join(&ctx.files_dir, rest),
                 None => e.clone(),
             };
             v.push((host_path, e.clone()));
+        }
+        // zts's own start helper (`launch_spec`); the title could only start itself with it.
+        if let Ok(helper) = self.plat.probe_exe() {
+            v.push((helper, "zts-probe.exe".into()));
         }
         // Sandboxie's own helpers, as the files in the folder its signed programs were verified in: the monitor
         // matches an exec by file identity, so a copy or a namesake elsewhere stays an unknown exec.
@@ -1172,6 +1218,10 @@ impl SandboxieBackend {
     }
 }
 
+/// How long `zts remove --delete-box` waits for Sandboxie to let go of the box's registry file: 10 s in all.
+const BOX_DELETE_TRIES: u32 = 20;
+const BOX_DELETE_PAUSE: Duration = Duration::from_millis(500);
+
 impl SandboxBackend for SandboxieBackend {
     fn name(&self) -> &'static str {
         "sandboxie"
@@ -1206,6 +1256,23 @@ impl SandboxBackend for SandboxieBackend {
         sbie.remove_box(&box_name, &log).map_err(|e| ZtsError::io(format!("removing the section [{box_name}] from Sandboxie.ini (nothing was removed from the store)"), e))
     }
 
+    fn title_box(&self, store: &Store, app: &str) -> Result<Option<zts_core::backend::TitleBox>> {
+        let tid = store.title_id(app)?;
+        let path = boxcfg::box_root(&self.plat.host()?, &tid);
+        let local = self.plat.local(&path);
+        Ok(Some(zts_core::backend::TitleBox { path, delete: Box::new(move || cleanup::delete_box(&local, &tid, BOX_DELETE_TRIES, BOX_DELETE_PAUSE).map(|_| ())) }))
+    }
+
+    fn installed_programs(&self, store: &Store, profile: &Profile) -> Result<Vec<String>> {
+        let ctx = self.context(store, profile)?;
+        Ok(programs::find(self.plat.fs(), &ctx.place(&boxcfg::box_root(&ctx.host, &ctx.tid))))
+    }
+
+    fn check_program(&self, store: &Store, profile: &Profile, program: &str) -> Result<()> {
+        let ctx = self.context(store, profile)?;
+        programs::check(self.plat.fs(), &ctx.place(&boxcfg::box_root(&ctx.host, &ctx.tid)), program).map_err(ZtsError::Usage)
+    }
+
     fn required_tools(&self, _: &Profile) -> Vec<ToolRequirement> {
         Vec::new()
     }
@@ -1213,10 +1280,11 @@ impl SandboxBackend for SandboxieBackend {
     fn plan(&self, req: &LaunchRequest<'_>) -> Result<LaunchPlan> {
         let mut notes = self.check_profile(req.profile)?;
         let ctx = self.context(req.store, req.profile)?;
+        self.check_chosen_program(&ctx, req.profile)?;
         let cfg = boxcfg::generate(&ctx.input(ctx.siblings.clone()), self.plat.fs())?;
-        let spec = self.launch_spec(&ctx, req.profile);
-        let mut argv = vec!["Start.exe".to_string(), format!("/box:{}", spec.box_name), "/wait".into(), spec.exe.clone()];
-        argv.extend(spec.args.iter().cloned());
+        let spec = self.launch_spec(&ctx, req.profile)?;
+        let mut argv = vec!["Start.exe".to_string()];
+        argv.extend(spec.start_args());
         if ctx.siblings.is_empty() {
             notes.push("probe: no other title is installed, so the launch adds a temporary sibling to prove isolation".into());
         }
@@ -1280,6 +1348,7 @@ impl SandboxBackend for SandboxieBackend {
         if plan.control != ctx.handle.format() {
             return Err(ZtsError::Sandbox("launch plan changed between planning and launch".into()));
         }
+        self.check_chosen_program(&ctx, profile)?;
         secure_store(&ctx.host, self.plat.fs(), &ctx.store_root)?;
         let problems = audit_store(req.store)?;
         if !problems.is_empty() {
@@ -1326,6 +1395,7 @@ impl SandboxBackend for SandboxieBackend {
             top_dir: &top_dir,
             chain_folders,
             extra_closed_dirs: Vec::new(),
+            sandboxie_inis: Vec::new(),
             box_name: &box_name,
             job_name: &job_name,
             pipe_name: &pipe_name,
@@ -1348,13 +1418,22 @@ impl SandboxBackend for SandboxieBackend {
         // check: an entry that cannot be queried (the kernel holds
         // `pagefile.sys` and its like) and that the folder listing reports as a
         // plain file, which never has a list check.
-        for p in boxcfg::level_closures(&input, &ctx.chain, self.plat.fs())?.into_iter().filter(|p| chain_levels.iter().any(|l| winpath::eq(&parent_of(p), l))) {
+        for p in boxcfg::level_rules(&input, &ctx.chain, self.plat.fs())?.closed.into_iter().filter(|p| chain_levels.iter().any(|l| winpath::eq(&parent_of(p), l))) {
             match self.plat.fs().stat(&p) {
                 Ok(e) if e.is_dir => setup.extra_closed_dirs.push(p),
                 Ok(_) => {}
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {}
                 Err(e) if e.kind() == io::ErrorKind::PermissionDenied && listed_as_plain_file(self.plat.fs(), &p) => {}
                 Err(e) => return Err(refuse(format!("launch gate: cannot check the closed entry {p} for the probe's list check: {e}"))),
+            }
+        }
+        for f in boxcfg::sandboxie_inis(&ctx.host) {
+            match self.plat.fs().stat(&f) {
+                Ok(_) => setup.sandboxie_inis.push(f),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                // It is there, and the probe reads it all the same.
+                Err(e) if e.kind() == io::ErrorKind::PermissionDenied => setup.sandboxie_inis.push(f),
+                Err(e) => return Err(refuse(format!("launch gate: cannot check {f} for the probe's read check: {e}"))),
             }
         }
         let cfg = boxcfg::generate(&input, self.plat.fs())?;
@@ -1415,7 +1494,8 @@ impl SandboxBackend for SandboxieBackend {
             fs::create_dir_all(self.plat.local(&winpath::join(&ctx.home, rel))).map_err(|e| ZtsError::io("creating the private home folders", e))?;
         }
         let reg = winpath::join(&ctx.home, &format!("{top_dir}-folders.reg"));
-        g.write_file(&reg, folders::reg_file(&ctx.home).as_bytes()).map_err(|e| ZtsError::io("writing the known-folder settings", e))?;
+        let helper = self.plat.probe_exe().map_err(|e| ZtsError::io("finding zts-probe.exe", e))?;
+        g.write_file(&reg, (folders::reg_file(&ctx.home, &ctx.host.sid) + &folders::link_reg(&ctx.host, &helper)).as_bytes()).map_err(|e| ZtsError::io("writing the known-folder settings", e))?;
         self.plat.import_box_registry(&box_name, &*job, &reg).map_err(|e| ZtsError::io("importing the known folders into the box registry", e))?;
 
         // The control pipe exists before the probe, so the probe proves it is closed.
@@ -1508,7 +1588,7 @@ impl SandboxBackend for SandboxieBackend {
             Some(w) => await_armed(w)?,
             None => return Err(refuse("the supervisor watchdog is not running, so the title would outlive a killed zts; run it again")),
         }
-        let spec = self.launch_spec(&ctx, profile);
+        let spec = self.launch_spec(&ctx, profile)?;
         let root: ProcId = self.plat.launch(&spec, &*job).map_err(|e| ZtsError::io(format!("starting {} in box {box_name}", spec.exe), e))?;
         // The title runs and the record names this launch: a kill that arrives later finds it and may act.
         drop(g.control.take());
@@ -1920,7 +2000,7 @@ mod tests {
     fn probe_lists_closed_chain_entries_and_skips_files_it_could_not_plant() {
         use std::os::unix::fs::PermissionsExt;
         let t = setup();
-        fs::create_dir_all(t.plat.local("C:\\Games")).unwrap();
+        fs::create_dir_all(t.plat.local("C:\\Backup")).unwrap();
         fs::create_dir_all(t.plat.local("C:\\zts\\S-1-5-21-2000")).unwrap();
         // C:\zts is admin-made: the user cannot create the chain test file there.
         let zts = t.plat.local("C:\\zts");
@@ -1929,7 +2009,7 @@ mod tests {
         fs::set_permissions(&zts, fs::Permissions::from_mode(0o755)).unwrap();
         r.unwrap();
         let plan = t.plat.with(|s| s.probe_plans.last().cloned().unwrap());
-        for dir in ["C:\\Games", "C:\\zts\\S-1-5-21-2000", "C:\\$Recycle.Bin"] {
+        for dir in ["C:\\Backup", "C:\\zts\\S-1-5-21-2000", "C:\\$Recycle.Bin"] {
             assert!(plan.lines().any(|l| l.ends_with(&format!("\tlist\t{dir}"))), "{dir} not listed:\n{plan}");
         }
         assert!(!plan.lines().any(|l| l.starts_with("read:chain-")), "no read check for a file that was never planted:\n{plan}");
@@ -1976,11 +2056,11 @@ mod tests {
     #[test]
     fn a_closed_chain_entry_that_cannot_be_checked_refuses_instead_of_going_unlisted() {
         let t = setup();
-        fs::create_dir_all(t.plat.local("C:\\Games")).unwrap();
-        t.plat.with(|s| s.stat_denied.push("C:\\Games".into()));
+        fs::create_dir_all(t.plat.local("C:\\Backup")).unwrap();
+        t.plat.with(|s| s.stat_denied.push("C:\\Backup".into()));
         let e = t.launch(&t.profile()).unwrap_err();
         assert_eq!(e.exit_code(), zts_core::EX_UNAVAILABLE);
-        assert!(e.to_string().contains("C:\\Games"), "{e}");
+        assert!(e.to_string().contains("C:\\Backup"), "{e}");
         assert!(t.plat.with(|s| s.launches.is_empty()), "the title never started");
     }
 
@@ -2597,6 +2677,22 @@ mod tests {
         assert_eq!(t.plat.sys.with(|s| s.written.clone()), None, "the section is gone");
         assert!(t.plat.sys.with(|s| s.reloads) > reloads, "the driver was told to reload the configuration");
         assert!(t.store.list_apps().unwrap().is_empty(), "and the title itself is removed");
+    }
+
+    /// `zts remove --delete-box`: the folder is found while the title still has its id and goes after the title is gone.
+    #[test]
+    fn the_box_folder_of_a_removed_title_can_be_deleted() {
+        let t = setup();
+        t.launch(&t.profile()).unwrap();
+        let root = t.plat.local(&t.box_root());
+        fs::create_dir_all(root.join("drive/C/Games")).unwrap();
+        fs::write(root.join("drive/C/Games/game.exe"), b"MZ").unwrap();
+        let found = t.backend.title_box(&t.store, "demo").unwrap().unwrap();
+        assert_eq!(found.path, t.box_root());
+        remove_with_release(&t, "demo").unwrap();
+        assert!(root.join("drive/C/Games/game.exe").exists(), "without being asked to, nothing deletes it");
+        (found.delete)().unwrap();
+        assert!(!root.exists());
     }
 
     #[test]
@@ -4791,5 +4887,61 @@ mod tests {
         let d = t.backend.probe();
         assert!(d.iter().any(|x| x.check == "test platform"));
         assert!(d.iter().any(|x| x.check.contains("store") && x.ok), "{d:#?}");
+    }
+
+    /// An installer puts the game inside the box; once it is chosen, Play starts it from there.
+    #[test]
+    fn a_program_chosen_from_the_box_is_started_instead_of_the_added_file() {
+        let t = setup();
+        let game = "C:\\Program Files\\Game\\game.exe";
+        fs::create_dir_all(t.box_copy(game).parent().unwrap()).unwrap();
+        fs::write(t.box_copy(game), b"MZ").unwrap();
+        assert_eq!(t.backend.installed_programs(&t.store, &t.profile()).unwrap(), [game]);
+        t.backend.check_program(&t.store, &t.profile(), game).unwrap();
+        let mut p = t.profile();
+        p.app.args = vec!["/for-the-installer".into()];
+        p.app.program = Some(game.into());
+        p.policy.on_exec = Action::Log;
+        t.launch(&p).unwrap();
+        let spec = t.plat.with(|s| s.launches.last().cloned()).unwrap();
+        // The folder is in the box only: Start.exe itself runs on the host and can start only in the box copy.
+        let copy = winpath::box_copy_path(&t.box_root(), "C:\\Program Files\\Game").unwrap();
+        assert_eq!((spec.exe.as_str(), spec.cwd.as_str(), spec.hidden), (game, copy.as_str(), false));
+        assert!(spec.args.is_empty(), "the profile's arguments belong to the added file: {:?}", spec.args);
+        // The monitor matches an exec by file identity: the program's own file is the one in the box copy.
+        let inside = winpath::box_copy_path(&t.box_root(), game).unwrap();
+        let allow = t.plat.with(|s| s.monitor_exec_allow.clone());
+        assert!(allow.iter().any(|(p, l)| winpath::eq(p, &inside) && l == game), "{allow:#?}");
+    }
+
+    /// Start.exe cannot hand on a folder of more than 125 characters: it stops with a message and the game never starts.
+    /// Big games often have such folders (`…\\Game\\Binaries\\Win64` below the title's own).
+    #[test]
+    fn a_program_in_a_deep_folder_is_started_through_ztss_helper() {
+        let t = setup();
+        let folder = format!("C:\\Games\\{}\\Binaries\\Win64", "Long Name ".repeat(9).trim());
+        let game = format!("{folder}\\game.exe");
+        fs::create_dir_all(t.box_copy(&game).parent().unwrap()).unwrap();
+        fs::write(t.box_copy(&game), b"MZ").unwrap();
+        let mut p = t.profile();
+        p.app.program = Some(game.clone());
+        t.launch(&p).unwrap();
+        let spec = t.plat.with(|s| s.launches.last().cloned()).unwrap();
+        assert_eq!((spec.exe.as_str(), spec.cwd.as_str(), spec.hidden), (crate::testplat::PROBE_EXE, "C:\\", true));
+        assert_eq!(spec.args, ["start", &folder, &game]);
+        assert_eq!(spec.start_args()[1..3], ["/wait", "/hide_window"]);
+        let allow = t.plat.with(|s| s.monitor_exec_allow.clone());
+        assert!(allow.iter().any(|(p, _)| p == crate::testplat::PROBE_EXE), "the helper is no unknown program: {allow:#?}");
+    }
+
+    #[test]
+    fn a_chosen_program_that_left_the_box_refuses_the_launch() {
+        let t = setup();
+        let mut p = t.profile();
+        p.app.program = Some("C:\\Program Files\\Game\\game.exe".into());
+        let e = t.launch(&p).unwrap_err();
+        assert_eq!(e.exit_code(), zts_core::EX_UNAVAILABLE);
+        assert!(e.to_string().contains("is not in this app's box") && e.to_string().contains("zts programs demo"), "{e}");
+        assert!(t.plat.with(|s| s.launches.is_empty()), "nothing was started");
     }
 }

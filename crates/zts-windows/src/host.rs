@@ -61,6 +61,17 @@ pub struct HostInfo {
     pub volumes: Vec<Volume>,
     /// Steam's folder as `HKCU\Software\Valve\Steam\SteamPath` names it ([`steam_dir_from_registry`]), if it does.
     pub steam_path: Option<String>,
+    /// Where Sandboxie is installed (its `Sandboxie.ini` can be there instead of in the Windows folder).
+    pub sandboxie_dir: Option<String>,
+    /// What the user's Windows starts for `http` and `https` links (`...\UrlAssociations\http\UserChoice`), as checked
+    /// by [`link_class_from_registry`].
+    pub link_classes: Vec<String>,
+}
+
+/// A program id (`MSEdgeHTM`) that may name a key below `HKCU\Software\Classes`, or `None` for anything else.
+pub fn link_class_from_registry(raw: &str) -> Option<String> {
+    let ok = !raw.is_empty() && raw.len() <= 128 && raw.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b));
+    ok.then(|| raw.to_string())
 }
 
 /// The folder a `SteamPath` value names, as a drive path with backslashes, or `None` when the value is no folder
@@ -325,6 +336,16 @@ mod tests {
         // A drive root would close the whole drive; anything that is not a drive path names no folder zts can close.
         for bad in ["", "C:/", "C:\\", "steam", "\\\\server\\share\\Steam", "C:/Steam/../Windows", "C:Steam", "\\\\?\\C:\\Steam"] {
             assert_eq!(steam_dir_from_registry(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn only_a_plain_program_id_names_a_link_class() {
+        for ok in ["MSEdgeHTM", "ChromeHTML", "FirefoxURL-308046B0AF4A39CB", "Opera.Protocol"] {
+            assert_eq!(link_class_from_registry(ok).as_deref(), Some(ok));
+        }
+        for bad in ["", "a\\b", "a\"b", "a]b", "a b", "a\r\n[HKEY_LOCAL_MACHINE", &"x".repeat(129)] {
+            assert_eq!(link_class_from_registry(bad), None, "{bad:?}");
         }
     }
 

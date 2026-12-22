@@ -66,6 +66,7 @@
       <datalist id="executables"></datalist>
       <label>Platform <select id="app-platform"><option value="linux">Linux</option><option value="windows">Windows</option></select></label>
       <label class="check"><input id="app-quiet" type="checkbox"> <span>Quiet mode: only a critical alert interrupts this app; everything else is logged</span></label>
+      <label class="check" id="app-gpu-row" hidden><input id="app-gpu" type="checkbox" checked> <span>Use the graphics card. 3D games need it; turn it off for an app you do not trust at all</span></label>
       <button type="submit" class="primary" id="add-app">Add &amp; check</button>
     </form>
     <p id="import-result" class="feedback" role="status" hidden></p>
@@ -89,9 +90,38 @@
     <button id="recheck" class="quiet" type="button">Check again</button>
   </dialog>
 
+  <dialog id="programs" aria-labelledby="programs-title">
+    <div class="dialog-heading">
+      <h2 id="programs-title">What should Play start?</h2>
+      <button class="icon-button" type="button" data-dismiss="programs" aria-label="Close">×</button>
+    </div>
+    <p id="programs-text"></p>
+    <form id="programs-form">
+      <div id="program-choices" class="choices" role="radiogroup" aria-labelledby="programs-title"></div>
+      <button type="submit" class="primary" id="programs-save">Save</button>
+    </form>
+    <p id="programs-error" class="feedback" role="status" hidden></p>
+  </dialog>
+
+  <dialog id="settings" aria-labelledby="settings-title">
+    <div class="dialog-heading">
+      <h2 id="settings-title">Settings</h2>
+      <button class="icon-button" type="button" data-dismiss="settings" aria-label="Close">×</button>
+    </div>
+    <form id="settings-form" hidden>
+      <label class="check"><input id="set-window" type="checkbox"> <span>Show the app's window</span></label>
+      <label>Window size <select id="set-size"></select></label>
+      <label class="check"><input id="set-fullscreen" type="checkbox"> <span>Start in full screen</span></label>
+      <label class="check"><input id="set-sound" type="checkbox"> <span>Play sound (the app can never record)</span></label>
+      <label>Graphics card <select id="set-gpu"></select></label>
+      <button type="submit" class="primary" id="settings-save">Save</button>
+    </form>
+    <p id="settings-error" class="feedback" role="status" hidden></p>
+  </dialog>
+
   <dialog id="remove" aria-labelledby="remove-title">
     <h2 id="remove-title">Remove this app?</h2>
-    <p>zts deletes its stored copy of the app and the app's saves. The files you added it from are not touched.</p>
+    <p>zts deletes its copy of the app, everything installed inside its sandbox, and its saves. The files you added it from are not touched.</p>
     <p id="remove-error" class="feedback" role="status" hidden></p>
     <div class="actions quit-actions">
       <button id="remove-confirm" class="danger" type="button">Remove</button>

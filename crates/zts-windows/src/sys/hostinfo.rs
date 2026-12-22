@@ -14,11 +14,12 @@ use windows_sys::Win32::System::WindowsProgramming::GetUserNameW;
 use windows_sys::Win32::UI::Shell::GetUserProfileDirectoryW;
 
 use super::{from_wide, last_code, last_error, wide, win_error, Handle};
-use crate::host::{steam_dir_from_registry, HostInfo, Volume, VolumeKind};
+use crate::host::{link_class_from_registry, steam_dir_from_registry, HostInfo, Volume, VolumeKind};
 
 const PROFILE_LIST: &str = "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\ProfileList";
 /// Where Steam writes its folder (`SteamPath`), under HKCU.
 const STEAM_KEY: &str = "Software\\Valve\\Steam";
+const LINK_CHOICES: &str = "Software\\Microsoft\\Windows\\Shell\\Associations\\UrlAssociations";
 
 /// A string value (REG_SZ, or REG_EXPAND_SZ expanded).
 pub(crate) fn reg_string(root: HKEY, sub: &str, value: &str) -> io::Result<String> {
@@ -221,5 +222,13 @@ pub fn gather() -> io::Result<HostInfo> {
         // No Steam (or no readable value) leaves only the default places closed; a value that names no folder below a
         // drive is passed over the same way.
         steam_path: reg_string(HKEY_CURRENT_USER, STEAM_KEY, "SteamPath").ok().and_then(|s| steam_dir_from_registry(&s)),
+        sandboxie_dir: super::sbie::install_dir().ok(),
+        link_classes: ["http", "https"]
+            .iter()
+            .flat_map(|scheme| [format!("{LINK_CHOICES}\\{scheme}\\UserChoice"), format!("{LINK_CHOICES}\\{scheme}\\UserChoiceLatest\\ProgId")])
+            .filter_map(|key| reg_string(HKEY_CURRENT_USER, &key, "ProgId").ok().and_then(|id| link_class_from_registry(&id)))
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect(),
     })
 }

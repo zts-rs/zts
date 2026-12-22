@@ -23,6 +23,10 @@
   C:\Program Files\zts, is one), and checks that first, before anything is changed. The PATH entry, the
   shortcuts and the Explorer entry are the ones of the account that runs the script.
 
+  With the last install recorded on this account it also takes out the access entries the installer added for
+  Performance Log Users on the two Windows trace providers (recorded in HKLM\SOFTWARE\zts\TraceAccess), and only
+  those. Windows applies that at the next restart.
+
 .PARAMETER InstallDir
   Where zts was installed. Default: C:\Program Files\zts (the Program Files folder of this Windows).
 #>
@@ -370,6 +374,41 @@ function Test-OwnFile([string]$file) {
     return ''
 }
 
+# Takes out the access entry the installer added on each recorded trace provider: Allow, Performance Log Users, exactly
+# TRACELOG_GUID_ENABLE (0x80). Any other entry stays, and so does everything when another zts install is recorded on
+# this account (it needs the entry). Returns what happened, as text for the summary.
+function Remove-TraceAccess {
+    $record = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('SOFTWARE\zts\TraceAccess')
+    if (-not $record) { return 'absent' }
+    try { $guids = @($record.GetValueNames()) } finally { $record.Close() }
+    $installs = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($recordRoot)
+    if ($installs) {
+        try { $others = $installs.SubKeyCount } finally { $installs.Close() }
+        if ($others -gt 0) { return 'kept (another zts install uses it)' }
+    }
+    if (-not (Test-Elevated)) { return 'kept (needs an elevated PowerShell)' }
+    $key = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('SYSTEM\CurrentControlSet\Control\WMI\Security', $true)
+    try {
+        foreach ($guid in $guids) {
+            $bytes = $key.GetValue($guid)
+            if (-not $bytes) { continue }
+            $sd = New-Object Security.AccessControl.RawSecurityDescriptor -ArgumentList ([byte[]]$bytes), 0
+            for ($i = $sd.DiscretionaryAcl.Count - 1; $i -ge 0; $i--) {
+                $ace = $sd.DiscretionaryAcl[$i]
+                if (($ace.AceType -eq [Security.AccessControl.AceType]::AccessAllowed) -and ($ace.SecurityIdentifier.Value -eq 'S-1-5-32-559') -and ($ace.AccessMask -eq 0x80)) {
+                    $sd.DiscretionaryAcl.RemoveAce($i)
+                    $out = New-Object byte[] $sd.BinaryLength
+                    $sd.GetBinaryForm($out, 0)
+                    $key.SetValue($guid, $out, [Microsoft.Win32.RegistryValueKind]::Binary)
+                    break
+                }
+            }
+        }
+    } finally { $key.Close() }
+    [Microsoft.Win32.Registry]::LocalMachine.DeleteSubKeyTree('SOFTWARE\zts\TraceAccess', $false)
+    return 'removed (Windows applies it at the next restart)'
+}
+
 try {
     if ([string]::IsNullOrWhiteSpace($InstallDir) -or $InstallDir -notmatch '^[A-Za-z]:\\' -or $InstallDir -match '[\x00-\x1F"<>|*?]') {
         throw "InstallDir must be an absolute path such as C:\Program Files\zts: $InstallDir"
@@ -472,6 +511,7 @@ try {
             }
         }
         Remove-InstallRecord $InstallDir
+        $traceState = Remove-TraceAccess
     } finally {
         $lock.ReleaseMutex()
         $lock.Dispose()
@@ -509,6 +549,7 @@ try {
     Write-Host "  Start menu entry:   $menuState"
     Write-Host "  PATH entry:         $pathState"
     Write-Host "  Install folder:     $folderState"
+    Write-Host "  Trace access:       $traceState"
     Write-Host 'The zts store (C:\zts\<your SID>) and Sandboxie-Plus were not touched.'
     if ($left.Count -gt 0) { throw ('could not delete: ' + ($left -join ', ')) }
     exit 0

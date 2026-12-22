@@ -38,10 +38,15 @@ pub const SHELL_FOLDER_KEYS: &[&str] = &[
     "HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Shell Folders",
 ];
 
+/// Windows' list of user profiles.
+const PROFILE_LIST: &str = "HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\ProfileList";
+/// The box's own `C:\Users\Public` (`PUBLIC`): shared documents, and the shortcuts of an install "for all users".
+const PUBLIC: &str = "Public";
+
 /// Folders created in the private home before launch (relative).
 pub fn home_folders() -> Vec<&'static str> {
     let mut v: Vec<&'static str> = Vec::new();
-    for (_, rel) in KNOWN_FOLDERS.iter().chain(&[("", "AppData\\Local\\Temp")]) {
+    for (_, rel) in KNOWN_FOLDERS.iter().chain(&[("", "AppData\\Local\\Temp"), ("", "Public\\Desktop"), ("", "Public\\Documents")]) {
         if !v.contains(rel) {
             v.push(rel);
         }
@@ -70,9 +75,18 @@ fn reg_escape(s: &str) -> String {
     s.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
+/// `s` as the `REG_EXPAND_SZ` data of a `.reg` file.
+fn reg_expand_sz(s: &str) -> String {
+    let bytes: Vec<String> = s.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).map(|b| format!("{b:02x}")).collect();
+    format!("hex(2):{}", bytes.join(","))
+}
+
 /// `.reg` text (UTF-16 is not needed: `reg import` accepts this ASCII form
-/// with CRLF line ends) for both shell-folder keys.
-pub fn reg_file(home: &str) -> String {
+/// with CRLF line ends) for both shell-folder keys, and for where the user's
+/// profile (`sid`) and the shared one are. Before Windows creates a known folder
+/// (`KF_FLAG_CREATE`) it opens the profile folder, and the real one is closed:
+/// every such call of an installer or a game failed with "access denied".
+pub fn reg_file(home: &str, sid: &str) -> String {
     let mut r = String::from("Windows Registry Editor Version 5.00\r\n\r\n");
     for key in SHELL_FOLDER_KEYS {
         r.push_str(&format!("[{key}]\r\n"));
@@ -81,7 +95,22 @@ pub fn reg_file(home: &str) -> String {
         }
         r.push_str("\r\n");
     }
+    r.push_str(&format!("[{PROFILE_LIST}]\r\n\"Public\"={}\r\n\r\n", reg_expand_sz(&winpath::join(home, PUBLIC))));
+    r.push_str(&format!("[{PROFILE_LIST}\\{sid}]\r\n\"ProfileImagePath\"={}\r\n\r\n", reg_expand_sz(home)));
     r
+}
+
+/// Links the box opens with zts's own message instead of a browser, next to what the user chose ([`HostInfo::link_classes`]).
+const LINK_CLASSES: &[&str] = &["http", "https", "MSEdgeHTM"];
+
+/// `.reg` text (below [`reg_file`]'s) that makes a web link in the box start `helper` (`zts-probe.exe link <address>`).
+/// The box is offline, so a browser there shows nothing, and it reads its own saved logins as it starts: in the private
+/// home that is zts's decoy, and an installer or a game that opened its web site was killed for it.
+pub fn link_reg(host: &HostInfo, helper: &str) -> String {
+    let command = reg_escape(&format!("\"{helper}\" link \"%1\""));
+    let mut classes: Vec<&str> = LINK_CLASSES.to_vec();
+    classes.extend(host.link_classes.iter().map(String::as_str).filter(|c| !LINK_CLASSES.contains(c)));
+    classes.iter().map(|c| format!("[HKEY_CURRENT_USER\\Software\\Classes\\{c}\\shell\\open\\command]\r\n@=\"{command}\"\r\n\r\n")).collect()
 }
 
 /// The boxed program's whole environment (the host environment is never
@@ -116,7 +145,7 @@ pub fn box_env(host: &HostInfo, home: &str) -> Vec<(String, String)> {
         v("CommonProgramFiles(x86)", winpath::join(&pf86, "Common Files")),
         v("ProgramData", host.program_data.clone()),
         v("ALLUSERSPROFILE", host.program_data.clone()),
-        v("PUBLIC", h("Public")),
+        v("PUBLIC", h(PUBLIC)),
         v("USERNAME", host.user.clone()),
         v("USERPROFILE", home.to_string()),
         v("HOMEDRIVE", home_drive),
@@ -131,7 +160,7 @@ pub fn box_env(host: &HostInfo, home: &str) -> Vec<(String, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::boxcfg::tests::host;
+    use crate::boxcfg::tests::{host, SID};
 
     const HOME: &str = "C:\\zts\\S-1-5-21-1000\\apps\\0123456789abcdef\\home";
 
@@ -156,7 +185,7 @@ mod tests {
 
     #[test]
     fn reg_file_format() {
-        let r = reg_file(HOME);
+        let r = reg_file(HOME, SID);
         assert!(r.starts_with("Windows Registry Editor Version 5.00\r\n\r\n"));
         for k in SHELL_FOLDER_KEYS {
             assert!(r.contains(&format!("[{k}]\r\n")), "{k}");
@@ -164,7 +193,30 @@ mod tests {
         assert!(r.contains("\"AppData\"=\"C:\\\\zts\\\\S-1-5-21-1000\\\\apps\\\\0123456789abcdef\\\\home\\\\AppData\\\\Roaming\"\r\n"), "{r}");
         assert!(!r.replace("\r\n", "").contains('\n'), "CRLF only");
         // A quote in a path can't break out of the value.
-        assert!(reg_file("C:\\a\"b").contains("C:\\\\a\\\"b"));
+        assert!(reg_file("C:\\a\"b", SID).contains("C:\\\\a\\\"b"));
+    }
+
+    /// Windows creates a known folder (`KF_FLAG_CREATE`: installers, saves) only after it opened the user's profile
+    /// folder, which is closed: every such call failed with "access denied". In the box the profile is the home.
+    #[test]
+    fn the_profile_the_box_sees_is_the_home() {
+        let r = reg_file(HOME, SID);
+        let list = "HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\ProfileList";
+        let hex = |s: &str| s.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(",");
+        assert!(r.contains(&format!("[{list}\\{SID}]\r\n\"ProfileImagePath\"=hex(2):{}\r\n", hex(HOME))), "{r}");
+        assert!(r.contains(&format!("[{list}]\r\n\"Public\"=hex(2):{}\r\n", hex(&format!("{HOME}\\Public")))), "{r}");
+        for d in ["Public\\Desktop", "Public\\Documents"] {
+            assert!(home_folders().contains(&d), "{d}");
+        }
+    }
+
+    #[test]
+    fn a_web_link_in_the_box_starts_no_browser() {
+        let r = link_reg(&host(), "C:\\Program Files\\zts\\zts-probe.exe");
+        for class in ["http", "https", "MSEdgeHTM", "ChromeHTML"] {
+            let want = format!("[HKEY_CURRENT_USER\\Software\\Classes\\{class}\\shell\\open\\command]\r\n@=\"\\\"C:\\\\Program Files\\\\zts\\\\zts-probe.exe\\\" link \\\"%1\\\"\"\r\n");
+            assert!(r.contains(&want), "{class}: {r}");
+        }
     }
 
     #[test]

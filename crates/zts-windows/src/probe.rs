@@ -119,6 +119,8 @@ pub struct ProbeSetup<'a> {
     pub chain_folders: Vec<String>,
     /// Closed folders the probe must not list (chain siblings, …).
     pub extra_closed_dirs: Vec<String>,
+    /// The `Sandboxie.ini` files this PC has: closed, so the probe must not read them.
+    pub sandboxie_inis: Vec<String>,
     pub box_name: &'a str,
     pub job_name: &'a str,
     pub pipe_name: &'a str,
@@ -284,6 +286,11 @@ pub fn checks(setup: &ProbeSetup<'_>, files: &[TestFile], src: &dyn AliasSource)
     ];
     for (id, d) in lists {
         add(format!("list:{id}"), List, d, Denied);
+    }
+    for (i, f) in setup.sandboxie_inis.iter().enumerate() {
+        for (kind, a) in aliases(setup, f, src) {
+            add(format!("read:sandboxie-ini-{i}:{kind}"), Read, a, Denied);
+        }
     }
     for (i, d) in setup.extra_closed_dirs.iter().enumerate() {
         add(format!("list:extra-{i}"), List, d.clone(), Denied);
@@ -837,6 +844,7 @@ mod tests {
             top_dir: "zts-probe-0a1b",
             chain_folders: vec!["C:\\zts".into()],
             extra_closed_dirs: vec![],
+            sandboxie_inis: vec!["C:\\Windows\\Sandboxie.ini".into()],
             box_name: "zts_0123456789abcdef",
             job_name: "zts_0123456789abcdef_1",
             pipe_name: "\\\\.\\pipe\\zts_ctl_0123456789abcdef",
@@ -922,6 +930,9 @@ mod tests {
             assert!(has(ProbeOp::List, d, Expect::Denied), "{d}");
         }
         assert!(has(ProbeOp::OpenDevice, "\\Device\\Afd", Expect::Denied));
+        for (_, a) in aliases(&s, "C:\\Windows\\Sandboxie.ini", &Src) {
+            assert!(has(ProbeOp::Read, &a, Expect::Denied), "{a}");
+        }
         assert!(has(ProbeOp::Read, "\\\\localhost\\C$\\Windows\\win.ini", Expect::Denied));
         assert!(has(ProbeOp::OpenIpc, "\\RPC Control\\DNSResolver", Expect::Denied));
         assert!(has(ProbeOp::Write, "C:\\zts\\S-1-5-21-1000\\apps\\0123456789abcdef\\app\\files\\zts-probe-0a1b-write.txt", Expect::Denied));

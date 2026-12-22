@@ -4,6 +4,9 @@
  * it only opens, lists and (in its own home) creates small new files; it
  * never overwrites or deletes anything and never sends data anywhere.
  *
+ * It also starts a title in a folder that Start.exe cannot pass on (see start_program), and stands in for the
+ * browser when a title opens a web page (see open_link).
+ *
  * Usage:  win_probe.exe <plan file> <SbieIni.exe> <nonce> <plan sha256> <report pipe>
  *         <report pipe> is \\.\pipe\zrp-<32 lowercase hex>, the one pipe zts reserved for this
  *         run and the box was granted for the probe's lifetime (Start.exe carries neither
@@ -73,6 +76,7 @@
 #define WIN32_LEAN_AND_MEAN
 #include <winsock2.h>
 #include <windows.h>
+#include <shellapi.h>
 #include <winternl.h>
 #include <fcntl.h>
 #include <io.h>
@@ -675,7 +679,66 @@ static const char *validate_plan(const char *buf, size_t len) {
     return n ? NULL : "the plan has no checks";
 }
 
+/* `win_probe.exe start <folder> <program> [<args>...]`: the title's own start, when its folder is too long a name for
+ * Start.exe (platform.rs MAX_START_FOLDER). Runs in the box like the program it starts: in <folder>, with the rest of
+ * this command line as it is, and with the exit code of that program. zts starts it hidden (it is a console program),
+ * so the program's own window is asked for by name. */
+static int start_program(const wchar_t *folder, const wchar_t *program) {
+    const wchar_t *rest = GetCommandLineW();
+    int quoted = 0;
+    /* Past this program, `start` and the folder: none of them holds a quote. */
+    for (int skipped = 0; skipped < 3; skipped++) {
+        while (*rest && (quoted || (*rest != L' ' && *rest != L'\t'))) {
+            if (*rest == L'"') quoted = !quoted;
+            rest++;
+        }
+        while (*rest == L' ' || *rest == L'\t') rest++;
+    }
+    wchar_t *line = _wcsdup(rest);
+    if (!line) return 70;
+    STARTUPINFOW si = {.cb = sizeof si, .dwFlags = STARTF_USESHOWWINDOW, .wShowWindow = SW_SHOWNORMAL};
+    PROCESS_INFORMATION pi;
+    HANDLE child = NULL;
+    DWORD why = 0;
+    if (CreateProcessW(program, line, NULL, NULL, FALSE, 0, NULL, folder, &si, &pi)) {
+        CloseHandle(pi.hThread);
+        child = pi.hProcess;
+    } else if ((why = GetLastError()) == ERROR_ELEVATION_REQUIRED) {
+        /* Asks for administrator rights: only the shell starts those. */
+        const wchar_t *args = rest;
+        for (quoted = 0; *args && (quoted || (*args != L' ' && *args != L'\t')); args++)
+            if (*args == L'"') quoted = !quoted;
+        SHELLEXECUTEINFOW x = {.cbSize = sizeof x, .fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC, .lpFile = program, .lpParameters = args, .lpDirectory = folder, .nShow = SW_SHOWNORMAL};
+        why = ShellExecuteExW(&x) ? 0 : GetLastError();
+        child = x.hProcess;
+    }
+    free(line);
+    if (!child) {
+        wchar_t text[600];
+        _snwprintf(text, 599, L"This program could not be started (Windows error %lu):\n%.500ls", why, program);
+        text[599] = 0;
+        MessageBoxW(NULL, text, L"zts", MB_ICONERROR);
+        return 1;
+    }
+    DWORD code = 1;
+    WaitForSingleObject(child, INFINITE);
+    GetExitCodeProcess(child, &code);
+    return (int)code;
+}
+
+/* win_probe.exe link <address>: what the box starts for a web link (folders.rs link_reg). The box has no network. */
+static int open_link(const wchar_t *address) {
+    wchar_t text[800];
+    FreeConsole();
+    _snwprintf(text, 799, L"This app wanted to open a web page:\n\n%.500ls\n\nzts keeps the app offline, so the page was not opened. If you trust the address, open it in your own browser.", address);
+    text[799] = 0;
+    MessageBoxW(NULL, text, L"zts", MB_ICONINFORMATION | MB_SETFOREGROUND);
+    return 0;
+}
+
 int wmain(int argc, wchar_t **argv) {
+    if (argc == 3 && wcscmp(argv[1], L"link") == 0) return open_link(argv[2]);
+    if (argc >= 4 && wcscmp(argv[1], L"start") == 0) return start_program(argv[2], argv[3]);
     if (argc != 5 && argc != 6) {
         fprintf(stderr, "usage: win_probe <plan file> <SbieIni.exe> <nonce> <plan sha256> [<report pipe>]\n");
         return 64;

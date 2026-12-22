@@ -18,6 +18,7 @@ pub mod policy;
 pub mod preflight;
 pub mod private;
 pub mod profile;
+pub mod programs;
 pub mod store;
 pub mod tools;
 

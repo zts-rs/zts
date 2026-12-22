@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 
 use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
 use zts_core::profile::AppKind;
-use zts_ui::{import, single, startup, Alert, Check, CloseDecision, Library, Readiness, Ui};
+use zts_ui::{import, single, startup, Alert, Check, CloseDecision, Library, Programs, Readiness, Settings, Ui};
 
 type SharedUi = Arc<Mutex<Ui>>;
 
@@ -59,13 +59,13 @@ async fn inspect_source(path: String, only_file: Option<bool>) -> Result<import:
 }
 
 #[tauri::command]
-async fn add_app(path: String, name: String, executable: String, kind: AppKind, silent: bool) -> Result<Check, String> {
-    command(move |ui| ui.add(Path::new(&path), &name, &executable, kind, silent)).await
+async fn add_app(path: String, name: String, executable: String, kind: AppKind, silent: bool, gpu: bool) -> Result<Check, String> {
+    command(move |ui| ui.add(Path::new(&path), &name, &executable, kind, silent, gpu)).await
 }
 
 #[tauri::command]
-async fn verify_app(name: String) -> Result<Check, String> {
-    command(move |ui| ui.verify(&name)).await
+async fn verify_app(name: String, quick: bool) -> Result<Check, String> {
+    command(move |ui| ui.verify(&name, quick)).await
 }
 
 /// Starts the title; `quiet` ("Play quietly") runs a title that is not silent in silent mode this once. A quiet start
@@ -126,8 +126,29 @@ fn watch_quiet_title(ui: &SharedUi, window: &tauri::WebviewWindow, name: &str) {
 }
 
 #[tauri::command]
+async fn programs(name: String) -> Result<Programs, String> {
+    command(move |ui| ui.programs(&name)).await
+}
+
+/// `program`: a program from the title's box, or none for the added file. Under the launcher's mutex, like Play.
+#[tauri::command]
+async fn choose_program(ui: State<'_, SharedUi>, name: String, program: Option<String>) -> Result<(), String> {
+    with_ui(ui.inner().clone(), move |ui| ui.choose_program(&name, program.as_deref())).await
+}
+
+#[tauri::command]
+async fn settings(name: String) -> Result<Settings, String> {
+    command(move |ui| ui.settings(&name)).await
+}
+
+#[tauri::command]
+async fn change_settings(ui: State<'_, SharedUi>, name: String, settings: Settings) -> Result<(), String> {
+    with_ui(ui.inner().clone(), move |ui| ui.change_settings(&name, &settings)).await
+}
+
+#[tauri::command]
 async fn stop(instance: String) -> Result<(), String> {
-    command(move |ui| ui.stop(&instance)).await
+    command(move |mut ui| ui.stop(&instance)).await
 }
 
 #[tauri::command]
@@ -207,7 +228,7 @@ fn main() {
             }
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![library, doctor, initial_target, inspect_source, add_app, verify_app, play, stop, resume_once, remove_app, alerts, confirm_close])
+        .invoke_handler(tauri::generate_handler![library, doctor, initial_target, inspect_source, add_app, verify_app, play, programs, choose_program, settings, change_settings, stop, resume_once, remove_app, alerts, confirm_close])
         .on_window_event(|window, event| match event {
             WindowEvent::DragDrop(tauri::DragDropEvent::Drop { paths, .. }) => {
                 if let Some(path) = paths.first().and_then(|path| path.to_str()) {

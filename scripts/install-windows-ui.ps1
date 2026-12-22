@@ -32,6 +32,13 @@
   stay together, and the sandbox must be able to read that folder. The sandbox closes the whole user profile,
   so a folder inside it (for example %LOCALAPPDATA%) cannot work: zts then refuses to start any app.
 
+  Run elevated, it also allows the group Performance Log Users to turn on the two Windows trace providers zts
+  monitors apps with (Microsoft-Windows-Kernel-Process and Microsoft-Windows-Kernel-File). Windows 11 lets only
+  administrators do that by default, and zts runs without administrator rights. It is one added access entry per
+  provider, for the whole machine: members of that group (none by default) can then see which programs start
+  and which files are opened on this PC. HKLM\SOFTWARE\zts\TraceAccess records what was added, and the
+  uninstaller takes exactly that out again.
+
 .PARAMETER SourceDir
   Folder that holds zts.exe, zts-probe.exe, zts-ui.exe and zts.ico. Default: the folder this script is in.
 
@@ -296,6 +303,46 @@ public static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint Msg, UIntPtr wP
     }
 }
 
+# Allow Performance Log Users (S-1-5-32-559) to turn on the two kernel trace providers: TRACELOG_GUID_ENABLE (0x80) and
+# nothing else, added to the access list Windows already has for each. Returns what happened, as text for the summary.
+$traceProviders = @('22fb2cd6-0e7b-422b-a0c7-2fad1fd0e716', 'edd08927-9cc4-4e65-b970-c2560fb5c289')
+function Test-TraceAccess([string]$guid) {
+    $key = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('SYSTEM\CurrentControlSet\Control\WMI\Security')
+    if (-not $key) { return $false }
+    try { $bytes = $key.GetValue($guid) } finally { $key.Close() }
+    if (-not $bytes) { return $false }
+    $sd = New-Object Security.AccessControl.RawSecurityDescriptor -ArgumentList ([byte[]]$bytes), 0
+    foreach ($ace in $sd.DiscretionaryAcl) {
+        if (($ace.AceType -eq [Security.AccessControl.AceType]::AccessAllowed) -and ($ace.SecurityIdentifier.Value -eq 'S-1-5-32-559') -and (($ace.AccessMask -band 0x80) -ne 0)) { return $true }
+    }
+    return $false
+}
+function Grant-TraceAccess {
+    if (-not (Test-Elevated)) { return 'NOT set (needs an elevated PowerShell): zts cannot start apps from an account without administrator rights' }
+    if (-not ('ZtsNative.Etw' -as [type])) {
+        Add-Type -Namespace ZtsNative -Name Etw -MemberDefinition @'
+[DllImport("advapi32.dll")]
+public static extern uint EventAccessControl(ref Guid Guid, uint Operation, byte[] Sid, uint Rights, [MarshalAs(UnmanagedType.U1)] bool AllowOrDeny);
+'@
+    }
+    $sid = New-Object Security.Principal.SecurityIdentifier 'S-1-5-32-559'
+    $sidBytes = New-Object byte[] $sid.BinaryLength
+    $sid.GetBinaryForm($sidBytes, 0)
+    $added = 0
+    foreach ($guid in $traceProviders) {
+        if (Test-TraceAccess $guid) { continue }
+        # The record first: an entry with no record would never be taken out again.
+        $record = [Microsoft.Win32.Registry]::LocalMachine.CreateSubKey('SOFTWARE\zts\TraceAccess')
+        try { $record.SetValue($guid, 1, [Microsoft.Win32.RegistryValueKind]::DWord) } finally { $record.Close() }
+        $g = [Guid]$guid
+        # EventSecurityAddDACL = 2: adds one entry to the list that is there.
+        $code = [ZtsNative.Etw]::EventAccessControl([ref]$g, 2, $sidBytes, 0x80, $true)
+        if ($code -ne 0 -or -not (Test-TraceAccess $guid)) { throw "could not allow Performance Log Users to use the trace provider $guid (Windows error $code). zts is installed, but it cannot start apps without administrator rights. Run this script again." }
+        $added++
+    }
+    return $(if ($added -gt 0) { 'Performance Log Users may now turn on the process and file trace providers' } else { 'already allowed for Performance Log Users' })
+}
+
 try {
     if (-not (Test-AbsoluteDir $InstallDir $true)) { throw "InstallDir must be an absolute path such as C:\Program Files\zts: $InstallDir" }
     if (-not (Test-AbsoluteDir $SourceDir $false)) { throw "SourceDir must be an absolute path: $SourceDir" }
@@ -361,12 +408,14 @@ try {
     }
 
     Send-EnvironmentChange
+    $traceState = Grant-TraceAccess
 
     Write-Host "zts installed in $InstallDir"
     Write-Host ('  PATH:       ' + $(if ($pathAdded) { 'added to your user PATH (open a new terminal to use `zts`)' } else { 'already on your user PATH' }))
     Write-Host "  Shortcuts:  $desktopLink"
     Write-Host "              $menuLink"
     Write-Host '  Explorer:   right-click an .exe or a game folder and choose "Run in zts"'
+    Write-Host "  Monitoring: $traceState"
     Write-Host 'Windows setup (Sandboxie-Plus, the zts store, Performance Log Users) is not done by this script: see README.md.'
 
     $me = [Security.Principal.WindowsIdentity]::GetCurrent().Name

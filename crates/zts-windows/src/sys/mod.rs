@@ -25,7 +25,7 @@ use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, LocalFree, HANDL
 
 use zts_core::backend::Diagnostic;
 use zts_core::monitor::BehaviorMonitor;
-use zts_core::preflight::{PreflightChecker, PreflightReport};
+use zts_core::preflight::{PreflightChecker, PreflightReport, Verified};
 use zts_core::store::Store;
 use zts_core::{Result, ZtsError};
 
@@ -180,6 +180,10 @@ impl Platform for WinPlatform {
     fn sandboxie_dir(&self) -> Option<String> {
         Some(self.sbie.install_dir().to_string())
     }
+    fn probe_exe(&self) -> io::Result<String> {
+        let probe = std::env::current_exe()?.with_file_name("zts-probe.exe");
+        probe.to_str().map(str::to_string).ok_or_else(|| io::Error::other("probe path is not UTF-8"))
+    }
     fn procs(&self) -> Arc<dyn ProcessCtl> {
         self.procs.clone()
     }
@@ -198,8 +202,8 @@ impl Platform for WinPlatform {
     }
     fn launch(&self, spec: &LaunchSpec, job: &dyn JobCtl) -> io::Result<ProcId> {
         let start = self.sbie.start_exe();
-        let mut argv = vec![start.clone(), format!("/box:{}", spec.box_name), "/wait".into(), spec.exe.clone()];
-        argv.extend(spec.args.iter().cloned());
+        let mut argv = vec![start.clone()];
+        argv.extend(spec.start_args());
         self.procs.spawn_in_job(&start, &argv, &spec.cwd, Some(spec.env.as_slice()), job.name())
     }
     fn exit_code(&self, p: ProcId) -> io::Result<Option<i32>> {
@@ -261,9 +265,7 @@ impl Platform for WinPlatform {
         // Start.exe has returned, a report with nobody connected gets only a short grace.
         let deadline = ProbeDeadline::new(Duration::from_secs(120), Duration::from_secs(5));
         let ms = |d: Duration| u32::try_from(d.as_millis()).unwrap_or(u32::MAX);
-        let exe = std::env::current_exe()?;
-        let probe = exe.with_file_name("zts-probe.exe");
-        let probe = probe.to_str().ok_or_else(|| io::Error::other("probe path is not UTF-8"))?.to_string();
+        let probe = self.probe_exe()?;
         if !Path::new(&probe).is_file() {
             return Err(io::Error::new(io::ErrorKind::NotFound, format!("{probe} is missing (it is installed next to zts.exe)")));
         }
@@ -305,9 +307,10 @@ impl Platform for WinPlatform {
             // short slices so that a report that FAILED meanwhile (a refused client, a read error) is the error
             // that is reported at once, not hidden behind the launcher until the deadline; the caller then ends the
             // box (job and box) before it does anything else.
-            loop {
-                if self.procs.wait(p, ms(deadline.left().min(Duration::from_millis(100))))?.is_some() {
-                    break;
+            let started = std::time::Instant::now();
+            let launcher_exit = loop {
+                if let Some(code) = self.procs.wait(p, ms(deadline.left().min(Duration::from_millis(100))))? {
+                    break code;
                 }
                 if capture.poll_failed() {
                     return match capture.finish(Duration::ZERO) {
@@ -318,11 +321,14 @@ impl Platform for WinPlatform {
                 if deadline.left().is_zero() {
                     return Err(io::Error::new(io::ErrorKind::TimedOut, "the probe did not finish within the 120 s deadline (connecting, checking, reporting and exiting)"));
                 }
-            }
+            };
             // From the launcher's return, a report with NOBODY connected gets only the short grace (re-read as the
             // state changes); anything that is connected, or being checked right now, gets what is left of the deadline.
             let launcher_returned = std::time::Instant::now();
-            let bytes = capture.finish_after_launcher(&deadline, launcher_returned, &state)?;
+            // The exit code decides nothing; it is the only trace Start.exe leaves (it runs /silent) when no probe came.
+            let bytes = capture
+                .finish_after_launcher(&deadline, launcher_returned, &state)
+                .map_err(|e| io::Error::new(e.kind(), format!("{e} [Start.exe returned {launcher_exit} after {:.1} s]", (launcher_returned - started).as_secs_f32())))?;
             let who = client.lock().unwrap_or_else(|e| e.into_inner()).clone().ok_or_else(|| io::Error::other("the probe's report arrived without a checked sender"))?;
             // The sender must be gone too (not merely done writing), confirmed on the very handle that was checked.
             if !who.wait_exit(ms(deadline.left()))? {
@@ -393,10 +399,10 @@ pub fn open_store(access: crate::layout::StoreAccess) -> Result<Store> {
 }
 
 /// The Windows preflight (core checks + reparse points + alternate streams).
-pub fn preflight(store: &Store, app: &str) -> Result<PreflightReport> {
+pub fn preflight(store: &Store, app: &str, verified: Option<&Verified>) -> Result<(PreflightReport, Verified)> {
     let profile = store.load_profile(app)?;
     let manifest = store.load_manifest(app)?;
     let files = store.files_dir(app)?;
     let mods = store.mods_dir(app)?;
-    WindowsPreflight { core: PreflightChecker { profile: &profile, app_root: &files, mods_root: &mods, manifest: manifest.as_ref() }, probe: &fsx::WinFs }.run()
+    WindowsPreflight { core: PreflightChecker { profile: &profile, app_root: &files, mods_root: &mods, manifest: manifest.as_ref(), verified }, probe: &fsx::WinFs }.run_recording()
 }

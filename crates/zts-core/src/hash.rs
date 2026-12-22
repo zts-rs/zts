@@ -22,7 +22,7 @@ pub fn sha256_bytes(data: &[u8]) -> String {
 
 pub fn sha256_reader<R: Read>(mut r: R) -> io::Result<String> {
     let mut h = Sha256::new();
-    let mut buf = vec![0u8; 64 * 1024];
+    let mut buf = vec![0u8; 1 << 20];
     loop {
         let n = r.read(&mut buf)?;
         if n == 0 {

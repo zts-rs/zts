@@ -27,6 +27,26 @@ install -m 0755 -- "$target/release/zts-ui" "$bin/zts-ui"
 install -m 0755 -- "$root/scripts/zts-linux" "$bin/zts"
 install -m 0755 -- "$target/release/zts" "$bin/zts-bin"
 install -m 0755 -- "$target/release/zts-init" "$bin/zts-init"
+
+# The sandbox's sound card: an ALSA plugin, and its 32-bit build for old Windows games. zts works without it, but then
+# an app can play only one sound stream at a time.
+plugin="$prefix/lib/zts"
+source="$root/crates/zts-linux/alsa/zts_pcm.c"
+build=$(mktemp -d)
+trap 'rm -f -- "$build"/zts-alsa.so "$build"/zts-alsa32.so; rmdir -- "$build"' EXIT
+flags=(-shared -fPIC -DPIC -O2 -Wall -Wextra)
+if cc "${flags[@]}" -o "$build/zts-alsa.so" "$source" -lasound; then
+    install -d -- "$plugin"
+    install -m 0755 -- "$build/zts-alsa.so" "$plugin/zts-alsa.so"
+    if cc -m32 "${flags[@]}" -o "$build/zts-alsa32.so" "$source" -lasound 2>/dev/null; then
+        install -m 0755 -- "$build/zts-alsa32.so" "$plugin/zts-alsa32.so"
+    else
+        printf 'Note: no 32-bit ALSA development files; 32-bit games use the simple sound output.\n' >&2
+    fi
+else
+    printf 'Note: the sound plugin was not built (a C compiler and the ALSA headers are needed); apps use the simple sound output.\n' >&2
+fi
+
 install -m 0644 -- "$icon" "$share/icons/hicolor/scalable/apps/zts.svg"
 install -m 0644 -- "$png" "$share/icons/hicolor/256x256/apps/zts.png"
 

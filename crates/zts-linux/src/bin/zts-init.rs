@@ -6,8 +6,13 @@
 //! 2. install the seccomp user-notify filter and send the listener fd
 //!    (or an error code if the kernel refused),
 //! 3. wait for "go"; anything else → exit without running the program,
-//! 4. close the socket and the listener (CLOEXEC as well), exec the program.
-//!    For Wine, stay alive to flush its registry before the namespace exits.
+//! 4. close the socket and the listener (CLOEXEC as well), start the program,
+//! 5. stay until it and every program it left running have ended (a launcher
+//!    closes itself once the game runs), then let Wine save its registry.
+//!
+//! Run as `xdg-open` (zts puts it in that place) it only says that a web page
+//! was not opened: a browser in the sandbox has no network, and it would read
+//! the decoys at its own place and end the title.
 //!
 //! The program can therefore never run unmonitored unless the supervisor
 //! explicitly allowed it (lab test hook), and it never holds the listener.
@@ -52,7 +57,7 @@ fn main() {
     use std::io::{Read, Write};
     use std::os::fd::AsRawFd;
     use std::os::unix::net::UnixStream;
-    use std::os::unix::process::{CommandExt, ExitStatusExt};
+    use std::os::unix::process::ExitStatusExt;
     use std::time::Duration;
     use zts_linux::fdpass::{send_with_fd, MSG_ERROR, MSG_NOTIFY_FD, REPLY_GO};
     use zts_linux::seccomp::install_notify_filter;
@@ -63,6 +68,11 @@ fn main() {
     }
 
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
+    if std::env::args_os().next().is_some_and(|me| std::path::Path::new(&me).ends_with("xdg-open")) {
+        let what = args.first().map(|a| a.to_string_lossy().into_owned()).unwrap_or_default();
+        eprintln!("zts: the app wanted to open {what:?}; zts keeps it offline, so nothing was opened");
+        return;
+    }
     let (ctl, wineserver, cmd) = match args.as_slice() {
         [flag, ctl, dd, cmd @ ..] if flag == "--ctl" && dd == "--" && !cmd.is_empty() => (ctl, None, cmd),
         [flag, ctl, wine_flag, server, dd, cmd @ ..]
@@ -103,30 +113,34 @@ fn main() {
     }
     drop(sock);
 
-    let mut target = std::process::Command::new(&cmd[0]);
-    target.args(&cmd[1..]);
-    if let Some(server) = wineserver {
-        let status = target.status().unwrap_or_else(|e| fail(format!("starting Wine: {e}")));
-        // Both helpers stay in the same monitored, killable sandbox as Wine.
-        // Policy kills and explicit kills still act on the cgroup immediately.
-        if status.success() {
-            if let Err(e) = shutdown_wine(server) {
-                eprintln!("zts-init: Wine registry shutdown: {e}");
-            }
-        }
-        if let Some(signal) = status.signal() {
-            // SAFETY: restore the default disposition before re-raising the
-            // signal, so the launcher sees the target's termination status.
-            unsafe {
-                libc::signal(signal, libc::SIG_DFL);
-                libc::raise(signal);
-            }
-            std::process::exit(128 + signal);
-        }
-        std::process::exit(status.code().unwrap_or(125));
+    let status = std::process::Command::new(&cmd[0])
+        .args(&cmd[1..])
+        .status()
+        .unwrap_or_else(|e| fail(format!("exec {}: {e}", cmd[0].to_string_lossy())));
+    // One look can miss a program that is being started by one that ends at the same moment, so two in a row count.
+    let mut quiet = 0;
+    while quiet < 2 {
+        let left = zts_linux::leftover::programs(std::path::Path::new("/proc"), std::process::id());
+        quiet = if left.is_empty() { quiet + 1 } else { 0 };
+        std::thread::sleep(Duration::from_millis(if left.is_empty() { 50 } else { 500 }));
     }
-    let err = target.exec();
-    fail(format!("exec {}: {err}", cmd[0].to_string_lossy()));
+    // Both helpers stay in the same monitored, killable sandbox as Wine.
+    // Policy kills and explicit kills still act on the cgroup immediately.
+    if let Some(server) = wineserver {
+        if let Err(e) = shutdown_wine(server) {
+            eprintln!("zts-init: Wine registry shutdown: {e}");
+        }
+    }
+    if let Some(signal) = status.signal() {
+        // SAFETY: restore the default disposition before re-raising the
+        // signal, so the launcher sees the target's termination status.
+        unsafe {
+            libc::signal(signal, libc::SIG_DFL);
+            libc::raise(signal);
+        }
+        std::process::exit(128 + signal);
+    }
+    std::process::exit(status.code().unwrap_or(125));
 }
 
 #[cfg(not(target_os = "linux"))]

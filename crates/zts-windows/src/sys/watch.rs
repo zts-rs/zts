@@ -226,6 +226,13 @@ pub fn diagnostics() -> Vec<Diagnostic> {
         }
     };
     v.push(group(WinBuiltinPerfLoggingUsersSid, "Performance Log Users", true, "needed for the ETW monitor"));
+    let providers = super::trace::check_providers();
+    v.push(Diagnostic {
+        check: "ETW trace providers".into(),
+        ok: providers.is_ok(),
+        required: true,
+        detail: providers.err().unwrap_or_else(|| "Kernel-Process and Kernel-File can be turned on from this account".into()),
+    });
     v.push(group(WinBuiltinEventLogReadersGroup, "Event Log Readers", false, "needed only for Sysmon"));
     let sysmon = ["Sysmon64", "Sysmon"].iter().find_map(|s| super::sbie::service_running(s).ok().map(|r| (s, r)));
     v.push(Diagnostic {

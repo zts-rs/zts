@@ -8,6 +8,8 @@ use std::time::{Duration, Instant};
 
 use zts_core::profile::AppKind;
 
+use crate::view::Settings;
+
 /// Runs `command` with its output captured and gives up after `limit`: the process is killed and reaped, and the answer
 /// is an error. Both pipes are drained on their own threads so a chatty process cannot stall on a full pipe.
 pub(crate) fn output_within(command: Command, limit: Duration) -> Result<Output, String> {
@@ -94,14 +96,22 @@ pub enum Request<'a> {
     List,
     Doctor,
     Alerts,
-    Verify(&'a str),
-    /// `silent`: the title is stored in quiet (silent) mode.
-    Add { name: &'a str, source: &'a Path, executable: &'a str, kind: AppKind, silent: bool },
+    /// `quick`: only the files changed since the last check are read.
+    Verify { name: &'a str, quick: bool },
+    /// `silent`: the title is stored in quiet (silent) mode. `extras`: see [`add_extras`].
+    Add { name: &'a str, source: &'a Path, executable: &'a str, kind: AppKind, silent: bool, extras: &'a [&'static str] },
     /// `silent`: this run only is quiet (`zts run --silent`); the profile is not changed.
     Play { name: &'a str, silent: bool },
     Kill(&'a str),
     Resume(&'a str),
-    /// Deletes the stored copy and its saves (`zts remove --yes`).
+    /// The programs an installer put inside the title's box, and which one Play starts.
+    Programs(&'a str),
+    /// What Play starts from now on: a program from the box, or (`None`) the added file.
+    Choose { name: &'a str, program: Option<&'a str> },
+    /// The title's window, sound and graphics card (Linux).
+    Settings(&'a str),
+    Set { name: &'a str, settings: &'a Settings },
+    /// Deletes the stored copy and its saves and what it installed (`zts remove --yes --delete-box`).
     Remove(&'a str),
 }
 
@@ -111,24 +121,51 @@ impl Request<'_> {
             Self::List => vec!["list", "--json"],
             Self::Doctor => vec!["doctor"],
             Self::Alerts => vec!["alerts", "-n", "100", "--json"],
-            Self::Verify(name) => vec!["verify", "--json", "--", name],
+            Self::Verify { name, quick: true } => vec!["verify", "--quick", "--json", "--", name],
+            Self::Verify { name, quick: false } => vec!["verify", "--json", "--", name],
             Self::Play { name, silent: false } => vec!["run", "--", name],
             Self::Play { name, silent: true } => vec!["run", "--silent", "--", name],
             Self::Kill(id) => vec!["kill", "--", id],
             Self::Resume(id) => vec!["resume", "--", id],
-            Self::Remove(name) => vec!["remove", "--yes", "--", name],
-            Self::Add { name, source, executable, kind, silent } => {
+            Self::Programs(name) => vec!["programs", "--json", "--", name],
+            Self::Choose { name, program: Some(program) } => vec!["programs", "--use", program, "--", name],
+            Self::Choose { name, program: None } => vec!["programs", "--use-added", "--", name],
+            Self::Remove(name) => vec!["remove", "--yes", "--delete-box", "--", name],
+            Self::Settings(name) => vec!["settings", "--json", "--", name],
+            Self::Set { name, settings } => {
+                let on = |v: bool| if v { "on" } else { "off" };
+                let size = format!("{}x{}", settings.width, settings.height);
+                let mut args = vec!["settings", "--window", on(settings.window), "--size", &size, "--fullscreen", on(settings.fullscreen), "--sound", on(settings.sound)];
+                // A device list written by hand is not one of the choices: it stays as it is.
+                if settings.gpu != "custom" {
+                    args.extend(["--gpu", &settings.gpu]);
+                }
+                args.extend(["--", name]);
+                return args.into_iter().map(Into::into).collect();
+            }
+            Self::Add { name, source, executable, kind, silent, extras } => {
                 let kind = match kind { AppKind::Linux => "linux", AppKind::Windows => "windows" };
                 let mut args: Vec<OsString> = ["add", "--kind", kind, "--exe", executable].map(OsString::from).into();
                 if *silent {
                     args.push("--silent".into());
                 }
+                args.extend(extras.iter().map(OsString::from));
                 args.extend(["--", name].map(OsString::from));
                 args.push(source.as_os_str().into());
                 return args;
             }
         };
         strings.into_iter().map(Into::into).collect()
+    }
+}
+
+/// What a title added from the launcher gets on Linux, where the command line's default is none of it: an app without
+/// a window cannot be used from here. On Windows an app uses the desktop's own, and `zts add` knows no such options.
+pub fn add_extras(linux: bool, gpu: bool) -> &'static [&'static str] {
+    match (linux, gpu) {
+        (false, _) => &[],
+        (true, false) => &["--window", "--sound"],
+        (true, true) => &["--window", "--sound", "--gpu"],
     }
 }
 
@@ -206,8 +243,17 @@ mod tests {
             executable: "bin/my app.exe",
             kind: AppKind::Windows,
             silent: false,
+            extras: &[],
         }.arguments();
         assert_eq!(args, ["add", "--kind", "windows", "--exe", "bin/my app.exe", "--", "my-app", "folder name & other (copy)"]);
+    }
+
+    #[test]
+    fn a_chosen_program_is_one_argument() {
+        let args = Request::Choose { name: "my-app", program: Some("C:\\Program Files\\A & B\\game.exe") }.arguments();
+        assert_eq!(args, ["programs", "--use", "C:\\Program Files\\A & B\\game.exe", "--", "my-app"]);
+        assert_eq!(Request::Choose { name: "my-app", program: None }.arguments(), ["programs", "--use-added", "--", "my-app"]);
+        assert_eq!(Request::Programs("my-app").arguments(), ["programs", "--json", "--", "my-app"]);
     }
 
     /// `zts alerts` waits for a shared lock on the alert log and has no time limit of its own, and the launcher asks it
@@ -310,17 +356,36 @@ mod tests {
         assert_eq!(live.load(Ordering::SeqCst), 0);
     }
 
-    /// Quiet mode is `--silent` on `add` (stored in the profile) and on `run` (this run only); remove is `remove --yes`.
+    /// Quiet mode is `--silent` on `add` (stored in the profile) and on `run` (this run only); remove is `remove --yes --delete-box`.
     /// Every option comes before the `--`, so an app name is never read as one.
     #[test]
     fn quiet_mode_and_remove_are_options_before_the_separator() {
         assert_eq!(Request::Play { name: "my-app", silent: true }.arguments(), ["run", "--silent", "--", "my-app"]);
-        assert_eq!(Request::Remove("my-app").arguments(), ["remove", "--yes", "--", "my-app"]);
+        assert_eq!(Request::Remove("my-app").arguments(), ["remove", "--yes", "--delete-box", "--", "my-app"]);
         let src = Path::new("folder");
-        let quiet = Request::Add { name: "my-app", source: src, executable: "a.exe", kind: AppKind::Windows, silent: true }.arguments();
+        let quiet = Request::Add { name: "my-app", source: src, executable: "a.exe", kind: AppKind::Windows, silent: true, extras: &[] }.arguments();
         assert_eq!(quiet, ["add", "--kind", "windows", "--exe", "a.exe", "--silent", "--", "my-app", "folder"]);
-        let plain = Request::Add { name: "my-app", source: src, executable: "a.exe", kind: AppKind::Windows, silent: false }.arguments();
+        let plain = Request::Add { name: "my-app", source: src, executable: "a.exe", kind: AppKind::Windows, silent: false, extras: &[] }.arguments();
         assert!(!plain.contains(&OsString::from("--silent")), "{plain:?}");
+    }
+
+    #[test]
+    fn an_app_added_on_linux_gets_a_window_and_sound_and_the_card_only_when_asked() {
+        let add = |extras| Request::Add { name: "g", source: Path::new("f"), executable: "a.exe", kind: AppKind::Windows, silent: false, extras }.arguments();
+        assert_eq!(add(add_extras(true, true)), ["add", "--kind", "windows", "--exe", "a.exe", "--window", "--sound", "--gpu", "--", "g", "f"]);
+        assert!(!add(add_extras(true, false)).contains(&"--gpu".into()));
+        assert_eq!(add_extras(false, true), [""; 0], "zts on Windows refuses these options");
+    }
+
+    #[test]
+    fn settings_are_options_and_a_hand_written_device_list_is_left_alone() {
+        let mut s = Settings { window: true, width: 1920, height: 1080, fullscreen: true, sound: false, gpu: "renderD128".into(), cards: vec![] };
+        assert_eq!(
+            Request::Set { name: "g", settings: &s }.arguments(),
+            ["settings", "--window", "on", "--size", "1920x1080", "--fullscreen", "on", "--sound", "off", "--gpu", "renderD128", "--", "g"]
+        );
+        s.gpu = "custom".into();
+        assert!(!Request::Set { name: "g", settings: &s }.arguments().contains(&"--gpu".into()));
     }
 
     #[test]

@@ -31,15 +31,36 @@ pub struct JobLimits {
     pub active_processes: Option<u32>,
 }
 
-/// What to start in the box (`Start.exe /box:<name> /wait <exe> <args>`).
+/// The longest folder (in UTF-16 units) that `Start.exe` hands on to the program it starts: it passes its own folder to
+/// its second half in the box as a variable whose value may not be longer. Measured with Sandboxie-Plus 1.19.1; over it,
+/// Start.exe shows "Invalid command line parameter" and waits, and nothing starts.
+pub const MAX_START_FOLDER: usize = 125;
+
+/// What to start in the box (`Start.exe /box:<name> /wait [/hide_window] <exe> <args>`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LaunchSpec {
     pub box_name: String,
     pub exe: String,
     pub args: Vec<String>,
+    /// A folder that exists on the host. The box sees a folder of its own box copy at its real place.
     pub cwd: String,
+    /// `exe` is zts's own console helper: its window is not shown (the program it starts shows its own).
+    pub hidden: bool,
     /// The complete environment (the host's is never inherited).
     pub env: Vec<(String, String)>,
+}
+
+impl LaunchSpec {
+    /// The arguments of `Start.exe`.
+    pub fn start_args(&self) -> Vec<String> {
+        let mut v = vec![format!("/box:{}", self.box_name), "/wait".to_string()];
+        if self.hidden {
+            v.push("/hide_window".into());
+        }
+        v.push(self.exe.clone());
+        v.extend(self.args.iter().cloned());
+        v
+    }
 }
 
 /// Inputs of the behaviour monitors.
@@ -130,6 +151,8 @@ pub trait Platform: Send + Sync {
     fn sbie(&self) -> Arc<dyn SbieCtl>;
     /// Sandboxie-Plus's install folder (its signed programs, the helpers it starts in a box included).
     fn sandboxie_dir(&self) -> Option<String>;
+    /// `zts-probe.exe`, installed next to zts.
+    fn probe_exe(&self) -> io::Result<String>;
     fn procs(&self) -> Arc<dyn ProcessCtl>;
     /// A Windows path as a local path (the identity on Windows).
     fn local(&self, win: &str) -> PathBuf;

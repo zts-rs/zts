@@ -41,7 +41,7 @@ use crate::alert::{create_private_dir, create_private_dir_with, AlertLog};
 use crate::private::PrivateCreate;
 use crate::error::{Result, ZtsError};
 use crate::hash::sha256_file;
-use crate::preflight::Manifest;
+use crate::preflight::{Manifest, ManifestEntry, Verified};
 use crate::profile::{validate_import_path, validate_name, AppKind, ModEntry, Profile};
 
 #[derive(Debug, Clone)]
@@ -597,6 +597,19 @@ impl Store {
         }
     }
 
+    fn verified_path(&self, name: &str) -> Result<PathBuf> {
+        Ok(self.title_state_dir(name)?.join("verified.json"))
+    }
+
+    /// What the last passed check of the title's files saw, if it was kept.
+    pub fn load_verified(&self, name: &str) -> Option<Verified> {
+        Verified::load(&self.verified_path(name).ok()?)
+    }
+
+    pub fn save_verified(&self, name: &str, verified: &Verified) -> Result<()> {
+        verified.save_with(self.pc(), &self.verified_path(name)?)
+    }
+
     pub fn list_apps(&self) -> Result<Vec<String>> {
         if self.win().is_some() {
             return Ok(self.title_map()?.into_keys().collect());
@@ -699,11 +712,20 @@ impl Store {
             if !fs::symlink_metadata(&exe).map(|m| m.is_file()).unwrap_or(false) {
                 return Err(ZtsError::NotFound(format!("executable {exe_rel:?} inside {}", source.display())));
             }
-            let sha = sha256_file(&exe).map_err(|e| ZtsError::io("hashing executable", e))?;
+            #[cfg(unix)]
+            if kind == AppKind::Linux {
+                make_programs_runnable(&files, &exe)?;
+            }
+            // One read of every file: the entry point's hash is the one in the manifest.
+            let manifest = Manifest::generate(&files)?;
+            let sha = match manifest.files.get(&exe_rel) {
+                Some(ManifestEntry::File { sha256, .. }) => sha256.clone(),
+                _ => sha256_file(&exe).map_err(|e| ZtsError::io("hashing executable", e))?,
+            };
             let mut profile = Profile::new(name, kind, &exe_rel, &sha);
             profile.policy.silent = silent;
             profile.validate()?;
-            Manifest::generate(&files)?.save_with(self.pc(), &meta_dir.join("manifest.json"))?;
+            manifest.save_with(self.pc(), &meta_dir.join("manifest.json"))?;
             atomic_write_with(self.pc(), &meta_dir.join("profile.toml"), profile.to_toml_string()?.as_bytes())?;
             create_private_dir_with(self.pc(), &home)?;
             create_private_dir_with(self.pc(), &mods)?;
@@ -759,6 +781,21 @@ impl Store {
             let _ = remove_tree(&dir);
             return Err(e);
         }
+        Ok(profile)
+    }
+
+    /// Remember the program a run starts instead of the added file (`None`: the added file again). The caller has
+    /// checked that the program is in the title's box; every launch checks it again.
+    pub fn set_program(&self, app: &str, program: Option<&str>) -> Result<Profile> {
+        self.change_profile(app, |p| p.app.program = program.map(str::to_string))
+    }
+
+    /// Changes the stored profile of a title. A result that is not a valid profile is refused and nothing is written.
+    pub fn change_profile(&self, app: &str, change: impl FnOnce(&mut Profile)) -> Result<Profile> {
+        let _lock = self.lock_change(app)?;
+        let mut profile = self.load_profile(app)?;
+        change(&mut profile);
+        self.save_profile(&profile)?;
         Ok(profile)
     }
 
@@ -1043,7 +1080,16 @@ fn copy_file(src: &Path, dst: &Path) -> Result<()> {
         opts.mode(from.metadata().map_err(what)?.permissions().mode() & 0o777);
     }
     let mut to = opts.open(dst).map_err(what)?;
+    // On Unix the kernel copies (or shares) the file; elsewhere a big buffer keeps a big installer quick.
+    #[cfg(unix)]
     io::copy(&mut from, &mut to).map_err(what)?;
+    #[cfg(not(unix))]
+    {
+        use io::Write;
+        let mut to = io::BufWriter::with_capacity(1 << 20, &mut to);
+        io::copy(&mut from, &mut to).map_err(what)?;
+        to.flush().map_err(what)?;
+    }
     to.sync_all().map_err(what)
 }
 
@@ -1068,6 +1114,27 @@ fn copy_tree(src: &Path, dst: &Path) -> Result<()> {
             fs::copy(&from, &to).map_err(|e| ZtsError::io(format!("copying {}", from.display()), e))?;
         } else {
             return Err(ZtsError::Usage(format!("refusing special file {}", from.display())));
+        }
+    }
+    Ok(())
+}
+
+/// Give the right to run to the copied programs that lack it: `exe`, and every file that starts like a Linux program or
+/// a script. A browser saves files without it, and an archive made on Windows does not hold it.
+#[cfg(unix)]
+fn make_programs_runnable(path: &Path, exe: &Path) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let what = |e| ZtsError::io(format!("making {} runnable", path.display()), e);
+    let meta = fs::symlink_metadata(path).map_err(what)?;
+    if meta.is_dir() {
+        for e in fs::read_dir(path).map_err(what)? {
+            make_programs_runnable(&e.map_err(what)?.path(), exe)?;
+        }
+    } else if meta.is_file() && meta.permissions().mode() & 0o100 == 0 {
+        let mut head = Vec::new();
+        io::Read::read_to_end(&mut io::Read::take(fs::File::open(path).map_err(what)?, 4), &mut head).map_err(what)?;
+        if path == exe || head == b"\x7fELF" || head.starts_with(b"#!") {
+            fs::set_permissions(path, fs::Permissions::from_mode((meta.permissions().mode() & 0o777) | 0o111)).map_err(what)?;
         }
     }
     Ok(())
@@ -1157,6 +1224,31 @@ mod tests {
             assert!(matches!(r, Err(ZtsError::Validation(_))), "{bad:?}: {r:?}");
         }
         assert!(!root.join("zts").exists(), "a refused add touches nothing in the store");
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A browser saves a download without the right to run, and a zip made on Windows has no such bit to keep.
+    #[cfg(unix)]
+    #[test]
+    fn a_linux_program_can_run_even_if_the_download_lost_that_right() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("zts-store-exec-{}", random_token()));
+        let src = root.join("game");
+        fs::create_dir_all(src.join("bin")).unwrap();
+        for (name, body) in [("start", &b"run me"[..]), ("bin/game.x86_64", b"\x7fELF\x02"), ("bin/helper.sh", b"#!/bin/sh\n"), ("data.pak", b"PK"), ("empty", b"")] {
+            fs::write(src.join(name), body).unwrap();
+            fs::set_permissions(src.join(name), fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        let store = Store::under(&root.join("zts"));
+        let runs = |app: &str, f: &str| fs::metadata(store.files_dir(app).unwrap().join(f)).unwrap().permissions().mode() & 0o111 != 0;
+        store.add_app("g", &src, Some("start"), AppKind::Linux).unwrap();
+        for (f, want) in [("start", true), ("bin/game.x86_64", true), ("bin/helper.sh", true), ("data.pak", false), ("empty", false)] {
+            assert_eq!(runs("g", f), want, "{f}");
+        }
+        let manifest = store.load_manifest("g").unwrap().unwrap();
+        assert_eq!(manifest.verify(&store.files_dir("g").unwrap()).unwrap(), Vec::<String>::new());
+        store.add_app("one", &src.join("start"), None, AppKind::Linux).unwrap();
+        assert!(runs("one", "start"));
         fs::remove_dir_all(&root).unwrap();
     }
 
@@ -1909,5 +2001,24 @@ mod tests {
         assert!(!is_title_id("mygame"));
         assert_ne!(new_title_id(), new_title_id());
         assert!(is_title_id(&new_title_id()));
+    }
+
+    #[test]
+    fn the_chosen_program_is_kept_in_the_profile_and_can_be_taken_back() {
+        let root = std::env::temp_dir().join(format!("zts-store-{}", random_token()));
+        let src = root.join("src");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("setup.exe"), b"MZ").unwrap();
+        let store = Store::under(&root.join("zts"));
+        store.add_app("demo", &src, Some("setup.exe"), AppKind::Windows).unwrap();
+        let program = "C:\\Program Files\\Game\\game.exe";
+        store.set_program("demo", Some(program)).unwrap();
+        let p = store.load_profile("demo").unwrap();
+        assert_eq!((p.app.program.as_deref(), p.app.executable.as_str()), (Some(program), "setup.exe"));
+        assert!(store.set_program("demo", Some("game.exe")).is_err());
+        assert_eq!(store.load_profile("demo").unwrap().app.program.as_deref(), Some(program), "a refused choice changes nothing");
+        store.set_program("demo", None).unwrap();
+        assert_eq!(store.load_profile("demo").unwrap().app.program, None);
+        fs::remove_dir_all(&root).unwrap();
     }
 }

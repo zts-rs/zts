@@ -54,6 +54,41 @@ fn props() -> Box<Props> {
     b
 }
 
+fn enable_providers(control: CONTROLTRACE_HANDLE) -> Result<(), String> {
+    for (name, g, kw) in [("Microsoft-Windows-Kernel-Process", KERNEL_PROCESS, KW_PROCESS), ("Microsoft-Windows-Kernel-File", KERNEL_FILE, KW_FILE)] {
+        // SAFETY: valid handle and GUID.
+        let r = unsafe { EnableTraceEx2(control, &g, EVENT_CONTROL_CODE_ENABLE_PROVIDER, LEVEL_INFO, kw, 0, 0, null()) };
+        if r != 0 {
+            return Err(crate::monitors::provider_refused(name, r));
+        }
+    }
+    Ok(())
+}
+
+/// `zts doctor`: whether THIS account can start a session and turn both providers on, tried for real with a session of
+/// its own that is stopped at once. Group membership does not answer that (see [`crate::monitors::provider_refused`]).
+pub fn check_providers() -> Result<(), String> {
+    let session = format!("zts-doctor-{}", std::process::id());
+    let name = wide(&session);
+    let mut control = CONTROLTRACE_HANDLE { Value: 0 };
+    let mut p = props();
+    p.p.LogFileMode = EVENT_TRACE_REAL_TIME_MODE;
+    // SAFETY: `p` is sized for the (short) name; `name` is NUL-terminated.
+    let r = unsafe { StartTraceW(&mut control, name.as_ptr(), &mut p.p) };
+    if r != 0 {
+        return Err(format!("StartTraceW {session}: Windows error {r} (is the user in Performance Log Users?)"));
+    }
+    let enabled = enable_providers(control);
+    let mut q = props();
+    // SAFETY: valid control handle.
+    let s = unsafe { ControlTraceW(control, null(), &mut q.p, EVENT_TRACE_CONTROL_STOP) };
+    enabled?;
+    if s != 0 {
+        return Err(format!("the test session {session} could not be stopped: Windows error {s}"));
+    }
+    Ok(())
+}
+
 /// `ControlTraceW` on a session found by name; `Ok(false)` = there is no session of that name.
 fn control_by_name(session: &str, code: u32) -> std::io::Result<bool> {
     let name = wide(session);
@@ -182,13 +217,9 @@ impl EtwSession {
             // SAFETY: valid control handle.
             unsafe { ControlTraceW(control, null(), &mut q.p, EVENT_TRACE_CONTROL_STOP) };
         };
-        for (g, kw) in [(KERNEL_PROCESS, KW_PROCESS), (KERNEL_FILE, KW_FILE)] {
-            // SAFETY: valid handle and GUID.
-            let r = unsafe { EnableTraceEx2(control, &g, EVENT_CONTROL_CODE_ENABLE_PROVIDER, LEVEL_INFO, kw, 0, 0, null()) };
-            if r != 0 {
-                stop(control);
-                return Err(format!("EnableTraceEx2 {:08x}: Windows error {r}", g.data1));
-            }
+        if let Err(e) = enable_providers(control) {
+            stop(control);
+            return Err(e);
         }
         let (tx, rx) = mpsc::sync_channel(QUEUE);
         let ctx = Box::into_raw(Box::new(Ctx { tx, filter, overflow: Default::default(), read: Default::default(), undecoded: Default::default(), kind_decoded: Default::default(), kind_undecoded: Default::default() }));

@@ -23,6 +23,8 @@ pub mod display;
 pub mod fdpass;
 pub mod gpu;
 pub mod inotify;
+pub mod leftover;
+pub mod programs;
 pub mod seccomp;
 pub mod sys;
 

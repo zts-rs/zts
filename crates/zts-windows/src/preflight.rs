@@ -5,7 +5,7 @@
 use std::fs;
 use std::path::Path;
 
-use zts_core::preflight::{ManifestEntry, PreflightChecker, PreflightReport};
+use zts_core::preflight::{ManifestEntry, PreflightChecker, PreflightReport, Verified};
 use zts_core::{Result, ZtsError};
 
 use crate::host::FileProbe;
@@ -17,7 +17,12 @@ pub struct WindowsPreflight<'a> {
 
 impl WindowsPreflight<'_> {
     pub fn run(&self) -> Result<PreflightReport> {
-        let mut report = self.core.run()?;
+        Ok(self.run_recording()?.0)
+    }
+
+    /// See [`PreflightChecker::run_recording`]. The walk for links and streams reads no contents and is always done.
+    pub fn run_recording(&self) -> Result<(PreflightReport, Verified)> {
+        let (mut report, stamps) = self.core.run_recording()?;
         // The manifest records symlinks without following them; on Windows
         // any link in the title is refused.
         if let Some(m) = self.core.manifest {
@@ -37,7 +42,7 @@ impl WindowsPreflight<'_> {
                 report.problems.push(p);
             }
         }
-        Ok(report)
+        Ok((report, stamps))
     }
 
     fn walk(&self, root: &Path, dir: &Path, out: &mut Vec<String>) -> Result<()> {
@@ -105,7 +110,7 @@ mod tests {
 
     fn run(files: &Path, p: &Profile, m: &Manifest, probe: &Probe) -> PreflightReport {
         let mods = files.parent().unwrap().join("mods");
-        WindowsPreflight { core: PreflightChecker { profile: p, app_root: files, mods_root: &mods, manifest: Some(m) }, probe }.run().unwrap()
+        WindowsPreflight { core: PreflightChecker { profile: p, app_root: files, mods_root: &mods, manifest: Some(m), verified: None }, probe }.run().unwrap()
     }
 
     #[test]

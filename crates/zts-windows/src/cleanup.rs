@@ -177,12 +177,37 @@ pub fn prelaunch_cleanup(input: &CleanupInput<'_>) -> Result<CleanupReport> {
     Ok(CleanupReport { deleted: Some(app), entries_deleted: n })
 }
 
+/// Deletes a removed title's whole box (`C:\\Sandbox\\<user>\\zts_<tid>`: its saves and whatever its installer put there).
+/// Links in it are removed, never entered. Only a real folder of that very name, in a real folder, is touched. Nothing may
+/// run in the box; Sandboxie lets go of the box's registry file a moment after the last process, so a file in use is
+/// tried again (`tries` times, `pause` apart). `false`: there was no box.
+pub fn delete_box(box_root: &Path, tid: &str, tries: u32, pause: std::time::Duration) -> Result<bool> {
+    let named = box_root.file_name().and_then(|n| n.to_str()).is_some_and(|n| n == crate::boxcfg::box_name(tid));
+    let parent = box_root.parent().filter(|_| named && !tid.is_empty()).ok_or_else(|| refuse(format!("{} is not the box of title {tid}", box_root.display())))?;
+    check_chain(parent, box_root)?;
+    for left in (0..tries.max(1)).rev() {
+        match remove_no_follow(box_root) {
+            Ok(_) => return Ok(true),
+            Err(e) if e.kind() == io::ErrorKind::NotFound && fs::symlink_metadata(box_root).is_err() => return Ok(false),
+            Err(e) if left == 0 => return Err(ZtsError::io(format!("deleting the box folder {}", box_root.display()), e)),
+            Err(_) => std::thread::sleep(pause),
+        }
+    }
+    unreachable!("the last try returns")
+}
+
 /// Delete a tree without following links (a link is removed, never entered)
 /// and clearing read-only attributes, which block deletion on Windows.
 fn remove_no_follow(p: &Path) -> io::Result<usize> {
     let m = fs::symlink_metadata(p)?;
     if is_reparse(&m) {
         return fs::remove_file(p).or_else(|_| fs::remove_dir(p)).map(|_| 1);
+    }
+    let mut perm = m.permissions();
+    if perm.readonly() {
+        #[allow(clippy::permissions_set_readonly_false)]
+        perm.set_readonly(false);
+        fs::set_permissions(p, perm)?;
     }
     if m.is_dir() {
         let mut n = 0;
@@ -191,12 +216,6 @@ fn remove_no_follow(p: &Path) -> io::Result<usize> {
         }
         fs::remove_dir(p)?;
         return Ok(n + 1);
-    }
-    let mut perm = m.permissions();
-    if perm.readonly() {
-        #[allow(clippy::permissions_set_readonly_false)]
-        perm.set_readonly(false);
-        fs::set_permissions(p, perm)?;
     }
     fs::remove_file(p).map(|_| 1)
 }
@@ -266,6 +285,40 @@ mod tests {
             out.extend(r);
         }
         out
+    }
+
+    const NOW: std::time::Duration = std::time::Duration::ZERO;
+
+    /// Removing a title takes its whole box: saves, the installed game, read-only files and folders. What a link in the
+    /// box points at stays.
+    #[test]
+    fn a_removed_titles_box_goes_whole_and_what_its_links_point_at_stays() {
+        let sandbox = std::env::temp_dir().join(format!("zts-sandbox-{}", random_token()));
+        let (own, sibling) = (sandbox.join(format!("zts_{TID}")), sandbox.join("zts_fedcba9876543210"));
+        for b in [&own, &sibling] {
+            fs::create_dir_all(b.join("drive/C/Games/G")).unwrap();
+            fs::write(b.join("drive/C/Games/G/game.exe"), b"MZ").unwrap();
+        }
+        for p in [own.join("drive/C/Games/G/game.exe"), own.join("drive/C/Games/G")] {
+            let mut perm = fs::metadata(&p).unwrap().permissions();
+            perm.set_readonly(true);
+            fs::set_permissions(&p, perm).unwrap();
+        }
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&sibling, own.join("drive/C/link")).unwrap();
+
+        assert!(delete_box(&own, TID, 1, NOW).unwrap());
+        assert!(!own.exists() && sibling.join("drive/C/Games/G/game.exe").exists());
+        assert!(!delete_box(&own, TID, 1, NOW).unwrap(), "a title that never ran has no box");
+        // Never another title's box, and never a box root that is itself a link.
+        assert!(delete_box(&sibling, TID, 1, NOW).is_err() && delete_box(&sandbox, "", 1, NOW).is_err());
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&sibling, &own).unwrap();
+            assert!(delete_box(&own, TID, 1, NOW).is_err());
+        }
+        assert!(sibling.join("drive/C/Games/G/game.exe").exists());
+        fs::remove_dir_all(&sandbox).unwrap();
     }
 
     #[test]

@@ -104,7 +104,7 @@ impl HostGuard {
                     return Err(format!("{s} is under {pre}"));
                 }
             }
-            if p.starts_with("/sys") && !SYS_ALLOWED.iter().any(|a| p.starts_with(a)) {
+            if p.starts_with("/sys") && !SYS_ALLOWED.iter().chain(crate::gpu::NVIDIA_SYS).any(|a| p.starts_with(a)) {
                 return Err(format!("{s}: only {SYS_ALLOWED:?} may be exposed from /sys"));
             }
             for c in p.components() {

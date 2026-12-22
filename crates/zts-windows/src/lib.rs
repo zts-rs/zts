@@ -20,6 +20,7 @@ pub mod pipe;
 pub mod platform;
 pub mod preflight;
 pub mod probe;
+pub mod programs;
 #[cfg(any(windows, zts_win_typecheck))]
 pub mod sys;
 #[cfg(test)]

@@ -82,29 +82,42 @@ pub fn display_child_argv(spec: &DisplayChildSpec, display: &str) -> Result<Vec<
     Ok(argv)
 }
 
-/// Entry point of `zts __display-child <spec.json>`; only returns on error.
-pub fn display_child_main(spec_path: &Path) -> ZtsError {
-    use std::os::unix::process::CommandExt;
-    let run = || -> Result<ZtsError> {
-        let s = std::fs::read_to_string(spec_path).map_err(|e| ZtsError::io("reading display spec", e))?;
-        let spec: DisplayChildSpec =
-            serde_json::from_str(&s).map_err(|e| ZtsError::Sandbox(format!("display spec: {e}")))?;
-        let display = std::env::var("DISPLAY")
-            .map_err(|_| ZtsError::Sandbox("gamescope did not provide DISPLAY".into()))?;
-        let (_, sock) = x11_socket_for(&display)?;
-        let ft = std::fs::symlink_metadata(&sock).map_err(|e| ZtsError::io(format!("{}", sock.display()), e))?;
-        if !ft.file_type().is_socket() {
-            return Err(ZtsError::Sandbox(format!("{} is not a socket", sock.display())));
-        }
-        let argv = display_child_argv(&spec, &display)?;
-        let (prog, args) = argv.split_first().ok_or_else(|| ZtsError::Sandbox("empty argv".into()))?;
-        // bwrap --clearenv drops gamescope's environment inside the sandbox.
-        let err = std::process::Command::new(prog).args(args).exec();
-        Ok(ZtsError::io(format!("exec {prog}"), err))
-    };
-    match run() {
-        Ok(e) | Err(e) => e,
+/// Where the display child leaves the app's exit code, next to its spec (outside the sandbox).
+fn exit_file(spec_path: &Path) -> PathBuf {
+    spec_path.with_extension("exit")
+}
+
+/// The app's own exit code, once the display child has seen it end. gamescope ends with 0 whatever its child did.
+/// `None`: the app was ended from outside, by closing the window for example.
+pub fn app_exit_code(spec_path: &Path) -> Option<i32> {
+    std::fs::read_to_string(exit_file(spec_path)).ok()?.trim().parse().ok()
+}
+
+/// Entry point of `zts __display-child <spec.json>`; answers the app's exit code.
+pub fn display_child_main(spec_path: &Path) -> Result<i32> {
+    let r = run_app(spec_path);
+    // An app that could not be started did not end well either.
+    std::fs::write(exit_file(spec_path), r.as_ref().map_or(125, |code| *code).to_string()).map_err(|e| ZtsError::io("writing the exit code", e))?;
+    r
+}
+
+fn run_app(spec_path: &Path) -> Result<i32> {
+    use std::os::unix::process::ExitStatusExt;
+    let s = std::fs::read_to_string(spec_path).map_err(|e| ZtsError::io("reading display spec", e))?;
+    let spec: DisplayChildSpec =
+        serde_json::from_str(&s).map_err(|e| ZtsError::Sandbox(format!("display spec: {e}")))?;
+    let display = std::env::var("DISPLAY")
+        .map_err(|_| ZtsError::Sandbox("gamescope did not provide DISPLAY".into()))?;
+    let (_, sock) = x11_socket_for(&display)?;
+    let ft = std::fs::symlink_metadata(&sock).map_err(|e| ZtsError::io(format!("{}", sock.display()), e))?;
+    if !ft.file_type().is_socket() {
+        return Err(ZtsError::Sandbox(format!("{} is not a socket", sock.display())));
     }
+    let argv = display_child_argv(&spec, &display)?;
+    let (prog, args) = argv.split_first().ok_or_else(|| ZtsError::Sandbox("empty argv".into()))?;
+    // bwrap --clearenv drops gamescope's environment inside the sandbox; it dies with this process.
+    let status = std::process::Command::new(prog).args(args).status().map_err(|e| ZtsError::io(format!("exec {prog}"), e))?;
+    Ok(status.code().unwrap_or_else(|| 128 + status.signal().unwrap_or(0)))
 }
 
 #[cfg(test)]
@@ -128,6 +141,16 @@ mod tests {
         assert!(j.contains("--bind /tmp/.X11-unix/X3 /tmp/.X11-unix/X3"));
         assert!(j.contains("--setenv DISPLAY :3 -- /run/zts/init"));
         assert!(!j.contains("WAYLAND"));
+    }
+
+    /// gamescope hides how the app ended; an app that could not even start looked like a clean end.
+    #[test]
+    fn the_apps_exit_code_reaches_the_supervisor() {
+        let spec = std::env::temp_dir().join(format!("zts-display-{}.json", std::process::id()));
+        assert_eq!(app_exit_code(&spec), None, "ended from outside: nothing was written");
+        std::fs::write(exit_file(&spec), "125").unwrap();
+        assert_eq!(app_exit_code(&spec), Some(125));
+        std::fs::remove_file(exit_file(&spec)).unwrap();
     }
 
     #[test]

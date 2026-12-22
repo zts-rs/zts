@@ -4,7 +4,11 @@
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
@@ -14,7 +18,8 @@ use crate::policy::Severity;
 use crate::profile::{AppKind, Profile};
 
 pub const MANIFEST_VERSION: u32 = 1;
-/// Larger PE files are hashed but not parsed (goblin needs the bytes in memory).
+/// The most of a PE file that is read to parse it (goblin needs the bytes in memory). An installer's payload does not
+/// count: it lies behind the image, which is all that is parsed (see [`read_pe_image`]).
 pub const PE_PARSE_LIMIT: u64 = 512 << 20;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -35,9 +40,31 @@ pub struct Manifest {
 impl Manifest {
     /// Walk `root` without following symlinks and hash every regular file.
     pub fn generate(root: &Path) -> Result<Manifest> {
+        Ok(Self::generate_knowing(root, None)?.0)
+    }
+
+    /// [`Manifest::generate`] that takes the hash of a file from `known` when the file still has the stamp it had when
+    /// it was hashed. Also answers the stamps of what this look saw.
+    fn generate_knowing(root: &Path, known: Option<&Verified>) -> Result<(Manifest, Verified)> {
         let mut files = BTreeMap::new();
-        walk(root, root, &mut files)?;
-        Ok(Manifest { version: MANIFEST_VERSION, files })
+        let mut to_hash = Vec::new();
+        walk(root, root, &mut files, &mut to_hash)?;
+        let mut stamps = Verified { version: VERIFIED_VERSION, files: BTreeMap::new() };
+        let now = SystemTime::now();
+        to_hash.retain(|(rel, _, meta)| {
+            let Some(seen) = Stamp::of(meta, now) else { return true };
+            let Some(sha256) = known.and_then(|k| k.files.get(rel)).filter(|(stamp, _)| *stamp == seen).map(|(_, sha)| sha.clone()) else { return true };
+            files.insert(rel.clone(), ManifestEntry::File { sha256: sha256.clone(), size: meta.len() });
+            stamps.files.insert(rel.clone(), (seen, sha256));
+            false
+        });
+        for ((rel, _, meta), sha256) in to_hash.iter().zip(hash_all(&to_hash)?) {
+            if let Some(seen) = Stamp::of(meta, now) {
+                stamps.files.insert(rel.clone(), (seen, sha256.clone()));
+            }
+            files.insert(rel.clone(), ManifestEntry::File { sha256, size: meta.len() });
+        }
+        Ok((Manifest { version: MANIFEST_VERSION, files }, stamps))
     }
 
     pub fn load(path: &Path) -> Result<Manifest> {
@@ -64,7 +91,10 @@ impl Manifest {
 
     /// Compare the tree at `root` against this manifest. Returns every problem.
     pub fn verify(&self, root: &Path) -> Result<Vec<String>> {
-        let current = Manifest::generate(root)?;
+        Ok(self.compare(&Manifest::generate(root)?))
+    }
+
+    fn compare(&self, current: &Manifest) -> Vec<String> {
         let mut problems = Vec::new();
         for (path, want) in &self.files {
             match current.files.get(path) {
@@ -78,11 +108,93 @@ impl Manifest {
                 problems.push(format!("unexpected new entry: {path}"));
             }
         }
-        Ok(problems)
+        problems
     }
 }
 
-fn walk(root: &Path, dir: &Path, out: &mut BTreeMap<String, ManifestEntry>) -> Result<()> {
+pub const VERIFIED_VERSION: u32 = 1;
+
+/// The files of a title as they were when their contents were last hashed. A big game takes minutes to read, and a
+/// launch would do that every time; a file whose size and times are unchanged since its hash was checked is not read
+/// again. This finds what the manifest is there to find (a changed, replaced, added or missing file). It does not find
+/// damage below the file system, which changes no time: `zts verify` always reads everything.
+///
+/// It is no weaker against somebody who can write the store: they could rewrite the manifest as well.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct Verified {
+    version: u32,
+    files: BTreeMap<String, (Stamp, String)>,
+}
+
+impl Verified {
+    /// `None` for a file that is missing, damaged or from another version: everything is read again.
+    pub fn load(path: &Path) -> Option<Verified> {
+        let v: Verified = serde_json::from_slice(&fs::read(path).ok()?).ok()?;
+        (v.version == VERIFIED_VERSION).then_some(v)
+    }
+
+    pub fn save_with(&self, creator: Option<&dyn crate::private::PrivateCreate>, path: &Path) -> Result<()> {
+        crate::store::atomic_write_with(creator, path, &serde_json::to_vec(self).expect("stamps serialize"))
+    }
+}
+
+/// Size, time of the last write, and the time of the last change of any kind (Unix) or of the creation (Windows), as
+/// nanoseconds since 1970.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Stamp(u64, u64, u64);
+
+impl Stamp {
+    /// `None` when the times cannot be read, or are so close to `now` that a write right after this look could leave
+    /// them as they are.
+    fn of(meta: &fs::Metadata, now: SystemTime) -> Option<Stamp> {
+        const SETTLED: Duration = Duration::from_secs(3);
+        #[cfg(unix)]
+        let changed = {
+            use std::os::unix::fs::MetadataExt;
+            UNIX_EPOCH + Duration::new(u64::try_from(meta.ctime()).ok()?, u32::try_from(meta.ctime_nsec()).ok()?)
+        };
+        #[cfg(not(unix))]
+        let changed = meta.created().ok()?;
+        let nanos = |t: SystemTime| {
+            now.duration_since(t).ok().filter(|age| *age >= SETTLED)?;
+            u64::try_from(t.duration_since(UNIX_EPOCH).ok()?.as_nanos()).ok()
+        };
+        Some(Stamp(meta.len(), nanos(meta.modified().ok()?)?, nanos(changed)?))
+    }
+}
+
+type ToHash = (String, PathBuf, fs::Metadata);
+
+/// The hashes of `files`, in their order. A few files are read at once: more than that gains nothing on an SSD and
+/// slows a hard disk down.
+fn hash_all(files: &[ToHash]) -> Result<Vec<String>> {
+    let readers = std::thread::available_parallelism().map_or(1, |n| n.get()).min(4).min(files.len());
+    let next = AtomicUsize::new(0);
+    let hashes = Mutex::new(vec![String::new(); files.len()]);
+    let failed: Mutex<Option<ZtsError>> = Mutex::new(None);
+    std::thread::scope(|s| {
+        for _ in 0..readers {
+            s.spawn(|| loop {
+                let i = next.fetch_add(1, Ordering::Relaxed);
+                let Some((_, path, _)) = files.get(i) else { return };
+                match sha256_file(path) {
+                    Ok(h) => hashes.lock().expect("no reader panics")[i] = h,
+                    Err(e) => {
+                        *failed.lock().expect("no reader panics") = Some(ZtsError::io(format!("hashing {}", path.display()), e));
+                        next.store(files.len(), Ordering::Relaxed);
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    match failed.into_inner().expect("no reader panics") {
+        Some(e) => Err(e),
+        None => Ok(hashes.into_inner().expect("no reader panics")),
+    }
+}
+
+fn walk(root: &Path, dir: &Path, out: &mut BTreeMap<String, ManifestEntry>, files: &mut Vec<ToHash>) -> Result<()> {
     let rd = fs::read_dir(dir).map_err(|e| ZtsError::io(format!("reading {}", dir.display()), e))?;
     let mut entries: Vec<_> = rd
         .collect::<std::io::Result<Vec<_>>>()
@@ -104,11 +216,9 @@ fn walk(root: &Path, dir: &Path, out: &mut BTreeMap<String, ManifestEntry>) -> R
             out.insert(rel, ManifestEntry::Symlink { target });
         } else if ft.is_dir() {
             out.insert(rel, ManifestEntry::Dir);
-            walk(root, &path, out)?;
+            walk(root, &path, out, files)?;
         } else if ft.is_file() {
-            let sha256 =
-                sha256_file(&path).map_err(|e| ZtsError::io(format!("hashing {}", path.display()), e))?;
-            out.insert(rel, ManifestEntry::File { sha256, size: meta.len() });
+            files.push((rel, path, meta));
         } else {
             return Err(ZtsError::Preflight(vec![format!(
                 "special file (device/fifo/socket) not allowed in app tree: {rel}"
@@ -192,10 +302,58 @@ fn shannon_entropy(data: &[u8]) -> f64 {
         .sum()
 }
 
+/// The image part of the PE file at `path`: from its start to the end of its last section. What an installer appends
+/// behind it (often gigabytes) is data to Windows' loader too. `None` when the headers do not say where the image ends.
+fn read_pe_image(path: &Path, len: u64) -> std::io::Result<Option<Vec<u8>>> {
+    use std::io::Read;
+    let mut file = fs::File::open(path)?;
+    let mut bytes = Vec::new();
+    (&mut file).take(64 * 1024).read_to_end(&mut bytes)?;
+    let u16_at = |at: usize| bytes.get(at..at + 2).map(|b| u16::from_le_bytes([b[0], b[1]]) as usize);
+    let u32_at = |at: usize| bytes.get(at..at + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as u64);
+    let end = (|| {
+        let pe = usize::try_from(u32_at(0x3c)?).ok()?;
+        if bytes.get(pe..pe + 4)? != b"PE\0\0" {
+            return None;
+        }
+        let table = pe + 24 + u16_at(pe + 20)?;
+        (0..u16_at(pe + 6)?).try_fold(bytes.len() as u64, |end, i| {
+            let section = table + i * 40;
+            Some(end.max(u32_at(section + 20)? + u32_at(section + 16)?))
+        })
+    })();
+    let Some(end) = end.map(|e| e.min(len)).filter(|e| *e <= PE_PARSE_LIMIT) else { return Ok(None) };
+    file.take(end.saturating_sub(bytes.len() as u64)).read_to_end(&mut bytes)?;
+    Ok(Some(bytes))
+}
+
+/// [`inspect_pe`] of a file, without reading what lies behind the image. A file whose image alone does not parse (an old
+/// linker may put its debug data behind the image) is judged as a whole when it is small enough.
+fn inspect_pe_file(path: &Path, len: u64) -> std::io::Result<PeReport> {
+    if let Some(image) = read_pe_image(path, len)? {
+        let report = inspect_pe(&image);
+        if image.len() as u64 == len || !report.findings.iter().any(|f| f.code == "pe.invalid") {
+            return Ok(report);
+        }
+    }
+    if len <= PE_PARSE_LIMIT {
+        return Ok(inspect_pe(&fs::read(path)?));
+    }
+    Ok(PeReport {
+        machine: 0,
+        is_64: false,
+        is_dll: false,
+        findings: vec![Finding::new(Severity::Info, "pe.too_large", "PE image larger than 512 MiB: hashed but not parsed")],
+    })
+}
+
 /// Static inspection of a PE image. A parse failure is reported as a
 /// critical finding rather than an error so callers see one uniform report.
 pub fn inspect_pe(bytes: &[u8]) -> PeReport {
-    let pe = match goblin::pe::PE::parse(bytes) {
+    // The signature lies behind the image and is not verified here, only reported as present (from the header).
+    let mut opts = goblin::pe::options::ParseOptions::default();
+    opts.parse_attribute_certificates = false;
+    let pe = match goblin::pe::PE::parse_with_opts(bytes, &opts) {
         Ok(pe) => pe,
         Err(e) => {
             return PeReport {
@@ -331,6 +489,18 @@ impl PreflightReport {
     }
 }
 
+/// The problem of a title that was added for the wrong platform.
+pub const WINDOWS_AS_LINUX: &str = "this is a Windows program, but it was added as a Linux one: remove it and add it again";
+
+fn starts_like_windows(exe: &Path) -> io::Result<bool> {
+    let mut head = [0u8; 2];
+    match io::Read::read_exact(&mut fs::File::open(exe)?, &mut head) {
+        Ok(()) => Ok(&head == b"MZ"),
+        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
 pub struct PreflightChecker<'a> {
     pub profile: &'a Profile,
     /// Directory holding the app's files (what becomes `/app` in the sandbox).
@@ -338,10 +508,25 @@ pub struct PreflightChecker<'a> {
     /// Directory holding `<mod-name>/<path>` mod files.
     pub mods_root: &'a Path,
     pub manifest: Option<&'a Manifest>,
+    /// The stamps of an earlier check: files that still have them are not read again. `None` reads everything.
+    pub verified: Option<&'a Verified>,
 }
 
 impl PreflightChecker<'_> {
     pub fn run(&self) -> Result<PreflightReport> {
+        Ok(self.run_recording()?.0)
+    }
+
+    /// [`PreflightChecker::run`] that also answers the stamps to use for the next check, if this one passes.
+    pub fn run_recording(&self) -> Result<(PreflightReport, Verified)> {
+        // Every file is read once: the entry point's hash is the one the manifest check finds.
+        let (current, stamps) = match self.manifest {
+            Some(_) => {
+                let (m, s) = Manifest::generate_knowing(self.app_root, self.verified)?;
+                (Some(m), s)
+            }
+            None => (None, Verified::default()),
+        };
         let mut problems = Vec::new();
         let exe = self.app_root.join(&self.profile.app.executable);
         let mut exe_sha256 = None;
@@ -349,7 +534,10 @@ impl PreflightChecker<'_> {
 
         match fs::symlink_metadata(&exe) {
             Ok(m) if m.file_type().is_file() => {
-                let h = sha256_file(&exe).map_err(|e| ZtsError::io(format!("hashing {}", exe.display()), e))?;
+                let h = match current.as_ref().and_then(|c| c.files.get(&self.profile.app.executable)) {
+                    Some(ManifestEntry::File { sha256, .. }) => sha256.clone(),
+                    _ => sha256_file(&exe).map_err(|e| ZtsError::io(format!("hashing {}", exe.display()), e))?,
+                };
                 if h != self.profile.app.sha256 {
                     problems.push(format!(
                         "executable hash mismatch: expected {}, found {h}",
@@ -358,25 +546,19 @@ impl PreflightChecker<'_> {
                 }
                 exe_sha256 = Some(h);
                 if self.profile.app.kind == AppKind::Windows {
-                    if m.len() <= PE_PARSE_LIMIT {
-                        let bytes = fs::read(&exe).map_err(|e| ZtsError::io(format!("reading {}", exe.display()), e))?;
-                        pe = Some(inspect_pe(&bytes));
-                    } else {
-                        pe = Some(PeReport {
-                            machine: 0,
-                            is_64: false,
-                            is_dll: false,
-                            findings: vec![Finding::new(Severity::Info, "pe.too_large", "PE larger than 512 MiB: hashed but not parsed")],
-                        });
-                    }
+                    pe = Some(inspect_pe_file(&exe, m.len()).map_err(|e| ZtsError::io(format!("reading {}", exe.display()), e))?);
+                } else if exe.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+                    && starts_like_windows(&exe).map_err(|e| ZtsError::io(format!("reading {}", exe.display()), e))?
+                {
+                    problems.push(WINDOWS_AS_LINUX.into());
                 }
             }
             Ok(_) => problems.push(format!("executable {} is not a regular file", exe.display())),
             Err(e) => problems.push(format!("executable {}: {e}", exe.display())),
         }
 
-        match self.manifest {
-            Some(m) => problems.extend(m.verify(self.app_root)?),
+        match self.manifest.zip(current.as_ref()) {
+            Some((m, current)) => problems.extend(m.compare(current)),
             None => problems.push("no manifest recorded for this app (re-add it)".into()),
         }
 
@@ -394,13 +576,7 @@ impl PreflightChecker<'_> {
             }
         }
 
-        Ok(PreflightReport {
-            executable: exe,
-            exe_sha256,
-            expected_sha256: self.profile.app.sha256.clone(),
-            problems,
-            pe,
-        })
+        Ok((PreflightReport { executable: exe, exe_sha256, expected_sha256: self.profile.app.sha256.clone(), problems, pe }, stamps))
     }
 }
 
@@ -507,17 +683,110 @@ mod tests {
         let manifest = Manifest::generate(&app).unwrap();
         let mut profile = Profile::new("demo", AppKind::Windows, "game.exe", &sha256_bytes(&pe));
         let mods = d.join("mods");
-        let r = PreflightChecker { profile: &profile, app_root: &app, mods_root: &mods, manifest: Some(&manifest) }
+        let r = PreflightChecker { profile: &profile, app_root: &app, mods_root: &mods, manifest: Some(&manifest), verified: None }
             .run()
             .unwrap();
         assert!(r.passed(), "{:?}", r.blocking());
 
         profile.app.sha256 = sha256_bytes(b"other");
-        let r = PreflightChecker { profile: &profile, app_root: &app, mods_root: &mods, manifest: Some(&manifest) }
+        let r = PreflightChecker { profile: &profile, app_root: &app, mods_root: &mods, manifest: Some(&manifest), verified: None }
             .run()
             .unwrap();
         assert!(!r.passed());
         assert!(matches!(r.into_result(), Err(ZtsError::Preflight(_))));
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// A big game takes minutes to read. What was read once and has not been touched since is not read again.
+    #[test]
+    fn an_untouched_file_is_not_read_again_and_a_touched_one_is() {
+        let d = tmpdir("stamps");
+        let old = SystemTime::now() - Duration::from_secs(3600);
+        for name in ["a.pak", "b.pak"] {
+            fs::write(d.join(name), b"data").unwrap();
+            fs::File::options().write(true).open(d.join(name)).unwrap().set_modified(old).unwrap();
+        }
+        // Both were written a moment ago: too fresh to trust their times.
+        let (first, fresh) = Manifest::generate_knowing(&d, None).unwrap();
+        assert!(fresh.files.is_empty(), "{fresh:?}");
+        std::thread::sleep(Duration::from_millis(3100));
+        let (_, mut stamps) = Manifest::generate_knowing(&d, None).unwrap();
+        assert_eq!(stamps.files.len(), 2);
+        // A mark in the record shows which hashes were taken from it.
+        for (_, sha) in stamps.files.values_mut() {
+            *sha = "from the record".into();
+        }
+        fs::write(d.join("b.pak"), b"DATA").unwrap();
+        let (again, _) = Manifest::generate_knowing(&d, Some(&stamps)).unwrap();
+        assert_eq!(again.files["a.pak"], ManifestEntry::File { sha256: "from the record".into(), size: 4 });
+        assert_eq!(again.files["b.pak"], ManifestEntry::File { sha256: sha256_bytes(b"DATA"), size: 4 }, "changed, although its size is the same");
+        assert_eq!(first.compare(&again).len(), 2);
+        // The time of the last write can be set back by any program; the change is still seen (Unix: the change time).
+        #[cfg(unix)]
+        {
+            fs::write(d.join("a.pak"), b"evil").unwrap();
+            fs::File::options().write(true).open(d.join("a.pak")).unwrap().set_modified(old).unwrap();
+            let (again, _) = Manifest::generate_knowing(&d, Some(&stamps)).unwrap();
+            assert_eq!(again.files["a.pak"], ManifestEntry::File { sha256: sha256_bytes(b"evil"), size: 4 });
+        }
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn many_files_get_their_own_hashes_and_a_failure_is_reported() {
+        let d = tmpdir("many");
+        for i in 0..50 {
+            fs::write(d.join(format!("f{i}")), format!("content {i}")).unwrap();
+        }
+        let m = Manifest::generate(&d).unwrap();
+        for i in 0..50 {
+            assert!(matches!(&m.files[&format!("f{i}")], ManifestEntry::File { sha256, .. } if *sha256 == sha256_bytes(format!("content {i}").as_bytes())));
+        }
+        let gone = (String::from("gone"), d.join("gone"), fs::metadata(d.join("f0")).unwrap());
+        assert!(hash_all(&[gone]).unwrap_err().to_string().contains("gone"));
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// An installer is a small program with its payload appended. Only the program is loaded into memory, and a payload
+    /// of any size does not keep it from being inspected.
+    #[test]
+    fn an_installer_with_a_huge_payload_is_inspected_without_reading_the_payload() {
+        let d = tmpdir("payload");
+        let exe = d.join("setup.exe");
+        for (entry_ok, wx) in [(true, true), (false, false)] {
+            let pe = tiny_pe(entry_ok, wx);
+            fs::write(&exe, &pe).unwrap();
+            // Sparse: it takes no space.
+            let len = PE_PARSE_LIMIT * 8;
+            fs::File::options().write(true).open(&exe).unwrap().set_len(len).unwrap();
+            assert!(read_pe_image(&exe, len).unwrap().unwrap().len() <= 64 * 1024);
+            let report = inspect_pe_file(&exe, len).unwrap();
+            assert_eq!(report.findings, inspect_pe(&pe).findings);
+        }
+        fs::write(&exe, b"MZ garbage").unwrap();
+        assert!(inspect_pe_file(&exe, 10).unwrap().findings.iter().any(|f| f.code == "pe.invalid"));
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// Such a title can never start: the check says why instead of passing.
+    #[test]
+    fn a_windows_program_stored_as_a_linux_one_does_not_pass() {
+        let d = tmpdir("wrong-kind");
+        for (exe, bytes, kind, wrong) in [
+            ("setup.exe", &b"MZ rest"[..], AppKind::Linux, true),
+            ("setup.exe", &b"#!/bin/sh"[..], AppKind::Linux, false),
+            // a portable program that runs on both starts with MZ too
+            ("tool.com", &b"MZ rest"[..], AppKind::Linux, false),
+            ("setup.exe", &b"MZ rest"[..], AppKind::Windows, false),
+        ] {
+            let _ = fs::remove_dir_all(&d);
+            fs::create_dir_all(&d).unwrap();
+            fs::write(d.join(exe), bytes).unwrap();
+            let profile = Profile::new("demo", kind, exe, &sha256_bytes(bytes));
+            let manifest = Manifest::generate(&d).unwrap();
+            let report = PreflightChecker { profile: &profile, app_root: &d, mods_root: &d, manifest: Some(&manifest), verified: None }.run().unwrap();
+            assert_eq!(report.problems.iter().any(|p| p == WINDOWS_AS_LINUX), wrong, "{exe} {kind:?}: {:?}", report.problems);
+        }
         fs::remove_dir_all(&d).unwrap();
     }
 

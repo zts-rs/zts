@@ -64,8 +64,14 @@ pub struct AppSection {
     pub executable: String,
     /// Expected SHA-256 of `executable` (lowercase hex).
     pub sha256: String,
+    /// Arguments of `executable`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub args: Vec<String>,
+    /// A program that the title's own installer put inside its box (Windows titles: an absolute path as the title sees
+    /// it). When set, a run starts it instead of `executable`, without `args`. It has no recorded hash: the title can
+    /// change its own files, and the program runs in the same box as they do.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub program: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -329,6 +335,7 @@ impl Profile {
                 executable: executable.to_string(),
                 sha256: sha256.to_string(),
                 args: Vec::new(),
+                program: None,
             },
             sandbox: SandboxSection::default(),
             display: DisplaySection::default(),
@@ -371,6 +378,14 @@ impl Profile {
             && !self.app.executable.to_ascii_lowercase().ends_with(".exe")
         {
             errs.push("app.executable: windows apps must point at a .exe".into());
+        }
+        if let Some(p) = &self.app.program {
+            if self.app.kind != AppKind::Windows {
+                errs.push("app.program: only a windows title can start a program from its box".into());
+            }
+            if let Err(e) = validate_windows_program(p) {
+                errs.push(format!("app.program: {e}"));
+            }
         }
         if !is_sha256_hex(&self.app.sha256) {
             errs.push("app.sha256: must be 64 lowercase hex characters".into());
@@ -690,6 +705,15 @@ pub fn validate_windows_path(p: &str) -> std::result::Result<(), String> {
     validate_windows_components(&p[3..])
 }
 
+/// An absolute Windows path that names an `.exe`.
+pub fn validate_windows_program(p: &str) -> std::result::Result<(), String> {
+    validate_windows_path(p)?;
+    if !p.to_ascii_lowercase().ends_with(".exe") {
+        return Err("must name an .exe".into());
+    }
+    Ok(())
+}
+
 /// A relative Windows path that stays inside its root.
 pub fn validate_windows_relative_path(p: &str) -> std::result::Result<(), String> {
     windows_common_checks(p)?;
@@ -1001,5 +1025,22 @@ sha256 = "{SHA}"
     fn native_display_mode_parses() {
         let s = base() + "\n[display]\nmode = \"native\"\n";
         assert_eq!(Profile::from_toml_str(&s).unwrap().display.mode, DisplayMode::Native);
+    }
+
+    /// A title that is an installer puts the real program inside its own box; the profile remembers which one Play starts.
+    #[test]
+    fn a_windows_title_can_name_a_program_its_installer_put_in_the_box() {
+        let mut p = Profile::new("demo", AppKind::Windows, "setup.exe", &"a".repeat(64));
+        assert!(!p.to_toml_string().unwrap().contains("program"), "an older zts still reads a profile without a choice");
+        p.app.program = Some("C:\\Program Files\\Game\\game.exe".into());
+        let back = Profile::from_toml_str(&p.to_toml_string().unwrap()).unwrap();
+        assert_eq!(back.app.program.as_deref(), Some("C:\\Program Files\\Game\\game.exe"));
+        for bad in ["game.exe", "C:\\Game\\..\\x.exe", "\\\\host\\x.exe", "C:\\Game\\readme.txt", "C:\\Game\\x.exe:s.exe", "C:\\*.exe", ""] {
+            p.app.program = Some(bad.into());
+            assert!(p.validate().unwrap_err().to_string().contains("app.program"), "{bad:?}");
+        }
+        let mut linux = Profile::new("demo", AppKind::Linux, "game.sh", &"a".repeat(64));
+        linux.app.program = Some("C:\\Game\\game.exe".into());
+        assert!(linux.validate().unwrap_err().to_string().contains("app.program"));
     }
 }

@@ -567,7 +567,12 @@ impl TestPlatform {
     }
 }
 
+pub const PROBE_EXE: &str = "C:\\Program Files\\zts\\zts-probe.exe";
+
 impl Platform for TestPlatform {
+    fn probe_exe(&self) -> io::Result<String> {
+        Ok(PROBE_EXE.into())
+    }
     fn private_creator(&self, _store_root: &str) -> Option<Arc<dyn zts_core::private::PrivateCreate>> {
         Some(Arc::new(TestCreator { state: self.state.clone() }))
     }
@@ -592,6 +597,8 @@ impl Platform for TestPlatform {
             sandbox_root: "C:\\Sandbox".into(),
             volumes: vec![Volume { guid: "\\\\?\\Volume{c0c0}\\".into(), device: "\\Device\\HarddiskVolume3".into(), mount_points: vec!["C:\\".into()], kind: VolumeKind::Fixed, fs_name: "NTFS".into() }],
             steam_path: None,
+            sandboxie_dir: Some(SANDBOXIE_DIR.into()),
+            link_classes: Vec::new(),
         })
     }
     fn fs(&self) -> &dyn HostFs {
@@ -793,7 +800,7 @@ impl Platform for TestPlatform {
                 s.procs.insert(7778, MockProc { created: 2, box_name: None, threads: vec![0], in_job: true, leaky: false });
             });
         }
-        let probe_exe = "C:\\Program Files\\zts\\zts-probe.exe";
+        let probe_exe = PROBE_EXE;
         let client = match self.with(|s| s.probe_client) {
             ProbeClient::NeverConnects => return Err(io::Error::new(io::ErrorKind::TimedOut, "the probe never connected to the report pipe")),
             ProbeClient::Probe => crate::probe::PipeClient { pid: 4242, box_name: Some(box_name.into()), image: Some(probe_exe.into()) },

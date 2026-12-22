@@ -49,6 +49,11 @@ impl Host {
     }
 }
 
+/// The platform an app is added for: an .exe is a Windows program, whatever was chosen before its name was typed.
+pub fn kind_of(executable: &str, chosen: AppKind) -> AppKind {
+    if Path::new(executable).extension().is_some_and(|ext| ext.eq_ignore_ascii_case("exe")) { AppKind::Windows } else { chosen }
+}
+
 /// Refuses a platform this computer does not run (a Linux title on Windows).
 pub fn supported_on(kind: AppKind, host: Host) -> Result<(), String> {
     if host.kinds().contains(&kind) { Ok(()) } else { Err("This computer cannot run that platform's apps. Choose Windows.".into()) }
@@ -138,8 +143,7 @@ fn plain(path: &Path, host: Host) -> Result<Selection, String> {
     let name = suggest_name(if metadata.is_dir() { Some(label) } else { path.file_stem().and_then(|value| value.to_str()) }.unwrap_or(label));
     let choices = if metadata.is_dir() { candidates(path, &name) } else { vec![label.to_owned()] };
     let executable = choices.first().cloned().unwrap_or_default();
-    let is_exe = Path::new(&executable).extension().is_some_and(|ext| ext.eq_ignore_ascii_case("exe"));
-    let kind = if is_exe || host == Host::Windows { AppKind::Windows } else { AppKind::Linux };
+    let kind = kind_of(&executable, if host == Host::Windows { AppKind::Windows } else { AppKind::Linux });
     Ok(Selection {
         path: path.to_str().ok_or("That path uses an unsupported name.")?.into(),
         label: label.into(),

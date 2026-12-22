@@ -3,11 +3,14 @@
 use serde::Serialize;
 
 use crate::alert::AlertLog;
-use crate::error::Result;
+use crate::error::{Result, ZtsError};
 use crate::policy::{Action, Tally};
 use crate::profile::Profile;
 use crate::store::{InstanceRecord, Store};
 use crate::tools::ToolRequirement;
+
+/// What a backend that cannot start a program from inside a title's box says.
+pub const NO_INSTALLED_PROGRAMS: &str = "this backend cannot start a program that an installer put inside the sandbox";
 
 pub struct LaunchRequest<'a> {
     pub profile: &'a Profile,
@@ -106,6 +109,15 @@ pub trait SandboxBackend {
     fn killed_note(&self) -> &'static str {
         "killed"
     }
+    /// Programs the title's own installer put inside its box, as the title sees their paths (a convenience list:
+    /// uninstallers, runtimes and temporary files are left out).
+    fn installed_programs(&self, _store: &Store, _profile: &Profile) -> Result<Vec<String>> {
+        Err(ZtsError::Unsupported(NO_INSTALLED_PROGRAMS.into()))
+    }
+    /// Whether a run could start `program` from the title's box now.
+    fn check_program(&self, _store: &Store, _profile: &Profile, _program: &str) -> Result<()> {
+        Err(ZtsError::Unsupported(NO_INSTALLED_PROGRAMS.into()))
+    }
     /// `zts remove`: take back what this backend keeps outside the store for `app` (Windows: the title's box
     /// section in the machine-wide `Sandboxie.ini`). Called by [`Store::remove_app_with`] under the exclusive
     /// store lock, once nothing runs and while the title is still complete. An error refuses the remove and
@@ -113,4 +125,16 @@ pub trait SandboxBackend {
     fn release_title(&self, _store: &Store, _app: &str) -> Result<()> {
         Ok(())
     }
+    /// Where this backend keeps what `app` wrote, if that is outside the store (Windows: the Sandboxie box folder, with
+    /// the saves and what an installer put there), and what deletes it. Asked while the title is still complete; run by
+    /// `zts remove --delete-box` once the title is gone. `None`: it all goes with the store's own copy.
+    fn title_box(&self, _store: &Store, _app: &str) -> Result<Option<TitleBox>> {
+        Ok(None)
+    }
+}
+
+/// See [`SandboxBackend::title_box`].
+pub struct TitleBox {
+    pub path: String,
+    pub delete: Box<dyn FnOnce() -> Result<()>>,
 }

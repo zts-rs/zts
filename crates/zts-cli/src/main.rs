@@ -1,11 +1,13 @@
 //! `zts` — Zero-Trust Sandbox Launcher CLI.
 
+mod settings;
+
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use zts_core::backend::{LaunchPlan, LaunchRequest, SandboxBackend, SupervisorState};
 use zts_core::policy::{Action, Severity};
-use zts_core::preflight::{PreflightChecker, PreflightReport};
+use zts_core::preflight::{PreflightChecker, PreflightReport, Verified};
 use zts_core::profile::AppKind;
 use zts_core::store::{InstanceRecord, Store};
 use zts_core::tools;
@@ -16,14 +18,21 @@ zts — Zero-Trust Sandbox (Linux bubblewrap, Windows Sandboxie-Plus)
 
 USAGE:
   zts add <name> <file-or-dir> [--exe <relative path>] [--kind linux|windows] [--silent]
+          [--window] [--sound] [--gpu]     Linux: what `zts settings` turns on (without them: none)
   zts add-mod <app> <mod-name> <file>
-  zts verify <app> [--json]
+  zts verify <app> [--quick] [--json]      --quick reads only files changed since the last check
   zts run <app> [--dry-run] [--json] [--silent]
+  zts programs <app> [--json]              programs an installer put inside the app's box
+  zts programs <app> --use <path>          `zts run` starts this one from now on
+  zts programs <app> --use-added           `zts run` starts the added file again
+  zts settings <app> [--json]              Linux: the app's window, sound and graphics card
+  zts settings <app> [--window on|off] [--size WxH] [--fullscreen on|off]
+                     [--sound on|off] [--gpu on|off|<card>]
   zts list [--json]
   zts alerts [--app <name>] [-n <count>] [--verify] [--json]
   zts resume <instance-id|app>
   zts kill <instance-id|app>
-  zts remove <app> --yes [--leave-box]
+  zts remove <app> --yes [--delete-box]    --delete-box: also what it saved and installed (Windows)
   zts doctor [--all]
 
 SILENT MODE (set-and-forget; `zts add --silent`, `zts run --silent`, or `[policy] silent = true`):
@@ -174,6 +183,8 @@ fn dispatch(args: &[String]) -> Result<u8> {
         "add-mod" => cmd_add_mod(rest),
         "verify" => cmd_verify(rest),
         "run" => cmd_run(rest),
+        "programs" => cmd_programs(rest),
+        "settings" => cmd_settings(rest),
         "list" => cmd_list(rest),
         "alerts" => cmd_alerts(rest),
         "resume" => cmd_control(rest, Control::Resume),
@@ -201,8 +212,8 @@ fn cmd_watchdog(args: &[String]) -> Result<u8> {
 }
 
 fn cmd_add(args: &[String]) -> Result<u8> {
-    let f = Flags::parse(args, &["--exe", "--kind"], &["--silent"])?;
-    let p = f.exactly(2, "zts add <name> <file-or-dir> [--exe REL] [--kind linux|windows] [--silent]")?;
+    let f = Flags::parse(args, &["--exe", "--kind"], &["--silent", "--window", "--sound", "--gpu"])?;
+    let p = f.exactly(2, "zts add <name> <file-or-dir> [--exe REL] [--kind linux|windows] [--silent] [--window] [--sound] [--gpu]")?;
     let silent = f.has("--silent");
     let (name, src) = (&p[0], PathBuf::from(&p[1]));
     let exe = f.get("--exe");
@@ -219,15 +230,57 @@ fn cmd_add(args: &[String]) -> Result<u8> {
             }
         }
     };
+    // Judged before the (maybe very large) app is copied.
+    let extras = add_extras(&f)?;
     let store = open_store()?;
-    let profile = store.add_app_opts(name, &src, exe, kind, silent)?;
+    let mut profile = store.add_app_opts(name, &src, exe, kind, silent)?;
+    if let Some(extras) = extras {
+        profile = store.change_profile(name, extras)?;
+    }
     println!("added {} ({:?}) entry={} sha256={}", profile.app.name, profile.app.kind, profile.app.executable, profile.app.sha256);
     if profile.policy.silent {
         println!("silent mode: on (set-and-forget; critical events still kill, everything else is only logged)");
     }
     println!("profile: {}", store.profile_path(name)?.display());
-    let report = preflight(&store, name)?;
+    let report = preflight(&store, name, Depth::EverythingAndRemember)?;
     print_preflight(&report);
+    Ok(0)
+}
+
+/// The window, sound and graphics card `zts add` was asked for. A computer without a graphics card still gets the app:
+/// it draws in software then, as without `--gpu`.
+fn add_extras(f: &Flags) -> Result<Option<impl FnOnce(&mut zts_core::profile::Profile)>> {
+    if !["--window", "--sound", "--gpu"].iter().any(|o| f.has(o)) {
+        return Ok(None);
+    }
+    let cards = settings::cards()?;
+    if f.has("--gpu") && cards.is_empty() {
+        zts_core::say_err!("zts: note: no graphics card was found; the app draws in software");
+    }
+    let on = |o: &str| f.has(o).then_some(true);
+    let gpu = (f.has("--gpu") && !cards.is_empty()).then(|| "on".to_string());
+    settings::Changes { window: on("--window"), sound: on("--sound"), gpu, ..Default::default() }.resolve(&cards).map(Some)
+}
+
+fn cmd_settings(args: &[String]) -> Result<u8> {
+    let f = Flags::parse(args, &["--window", "--size", "--fullscreen", "--sound", "--gpu"], &["--json"])?;
+    let app = &f.exactly(1, "zts settings <app> [--json] [--window on|off] [--size WxH] [--fullscreen on|off] [--sound on|off] [--gpu on|off|<card>]")?[0];
+    let changes = settings::Changes::parse(|o| f.get(o).map(str::to_string))?;
+    let cards = settings::cards()?;
+    let store = open_store_for(changes.is_empty())?;
+    let profile = if changes.is_empty() { store.load_profile(app)? } else { store.change_profile(app, changes.resolve(&cards)?)? };
+    let now = settings::json(&profile, &cards);
+    if f.has("--json") {
+        println!("{now}");
+        return Ok(0);
+    }
+    let on = |v: &serde_json::Value| if v.as_bool() == Some(true) { "on" } else { "off" };
+    println!("window:     {} ({}x{}, fullscreen {})", on(&now["window"]), now["width"], now["height"], on(&now["fullscreen"]));
+    println!("sound:      {} (the app can never record)", on(&now["sound"]));
+    println!("gpu:        {}", now["gpu"].as_str().unwrap_or_default());
+    for c in &cards {
+        println!("  card {} {}{}", c.id, c.maker, if c.main { " (main)" } else { "" });
+    }
     Ok(0)
 }
 
@@ -241,20 +294,37 @@ fn cmd_add_mod(args: &[String]) -> Result<u8> {
     Ok(0)
 }
 
-fn preflight(store: &Store, app: &str) -> Result<PreflightReport> {
+/// How much of the title's files a check reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Depth {
+    /// Every byte, whatever an earlier check found (`zts verify`).
+    Everything,
+    /// Every byte, and the result is remembered for the next launch (`zts add`).
+    EverythingAndRemember,
+    /// Only what changed since an earlier check (`zts verify --quick`, a dry run). Writes nothing.
+    Changed,
+    /// Only what changed, and the result is remembered (`zts run`).
+    ChangedAndRemember,
+}
+
+fn preflight(store: &Store, app: &str, depth: Depth) -> Result<PreflightReport> {
+    let known = matches!(depth, Depth::Changed | Depth::ChangedAndRemember).then(|| store.load_verified(app)).flatten();
     // Windows adds reparse-point and alternate-stream checks.
     #[cfg(windows)]
-    {
-        zts_windows::sys::preflight(store, app)
-    }
+    let (report, stamps) = zts_windows::sys::preflight(store, app, known.as_ref())?;
     #[cfg(not(windows))]
-    {
-        core_preflight(store, app)
+    let (report, stamps) = core_preflight(store, app, known.as_ref())?;
+    if matches!(depth, Depth::EverythingAndRemember | Depth::ChangedAndRemember) && report.passed() && known.as_ref() != Some(&stamps) {
+        // Only the next launch's speed depends on it.
+        if let Err(e) = store.save_verified(app, &stamps) {
+            zts_core::say_err!("zts: warning: the result of the file check could not be kept, the next launch reads every file again: {e}");
+        }
     }
+    Ok(report)
 }
 
 #[cfg_attr(windows, allow(dead_code))]
-fn core_preflight(store: &Store, app: &str) -> Result<PreflightReport> {
+fn core_preflight(store: &Store, app: &str, verified: Option<&Verified>) -> Result<(PreflightReport, Verified)> {
     let profile = store.load_profile(app)?;
     let manifest = store.load_manifest(app)?;
     PreflightChecker {
@@ -262,8 +332,9 @@ fn core_preflight(store: &Store, app: &str) -> Result<PreflightReport> {
         app_root: &store.files_dir(app)?,
         mods_root: &store.mods_dir(app)?,
         manifest: manifest.as_ref(),
+        verified,
     }
-    .run()
+    .run_recording()
 }
 
 fn print_preflight(r: &PreflightReport) {
@@ -291,10 +362,10 @@ fn print_preflight(r: &PreflightReport) {
 }
 
 fn cmd_verify(args: &[String]) -> Result<u8> {
-    let f = Flags::parse(args, &[], &["--json"])?;
-    let p = f.exactly(1, "zts verify <app> [--json]")?;
+    let f = Flags::parse(args, &[], &["--json", "--quick"])?;
+    let p = f.exactly(1, "zts verify <app> [--quick] [--json]")?;
     let store = open_store_for(true)?;
-    let r = preflight(&store, &p[0])?;
+    let r = preflight(&store, &p[0], if f.has("--quick") { Depth::Changed } else { Depth::Everything })?;
     if f.has("--json") {
         println!("{}", serde_json::to_string_pretty(&r).expect("serializes"));
     } else {
@@ -389,7 +460,7 @@ fn run_title(store: &Store, backend: &dyn SandboxBackend, app: &str, opts: RunOp
     apply_run_override(&mut profile, silent)?;
     let silent = profile.policy.silent;
 
-    let report = preflight(store, app)?;
+    let report = preflight(store, app, if dry_run { Depth::Changed } else { Depth::ChangedAndRemember })?;
     let blocking = report.blocking();
     if !blocking.is_empty() {
         print_preflight(&report);
@@ -439,6 +510,51 @@ fn run_exit_code(out: &zts_core::backend::LaunchOutcome) -> u8 {
     }
 }
 
+fn cmd_programs(args: &[String]) -> Result<u8> {
+    let f = Flags::parse(args, &["--use"], &["--json", "--use-added"])?;
+    let app = &f.exactly(1, "zts programs <app> [--json | --use <path> | --use-added]")?[0];
+    let choice = match (f.get("--use"), f.has("--use-added")) {
+        (Some(_), true) => return Err(ZtsError::Usage("--use and --use-added exclude each other".into())),
+        (Some(p), false) => Some(Some(p)),
+        (None, true) => Some(None),
+        (None, false) => None,
+    };
+    let store = open_store_for(choice.is_none())?;
+    let backend = status_backend()?;
+    if let Some(program) = choice {
+        choose_program(&store, &*backend, app, program)?;
+        println!("{app} now starts {}", program.unwrap_or("the added file"));
+        return Ok(0);
+    }
+    let answer = programs_json(&store, &*backend, app)?;
+    if f.has("--json") {
+        println!("{answer}");
+        return Ok(0);
+    }
+    let chosen = answer["chosen"].as_str();
+    println!("{} {} (the added file)", if chosen.is_none() { "*" } else { " " }, answer["added"].as_str().unwrap_or_default());
+    for p in answer["programs"].as_array().into_iter().flatten().filter_map(|p| p.as_str()) {
+        println!("{} {p}", if chosen == Some(p) { "*" } else { " " });
+    }
+    println!("(* = what `zts run {app}` starts; change it with `zts programs {app} --use <path>`)");
+    Ok(0)
+}
+
+/// What `zts programs --json` prints: the added file, the chosen program if any, and what is in the box to choose from.
+fn programs_json(store: &Store, backend: &dyn SandboxBackend, app: &str) -> Result<serde_json::Value> {
+    let profile = store.load_profile(app)?;
+    let programs = backend.installed_programs(store, &profile)?;
+    Ok(serde_json::json!({ "added": profile.app.executable, "chosen": profile.app.program, "programs": programs }))
+}
+
+/// Makes `program` (or, with `None`, the added file) what `zts run` starts.
+fn choose_program(store: &Store, backend: &dyn SandboxBackend, app: &str, program: Option<&str>) -> Result<()> {
+    if let Some(p) = program {
+        backend.check_program(store, &store.load_profile(app)?, p)?;
+    }
+    store.set_program(app, program).map(|_| ())
+}
+
 fn cmd_list(args: &[String]) -> Result<u8> {
     let flags = Flags::parse(args, &[], &["--json"])?;
     flags.exactly(0, "zts list [--json]")?;
@@ -466,7 +582,7 @@ fn cmd_list(args: &[String]) -> Result<u8> {
         match store.load_profile(a) {
             Ok(p) => println!(
                 "  {:<24} {:<8} {} (mods: {}, display: {:?}, audio: {:?}, gpu: {:?}{})",
-                a, format!("{:?}", p.app.kind).to_lowercase(), p.app.executable, p.mods.len(), p.display.mode, p.audio.mode, p.gpu.mode,
+                a, format!("{:?}", p.app.kind).to_lowercase(), p.app.program.as_ref().unwrap_or(&p.app.executable), p.mods.len(), p.display.mode, p.audio.mode, p.gpu.mode,
                 if p.policy.silent { ", silent" } else { "" }
             ),
             Err(e) => println!("  {a:<24} INVALID PROFILE: {e}"),
@@ -492,6 +608,7 @@ fn app_json(store: &Store, name: &str) -> serde_json::Value {
         "name": name,
         "kind": profile.as_ref().map(|p| p.app.kind),
         "silent": profile.as_ref().is_some_and(|p| p.policy.silent),
+        "program": profile.as_ref().and_then(|p| p.app.program.as_deref()),
     })
 }
 
@@ -627,8 +744,11 @@ fn removes_record_after_kill(b: &dyn SandboxBackend, inst: &InstanceRecord) -> b
 }
 
 fn cmd_remove(args: &[String]) -> Result<u8> {
-    let f = Flags::parse(args, &[], &["--yes", "--leave-box"])?;
-    let p = f.exactly(1, "zts remove <app> --yes [--leave-box]")?;
+    let f = Flags::parse(args, &[], &["--yes", "--leave-box", "--delete-box"])?;
+    let p = f.exactly(1, "zts remove <app> --yes [--delete-box | --leave-box]")?;
+    if f.has("--leave-box") && f.has("--delete-box") {
+        return Err(ZtsError::Usage("--leave-box and --delete-box exclude each other".into()));
+    }
     if !f.has("--yes") {
         return Err(ZtsError::Usage(format!(
             "this deletes the stored copy of {:?} and its sandbox home (saves); re-run with --yes",
@@ -637,7 +757,7 @@ fn cmd_remove(args: &[String]) -> Result<u8> {
     }
     let store = open_store()?;
     match status_backend() {
-        Ok(b) => remove_title(&store, &p[0], &*b)?,
+        Ok(b) => remove_title(&store, &p[0], &*b, f.has("--delete-box"))?,
         // (Linux's `status_backend` never fails.)
         Err(e) => remove_without_backend(&store, &p[0], e, f.has("--leave-box"))?,
     }
@@ -663,8 +783,21 @@ fn remove_without_backend(store: &Store, app: &str, why: ZtsError, leave_box: bo
 
 /// Remove `app` from the store after the backend has taken back what it keeps outside it (Windows: the
 /// title's `Sandboxie.ini` section). The store asks under its exclusive lock, once nothing runs.
-fn remove_title(store: &Store, app: &str, backend: &dyn SandboxBackend) -> Result<()> {
-    store.remove_app_with(app, &|| backend.release_title(store, app))
+///
+/// `delete_box`: then also what the title wrote outside the store (its Sandboxie box folder). The title is out of the
+/// library by then, so a folder that cannot be deleted is named for the user to delete; it does not bring the title back.
+fn remove_title(store: &Store, app: &str, backend: &dyn SandboxBackend, delete_box: bool) -> Result<()> {
+    // Its place is known by the title's id, which goes with the title. (A title half removed earlier has none.)
+    let written = backend.title_box(store, app).ok().flatten();
+    store.remove_app_with(app, &|| backend.release_title(store, app))?;
+    match written {
+        Some(b) if delete_box => (b.delete)().map_err(|e| ZtsError::Sandbox(format!("{app} was removed, but its box folder could not all be deleted ({e}); delete {} by hand", b.path))),
+        Some(b) => {
+            println!("its box folder (saves, installed programs) was left in place: {}", b.path);
+            Ok(())
+        }
+        None => Ok(()),
+    }
 }
 
 fn cmd_doctor(args: &[String]) -> Result<u8> {
@@ -715,7 +848,7 @@ fn cmd_display_child(args: &[String]) -> Result<u8> {
     #[cfg(target_os = "linux")]
     {
         let p = Flags::parse(args, &[], &[])?.exactly(1, "internal")?.to_vec();
-        Err(zts_linux::display::display_child_main(Path::new(&p[0])))
+        zts_linux::display::display_child_main(Path::new(&p[0])).map(|code| code as u8)
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -753,9 +886,17 @@ mod tests {
         reaps: bool,
         refuse_release: bool,
         released: std::cell::RefCell<Vec<String>>,
+        /// What an installer put in the box.
+        programs: Vec<String>,
     }
 
     impl SandboxBackend for Fake {
+        fn installed_programs(&self, _: &Store, _: &zts_core::profile::Profile) -> Result<Vec<String>> {
+            Ok(self.programs.clone())
+        }
+        fn check_program(&self, _: &Store, _: &zts_core::profile::Profile, program: &str) -> Result<()> {
+            if self.programs.iter().any(|p| p == program) { Ok(()) } else { Err(ZtsError::Usage(format!("{program} is not in this app's box"))) }
+        }
         fn name(&self) -> &'static str {
             "fake"
         }
@@ -1001,6 +1142,33 @@ mod tests {
     }
 
     #[test]
+    fn a_program_from_the_box_is_listed_chosen_and_taken_back() {
+        let root = std::env::temp_dir().join(format!("zts-cli-programs-{}", zts_core::canary::random_token()));
+        let src = root.join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("setup.exe"), b"MZ").unwrap();
+        let store = Store::under(&root.join("zts"));
+        store.add_app("demo", &src, Some("setup.exe"), AppKind::Windows).unwrap();
+        let game = "C:\\Games\\G\\game.exe";
+        let b = Fake { programs: vec![game.into()], ..Fake::default() };
+        assert_eq!(programs_json(&store, &b, "demo").unwrap(), serde_json::json!({ "added": "setup.exe", "chosen": null, "programs": [game] }));
+        assert_eq!(app_json(&store, "demo")["program"], serde_json::Value::Null);
+
+        let e = choose_program(&store, &b, "demo", Some("C:\\Games\\G\\other.exe")).unwrap_err().to_string();
+        assert!(e.contains("is not in this app's box"), "{e}");
+        assert_eq!(store.load_profile("demo").unwrap().app.program, None, "a refused choice is not stored");
+
+        choose_program(&store, &b, "demo", Some(game)).unwrap();
+        assert_eq!(programs_json(&store, &b, "demo").unwrap()["chosen"], serde_json::json!(game));
+        assert_eq!(app_json(&store, "demo")["program"], serde_json::json!(game));
+
+        // Going back asks the box nothing: it works after the program is gone.
+        choose_program(&store, &Fake::default(), "demo", None).unwrap();
+        assert_eq!(store.load_profile("demo").unwrap().app.program, None);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
     fn list_json_names_the_silent_titles() {
         let (root, store) = silent_store("list-silent");
         store.add_app("plain", &root.join("src"), Some("game.sh"), AppKind::Linux).unwrap();
@@ -1021,12 +1189,12 @@ mod tests {
         store.add_app("demo", &src, Some("game.sh"), AppKind::Linux).unwrap();
 
         let refusing = Fake { refuse_release: true, ..Fake::default() };
-        let e = remove_title(&store, "demo", &refusing).unwrap_err().to_string();
+        let e = remove_title(&store, "demo", &refusing, false).unwrap_err().to_string();
         assert!(e.contains("the backend keeps the title"), "{e}");
         assert_eq!(store.list_apps().unwrap(), vec!["demo"], "a refusal leaves the title");
 
         let ok = Fake::default();
-        remove_title(&store, "demo", &ok).unwrap();
+        remove_title(&store, "demo", &ok, false).unwrap();
         assert_eq!(*ok.released.borrow(), ["demo"]);
         assert!(store.list_apps().unwrap().is_empty());
         std::fs::remove_dir_all(&root).unwrap();

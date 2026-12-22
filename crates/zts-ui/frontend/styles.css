@@ -303,6 +303,26 @@ input[type="checkbox"]:checked::before {
 .feedback[data-tone="good"] { color: var(--ice); }
 .feedback[data-tone="bad"] { color: var(--warning); }
 #recheck { margin-top: 20px; }
+.card-program { font: 13px/1.5 var(--mono); overflow-wrap: anywhere; }
+
+/* What Play starts */
+.choices { display: grid; gap: 8px; max-height: min(340px, 45vh); overflow: auto; padding: 3px; }
+.choice {
+  display: flex;
+  align-items: flex-start;
+  gap: 11px;
+  padding: 10px 12px;
+  color: var(--text);
+  background: var(--raised);
+  border: 1px solid var(--rim);
+  border-radius: 6px;
+  cursor: pointer;
+}
+.choice:hover { border-color: #74767d; }
+.choice:has(input:checked) { border-color: var(--amber); }
+.choice input { flex: none; width: 16px; height: 16px; margin: 3px 0 0; padding: 0; accent-color: var(--amber); }
+.choice strong, .choice small { display: block; overflow-wrap: anywhere; }
+.choice small { color: var(--muted); font: 12px/1.5 var(--mono); }
 
 /* Alerts */
 .drawer {

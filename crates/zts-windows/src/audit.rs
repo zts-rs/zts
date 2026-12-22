@@ -10,7 +10,7 @@ use std::collections::BTreeSet;
 use zts_core::store::{WIN_APPS, WIN_PRIVATE};
 
 use crate::boxcfg::{
-    box_root, check_store_root, level_closures, report_pipe_grant, steam_dirs, BoxConfig, BoxInput, CLOSED_IPC, CLOSED_KEYS, CLOSED_PIPES, NETWORK_DEVICES,
+    box_root, check_store_root, level_rules, report_pipe_grant, sandboxie_inis, steam_dirs, BoxConfig, BoxInput, CLOSED_IPC, CLOSED_KEYS, CLOSED_PIPES, NETWORK_DEVICES,
     PATH_SETTINGS, REDIRECTOR_DEVICES, REMOVABLE_DEVICE_PATTERNS, REPORT_PIPE_PREFIX, REPORT_PIPE_TOKEN_LEN, SCALAR_SETTINGS, OFF_SWITCHES,
 };
 use crate::host::{HostFs, HostInfo, VolumeKind};
@@ -623,6 +623,7 @@ pub fn audit_applied(generated: &BoxConfig, applied: &AppliedConfig, input: &Box
     required.push(host.profile_dir.clone());
     required.extend(host.profiles.iter().cloned());
     required.extend(steam_dirs(host));
+    required.extend(sandboxie_inis(host));
     let store = winpath::norm(&input.store_root);
     required.push(winpath::join(&store, WIN_PRIVATE));
     for sib in &input.siblings {
@@ -630,6 +631,7 @@ pub fn audit_applied(generated: &BoxConfig, applied: &AppliedConfig, input: &Box
         required.push(box_root(host, sib));
     }
     let chain = check_store_root(host, fs, &store);
+    let mut write_only: Vec<String> = Vec::new();
     match &chain {
         Ok(chain) => {
             let sys_dev = host.system_volume().map(|v| v.device.clone()).unwrap_or_default();
@@ -638,8 +640,11 @@ pub fn audit_applied(generated: &BoxConfig, applied: &AppliedConfig, input: &Box
                     required.push(v.device.clone());
                 }
             }
-            match level_closures(input, chain, fs) {
-                Ok(l) => required.extend(l),
+            match level_rules(input, chain, fs) {
+                Ok(l) => {
+                    required.extend(l.closed);
+                    write_only = l.write_only;
+                }
                 Err(e) => p.push(format!("cannot list the host for the audit: {e}")),
             }
         }
@@ -650,6 +655,12 @@ pub fn audit_applied(generated: &BoxConfig, applied: &AppliedConfig, input: &Box
         let t = winpath::norm(t);
         if !closed.contains(&expected(&t)) || !closed.contains(&expected(&format!("{t}\\*"))) {
             p.push(format!("required rule missing: ClosedFilePath={t} and {t}\\*"));
+        }
+    }
+    let hidden: BTreeSet<String> = applied.box_values("WriteFilePath").map(spell).collect();
+    for t in &write_only {
+        if !hidden.contains(&expected(t)) || !hidden.contains(&expected(&format!("{t}\\*"))) {
+            p.push(format!("required rule missing: WriteFilePath={t} and {t}\\*"));
         }
     }
 
@@ -663,7 +674,7 @@ pub fn audit_applied(generated: &BoxConfig, applied: &AppliedConfig, input: &Box
     //    Rules and trees are compared in every form the driver resolves them
     //    to (drive and device paths, namespace prefixes, UNC, registry hive
     //    spellings), and a file rule must not reach a link on the host.
-    let mut file_trees: Vec<(String, bool)> = generated.closed_trees.iter().chain(&required).flat_map(|t| tree_forms(t, host)).map(|t| (t, true)).collect();
+    let mut file_trees: Vec<(String, bool)> = generated.closed_trees.iter().chain(&generated.write_only).chain(&required).chain(&write_only).flat_map(|t| tree_forms(t, host)).map(|t| (t, true)).collect();
     file_trees.extend(CLOSED_PIPES.iter().chain(REMOVABLE_DEVICE_PATTERNS).map(|t| tree_of(t)));
     let key_trees: Vec<(String, bool)> = CLOSED_KEYS.iter().flat_map(|k| key_forms(k, &host.sid)).map(|t| tree_of(&t)).collect();
     let ipc_trees: Vec<(String, bool)> = CLOSED_IPC.iter().map(|t| tree_of(t)).collect();
@@ -681,7 +692,7 @@ pub fn audit_applied(generated: &BoxConfig, applied: &AppliedConfig, input: &Box
             continue;
         }
         if src == "box" && generated.values(key).any(|g| expected_readback(key, g, host) == driver_spelling(key, val, host)) {
-            continue; // zts's own ReadFilePath for app\, already checked to be outside every closed tree
+            continue; // zts's own ReadFilePath for app\ (outside every closed tree) and WriteFilePath rules
         }
         let ns = namespace(key);
         let trees = match ns {
@@ -999,6 +1010,39 @@ mod tests {
         }
     }
 
+    /// The audit asks for the rule itself, and no inherited rule may open the file again.
+    #[test]
+    fn a_config_that_leaves_sandboxies_own_file_open_is_refused() {
+        let (h, fs, cfg, applied) = setup();
+        let mut without = cfg.clone();
+        without.settings.retain(|(_, v)| !v.contains("Sandboxie.ini"));
+        without.closed_trees.retain(|t| !t.contains("Sandboxie.ini"));
+        let bare = AppliedConfig { box_section: without.settings.clone(), ..Default::default() };
+        let p = run(&h, &fs, &without, &bare);
+        for f in ["C:\\Windows\\Sandboxie.ini", "C:\\Program Files\\Sandboxie-Plus\\Sandboxie.ini"] {
+            assert!(p.iter().any(|m| m.contains("required rule missing") && m.contains(f)), "{f}: {p:#?}");
+        }
+        let a = AppliedConfig { global: vec![("OpenFilePath".into(), "C:\\Windows\\Sandboxie.ini".into())], ..applied };
+        let p = run(&h, &fs, &cfg, &a);
+        assert!(p.iter().any(|m| m.contains("inside a closed tree")), "{p:#?}");
+    }
+
+    #[test]
+    fn a_write_only_folder_needs_its_rule_and_no_inherited_rule_may_open_it() {
+        let (h, fs, cfg, applied) = setup();
+        assert!(run(&h, &fs, &cfg, &applied).is_empty());
+        let mut without = cfg.clone();
+        without.settings.retain(|(k, _)| k != "WriteFilePath");
+        let bare = AppliedConfig { box_section: without.settings.clone(), ..Default::default() };
+        let p = run(&h, &fs, &without, &bare);
+        assert!(p.iter().any(|m| m.contains("required rule missing") && m.contains("WriteFilePath=C:\\Games")), "{p:#?}");
+        for key in ["OpenFilePath", "ReadFilePath", "NormalFilePath"] {
+            let a = AppliedConfig { global: vec![(key.into(), "C:\\Games\\Demo".into())], ..applied.clone() };
+            let p = run(&h, &fs, &cfg, &a);
+            assert!(p.iter().any(|m| m.contains("inside a closed")), "{key}: {p:#?}");
+        }
+    }
+
     #[test]
     fn inherited_open_rules_into_closed_trees_are_refused() {
         let (h, fs, cfg, applied) = setup();
@@ -1117,8 +1161,12 @@ mod tests {
         fs.reparse_dir("C:\\Windows\\linked");
         for rule in ["C:\\Win*", "\\Device\\HarddiskVolume3\\Win*", "\\\\?\\C:\\Wi*\\*"] {
             let a = AppliedConfig { global: vec![("OpenFilePath".into(), rule.into())], ..applied.clone() };
+            // Refused before the walk: it also reaches the closed `Sandboxie.ini`.
             let p = run(&h, &fs, &cfg, &a);
-            assert!(p.iter().any(|m| m.contains("cannot check") && m.contains("C:\\Windows\\linked")), "{rule}: {p:#?}");
+            assert!(p.iter().any(|m| m.contains("inside a closed tree") && m.contains("Sandboxie.ini")), "{rule}: {p:#?}");
+            let forms = rule_forms(rule, &h, Ns::File).unwrap();
+            let why = forms.iter().find_map(|f| links_under(f, &h, &fs, RULE_TREE_BUDGET).err()).unwrap_or_default();
+            assert!(why.contains("C:\\Windows\\linked"), "{rule}: {why}");
         }
     }
 

@@ -39,6 +39,12 @@ From an elevated PowerShell window in the unpacked release directory, run
 powershell -ExecutionPolicy Bypass -File .\install-windows-ui.ps1
 ```
 
+The installer also lets **Performance Log Users** turn on the two Windows trace
+providers zts monitors apps with. Windows 11 reserves them for administrators,
+and zts runs without administrator rights. Members of that group can then see
+which programs start and which files are opened on this PC. The uninstaller
+removes the entry again; Windows applies that at the next restart.
+
 For a [source build](https://github.com/zts-rs/zts#building-from-source),
 run this from the repository root instead.
 
@@ -64,6 +70,18 @@ suggested entry point and whether the app needs its whole directory. Select
 **Add & check** to import it, then **Play** to launch it. The same form opens
 when you pass a path to `zts-ui.exe`.
 
+## Installers
+
+Import the installer like any other app and press **Play**. What it installs
+stays in the app's box. When it is done, open **Programs** in the launcher (or
+`zts programs <app>`) and choose the installed game; Play starts it from then on.
+`C:\Games` and `C:\GOG Games` work as install folders: the box cannot see what your
+PC has there, and the installed copy stays in the box.
+
+The box is offline. When a program opens a web address, a message says so instead
+of a browser. A program that starts Microsoft Edge by itself can be stopped, because
+the browser files in the box are decoys.
+
 ## Remove
 
 Close zts and its desktop launcher. From an elevated PowerShell window
@@ -79,6 +97,8 @@ PATH entry. It leaves the store, Sandboxie-Plus and box contents alone.
 
 To remove one app, stop it with `zts kill <app>` if needed, then run
 `zts remove <app> --yes`. This removes the imported app and its Sandboxie
-configuration. The box folder contains your saves and stays on disk.
+configuration. The box folder contains your saves and installed games and
+stays on disk; add `--delete-box` to delete it too. Remove in the launcher
+always deletes it.
 If Sandboxie is unavailable, `--leave-box` also keeps the configuration.
 It cannot bypass a running box or an unconfirmed shutdown.

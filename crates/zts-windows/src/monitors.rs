@@ -46,6 +46,14 @@ pub fn session_name(tid: &str) -> String {
     format!("zts-{tid}")
 }
 
+/// Why Windows did not turn a trace provider on. Error 5 is a permission: current Windows 11 admits only SYSTEM and
+/// Administrators to the kernel providers, so membership of Performance Log Users is not enough by itself until the
+/// installer has allowed that group (once, as an administrator).
+pub fn provider_refused(provider: &str, code: u32) -> String {
+    let fix = if code == 5 { ": run install-windows-ui.ps1 once from an elevated PowerShell, it allows the Performance Log Users group to turn this provider on" } else { "" };
+    format!("{provider}: Windows error {code}{fix}")
+}
+
 /// What of the ETW stream is worth queueing. Kernel-File reports every open on
 /// the machine; the monitor only acts on an open of a decoy.
 #[derive(Debug, Clone, Default)]
@@ -1984,5 +1992,17 @@ mod tests {
         let stop = Arc::new(AtomicBool::new(false));
         let m = SbieTraceMonitor::new(MockTrace(Script { items: vec![Err("trace buffer overflow".into())].into(), stop: stop.clone() }), BOX, Arc::new(sys()), classes());
         assert_lost_and_killed(&run_monitor(Box::new(m), stop), "overflow");
+    }
+
+    /// Found on a real Windows 11: the two kernel providers admit only SYSTEM and Administrators, so a member of
+    /// Performance Log Users got "EnableTraceEx2 22fb2cd6: Windows error 5" with no word on what to do.
+    #[test]
+    fn a_refused_trace_provider_says_how_to_allow_it() {
+        let m = provider_refused("Microsoft-Windows-Kernel-Process", 5);
+        assert!(m.contains("Microsoft-Windows-Kernel-Process") && m.contains("Windows error 5"), "{m}");
+        assert!(m.contains("install-windows-ui.ps1") && m.contains("elevated"), "{m}");
+        // any other failure is not a permission, and the installer would not help
+        let other = provider_refused("Microsoft-Windows-Kernel-File", 1450);
+        assert!(other.contains("Windows error 1450") && !other.contains("install-windows-ui.ps1"), "{other}");
     }
 }

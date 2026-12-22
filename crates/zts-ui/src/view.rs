@@ -14,6 +14,17 @@ pub struct App {
     /// The title runs in silent (set-and-forget) mode. Absent from a `zts list --json` of an older release: false.
     #[serde(default)]
     pub silent: bool,
+    /// The program from the title's box that Play starts instead of the added file, if one was chosen.
+    #[serde(default)]
+    pub program: Option<String>,
+}
+
+/// The answer of `zts programs --json`.
+#[derive(Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub struct Programs {
+    pub added: String,
+    pub chosen: Option<String>,
+    pub programs: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
@@ -89,6 +100,33 @@ pub struct Library {
     pub pending: Vec<String>,
     #[serde(default)]
     pub notices: BTreeMap<String, String>,
+    /// This computer can start a program that an installer put inside a title's box (`zts programs`).
+    #[serde(default)]
+    pub installed_programs: bool,
+    /// An app has its own window, sound and graphics card settings here (Linux, `zts settings`).
+    #[serde(default)]
+    pub settings: bool,
+}
+
+/// `zts settings --json`: what the page shows and, changed, sends back.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct Settings {
+    pub window: bool,
+    pub width: u32,
+    pub height: u32,
+    pub fullscreen: bool,
+    pub sound: bool,
+    /// `off`, `on`, the id of one of `cards`, or `custom` (a device list written into the profile by hand).
+    pub gpu: String,
+    #[serde(default)]
+    pub cards: Vec<Card>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct Card {
+    pub id: String,
+    pub maker: String,
+    pub main: bool,
 }
 
 pub fn parse_library(output: &[u8]) -> Result<Library, String> {
@@ -104,6 +142,7 @@ pub struct Check {
 pub fn parse_preflight(success: bool, output: &[u8]) -> Check {
     match serde_json::from_slice::<PreflightReport>(output) {
         Ok(report) if success && report.passed() => Check { ok: true, message: "App checks passed.".into() },
+        Ok(report) if report.problems.iter().any(|p| p == zts_core::preflight::WINDOWS_AS_LINUX) => Check { ok: false, message: "This is a Windows program that was added as a Linux one. Remove it and add it again.".into() },
         Ok(report) if !report.problems.is_empty() => Check { ok: false, message: "An app file is missing or has changed. Check the app files and add a fresh copy.".into() },
         Ok(_) => Check { ok: false, message: "Security checks found a problem with this executable.".into() },
         Err(_) => Check { ok: false, message: "Could not verify this app. Check its executable and app files.".into() },
@@ -126,6 +165,8 @@ pub fn parse_doctor(success: bool, output: &str) -> Readiness {
                 l if l.contains("seccomp") => "This Linux kernel does not provide the required app monitoring.",
                 l if l.contains("bwrap") => "Bubblewrap is required for protected apps on Linux.",
                 l if l.contains("zts-init") => "Reinstall the zts command-line tools alongside the desktop app.",
+                // before the group match: this check's detail names the group the installer allows
+                l if l.contains("ETW trace providers") => "Run the zts installer once more as an administrator, so Windows lets zts monitor apps from your account. Then check again.",
                 // before the ETW match: this check's detail names the ETW monitor it is needed for
                 l if l.contains("Performance Log Users") => "An administrator must add this Windows account to the Performance Log Users group. Then sign out, sign in again and check again.",
                 // before the backend match: a backend that cannot start because of Sandboxie says so
@@ -348,6 +389,9 @@ mod tests {
         }
         let perf = one("  [FAIL] Performance Log Users                        not a member: needed for the ETW monitor (an admin adds you once; sign out and in again)");
         assert!(perf.contains("Performance Log Users") && perf.contains("sign out"), "{perf}");
+        // Windows refuses the trace providers to a non-administrator until the installer has allowed them once.
+        let trace = one("  [FAIL] ETW trace providers                          Microsoft-Windows-Kernel-Process: Windows error 5: run install-windows-ui.ps1 once from an elevated PowerShell, it allows the Performance Log Users group to turn them on");
+        assert!(trace.contains("installer") && trace.contains("administrator") && !trace.contains("sign out"), "{trace}");
         // the other Windows failures keep the general setup hint
         let store = one("  [FAIL] zts store                                    folder-mounted volume");
         assert!(!store.contains("Sandboxie") && !store.contains("Performance"), "{store}");

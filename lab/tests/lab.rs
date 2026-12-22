@@ -95,6 +95,7 @@ impl Lab {
             app_root: &self.store.files_dir(&p.app.name).unwrap(),
             mods_root: &self.store.mods_dir(&p.app.name).unwrap(),
             manifest: manifest.as_ref(),
+            verified: None,
         }
         .run()
         .map(|r| r.passed())

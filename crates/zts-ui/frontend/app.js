@@ -12,11 +12,18 @@ const busy = new Set();
 // Titles that are not silent but whose next Play is quiet ("Play quietly" on the card); the profile is not changed.
 const quietRuns = new Set();
 let removing = null;
+// The title whose program is being chosen, and the titles seen running at the last look (to notice an installer's end).
+let choosing = null;
+let wasRunning = new Set();
+// The title whose window, sound and graphics card are being changed.
+let configuring = null;
 let library = null;
 let selected = null;
 let readiness = null;
 let alertInstance = null;
 let refreshPending = false;
+// Looks at the library that failed in a row. One alone (a computer busy with a big installation) is no news.
+let failedLooks = 0;
 let importBusy = false;
 let quitBusy = false;
 let rendered = "";
@@ -85,6 +92,7 @@ function appCard(app, instances, leftovers) {
   const info = make("div");
   const platform = app.kind === "windows" ? "Windows" : app.kind === "linux" ? "Linux" : "Platform unavailable";
   info.append(make("h3", name), make("span", platform, "platform"));
+  if (app.program) info.append(make("span", `Plays ${fileName(app.program)}`, "platform card-program"));
   const meta = make("div", "", "meta");
   meta.append(badge(rating ? (rating.ok ? "Checks passed" : "Check failed") : "Checking app", rating ? (rating.ok ? "good" : "attention") : ""));
   if (app.silent) meta.append(badge("Quiet mode"));
@@ -120,6 +128,8 @@ function appCard(app, instances, leftovers) {
       controls.append(button(stale.status?.action || "Clean up", "quiet", () => action(stale.id, "stop", { instance: stale.id }), busy.has(stale.id)));
     }
     if (rating && !rating.ok) controls.append(button("Check again", "quiet", () => verifyApp(app.name, true)));
+    if (canChooseProgram(app)) controls.append(button("Programs", "quiet", () => openPrograms(app.name), busy.has(app.name)));
+    if (library.settings && app.kind) controls.append(button("Settings", "quiet", () => openSettings(app.name), busy.has(app.name)));
     controls.append(button("Remove", "quiet remove-app", () => askRemove(app.name), busy.has(app.name)));
     if (!app.silent && app.kind) {
       const toggle = make("label", "", "check");
@@ -179,7 +189,7 @@ async function verifyApp(name, force = false) {
   if (verifying.has(name) || (!force && ratings.has(name))) return;
   verifying.add(name);
   try {
-    ratings.set(name, await call("verify_app", { name }));
+    ratings.set(name, await call("verify_app", { name, quick: !force }));
   } catch (error) {
     ratings.set(name, { ok: false, message: String(error) });
   } finally {
@@ -204,10 +214,15 @@ async function refreshLibrary() {
   refreshPending = true;
   try {
     library = await call("library");
+    // The library answers again: what an earlier look could not do is no longer news.
+    if (failedLooks > 1) message("notice", "");
+    failedLooks = 0;
     renderLibrary();
     void checkLibraryApps();
+    void offerInstalledPrograms();
   } catch (error) {
-    message("notice", String(error), "bad");
+    failedLooks += library ? 1 : 2;
+    if (failedLooks > 1) message("notice", String(error), "bad");
   } finally {
     refreshPending = false;
   }
@@ -260,7 +275,11 @@ async function selectSource(path, onlyFile = false, keepChoices = false) {
     }));
     byId("app-platform").closest("label").hidden = kinds.length < 2;
     byId("app-platform").value = selected.kind;
-    if (!keepChoices) byId("app-quiet").checked = false;
+    byId("app-gpu-row").hidden = !library?.settings;
+    if (!keepChoices) {
+      byId("app-quiet").checked = false;
+      byId("app-gpu").checked = true;
+    }
     byId("executables").replaceChildren(...selected.choices.map((path) => {
       const option = make("option");
       option.value = path;
@@ -271,6 +290,11 @@ async function selectSource(path, onlyFile = false, keepChoices = false) {
   } catch (error) {
     message("import-result", String(error), "bad");
   }
+}
+
+// An .exe is a Windows program, also when its name is typed after the folder was picked.
+function matchPlatform() {
+  if (/\.exe$/i.test(byId("app-executable").value.trim())) byId("app-platform").value = "windows";
 }
 
 async function pick(directory) {
@@ -297,6 +321,7 @@ async function addApp(event) {
       executable: byId("app-executable").value.trim(),
       kind: byId("app-platform").value,
       silent: byId("app-quiet").checked,
+      gpu: byId("app-gpu").checked,
     });
     ratings.set(name, result);
     await refreshLibrary();
@@ -309,6 +334,166 @@ async function addApp(event) {
   } finally {
     importBusy = false;
     byId("add-app").disabled = false;
+  }
+}
+
+function fileName(path) {
+  return path.split(/[\\/]/).pop();
+}
+
+function canChooseProgram(app) {
+  return Boolean(library.installed_programs) && app.kind === "windows" && app.listed !== false;
+}
+
+function programChoice(value, title, detail, checked) {
+  const row = make("label", "", "choice");
+  const input = make("input");
+  input.type = "radio";
+  input.name = "program";
+  input.value = value;
+  input.checked = checked;
+  const text = make("span");
+  text.append(make("strong", title), make("small", detail));
+  row.append(input, text);
+  return row;
+}
+
+// `found`: the answer of `programs`, when the caller already has it (after an installer ended).
+async function openPrograms(name, found = null) {
+  choosing = name;
+  byId("programs-title").textContent = found ? `${readable(name)} finished. What should Play start?` : "What should Play start?";
+  byId("programs-form").hidden = true;
+  message("programs-error", "");
+  byId("programs-text").textContent = "Looking for installed programs…";
+  show("programs");
+  try {
+    found = found || (await call("programs", { name }));
+    if (choosing !== name) return;
+    const paths = [...found.programs];
+    if (found.chosen && !paths.includes(found.chosen)) paths.unshift(found.chosen);
+    byId("programs-text").textContent = paths.length
+      ? "These programs were installed inside this app's sandbox. The one you choose runs there too, with the same protection."
+      : "No installed program was found in this app's sandbox. If this app is an installer, play it, finish the installation, then come back here.";
+    byId("program-choices").replaceChildren(
+      ...paths.map((path) => programChoice(path, fileName(path), path, path === found.chosen)),
+      programChoice("", fileName(found.added), "The file you added", !found.chosen)
+    );
+    byId("programs-form").hidden = !paths.length;
+  } catch (error) {
+    byId("programs-text").textContent = "";
+    message("programs-error", String(error), "bad");
+  }
+}
+
+async function savePrograms(event) {
+  event.preventDefault();
+  const name = choosing;
+  const picked = document.querySelector('input[name="program"]:checked');
+  if (!name || !picked) return;
+  byId("programs-save").disabled = true;
+  message("programs-error", "");
+  try {
+    await call("choose_program", { name, program: picked.value || null });
+    byId("programs").close();
+    await refreshLibrary();
+    renderLibrary();
+  } catch (error) {
+    message("programs-error", String(error), "bad");
+  } finally {
+    byId("programs-save").disabled = false;
+  }
+}
+
+// What was offered after a run is remembered, so a title that is no installer (or a "not now") is not asked about
+// again until something else was installed.
+function offeredBefore(name, programs) {
+  const key = `zts-offered-${name}`;
+  const value = JSON.stringify(programs);
+  try {
+    if (localStorage.getItem(key) === value) return true;
+    localStorage.setItem(key, value);
+  } catch {
+    // Without storage it may ask again; nothing is lost.
+  }
+  return false;
+}
+
+// A title that just ended without a chosen program may have been an installer: offer what it put in its box.
+async function offerInstalledPrograms() {
+  const running = new Set([...library.instances.filter((i) => i.state !== "stale").map((i) => i.app), ...library.pending]);
+  const ended = [...wasRunning].filter((name) => !running.has(name));
+  wasRunning = running;
+  for (const name of ended) {
+    const app = library.apps.find((item) => item.name === name);
+    if (!app || app.program || !canChooseProgram(app)) continue;
+    try {
+      const found = await call("programs", { name });
+      if (!found.programs.length || offeredBefore(name, found.programs)) continue;
+      if (!document.querySelector("dialog[open]")) return void openPrograms(name, found);
+    } catch {
+      // The Programs button on the card still works and says what is wrong.
+    }
+  }
+}
+
+function fillSelect(id, options, value) {
+  byId(id).replaceChildren(...options.map(([key, text]) => {
+    const option = make("option", text);
+    option.value = key;
+    return option;
+  }));
+  byId(id).value = value;
+}
+
+const SIZES = ["1280x720", "1366x768", "1600x900", "1920x1080", "2560x1440", "3840x2160"];
+
+async function openSettings(name) {
+  configuring = name;
+  byId("settings-title").textContent = `Settings for ${readable(name)}`;
+  byId("settings-form").hidden = true;
+  message("settings-error", "");
+  show("settings");
+  try {
+    const now = await call("settings", { name });
+    if (configuring !== name) return;
+    byId("set-window").checked = now.window;
+    byId("set-fullscreen").checked = now.fullscreen;
+    byId("set-sound").checked = now.sound;
+    const size = `${now.width}x${now.height}`;
+    fillSelect("set-size", (SIZES.includes(size) ? SIZES : [size, ...SIZES]).map((s) => [s, s.replace("x", " × ")]), size);
+    const cards = now.cards.map((card) => [card.id, `${card.maker}${card.main ? " (main card)" : ""}`]);
+    if (now.gpu === "custom") cards.push(["custom", "As written in the app's profile"]);
+    fillSelect("set-gpu", [...cards, ["off", "None: draw in software (slow in 3D)"]], now.gpu);
+    byId("settings-form").hidden = false;
+  } catch (error) {
+    message("settings-error", String(error), "bad");
+  }
+}
+
+async function saveSettings(event) {
+  event.preventDefault();
+  const name = configuring;
+  if (!name) return;
+  const [width, height] = byId("set-size").value.split("x").map(Number);
+  byId("settings-save").disabled = true;
+  message("settings-error", "");
+  try {
+    await call("change_settings", {
+      name,
+      settings: {
+        window: byId("set-window").checked,
+        width,
+        height,
+        fullscreen: byId("set-fullscreen").checked,
+        sound: byId("set-sound").checked,
+        gpu: byId("set-gpu").value,
+      },
+    });
+    byId("settings").close();
+  } catch (error) {
+    message("settings-error", String(error), "bad");
+  } finally {
+    byId("settings-save").disabled = false;
   }
 }
 
@@ -400,6 +585,7 @@ byId("open-import").addEventListener("click", () => show("import"));
 byId("pick-file").addEventListener("click", () => pick(false));
 byId("pick-folder").addEventListener("click", () => pick(true));
 byId("import-form").addEventListener("submit", addApp);
+byId("app-executable").addEventListener("input", matchPlatform);
 byId("app-whole-folder").addEventListener("change", (event) => {
   const whole = selected?.whole_folder;
   if (whole) void selectSource(whole.file, !event.target.checked, true);
@@ -408,6 +594,8 @@ byId("open-alerts").addEventListener("click", () => openAlerts());
 byId("protection").addEventListener("click", () => show("readiness"));
 byId("recheck").addEventListener("click", checkProtection);
 byId("remove-confirm").addEventListener("click", confirmRemove);
+byId("programs-form").addEventListener("submit", savePrograms);
+byId("settings-form").addEventListener("submit", saveSettings);
 byId("stop-quit").addEventListener("click", () => quit(true));
 byId("close-only").addEventListener("click", () => quit(false));
 

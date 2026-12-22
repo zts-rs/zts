@@ -36,13 +36,14 @@ use zts_core::store::InstanceRecord;
 use zts_core::tools::{self, ToolCheck, ToolRequirement};
 use zts_core::{Result, ZtsError};
 
-use crate::audio::{self, AudioRelay, FIFO_IN_SANDBOX};
+use crate::audio::{self, AudioRelay, StreamServer, FIFO_IN_SANDBOX};
 use crate::bwrap::{bwrap_supports, BwrapBuilder, HostGuard};
 use crate::cgroup::{self, Cgroup};
 use crate::display::{self, DisplayChildSpec};
 use crate::fdpass::{self, MSG_ERROR, MSG_NOTIFY_FD, REPLY_ABORT, REPLY_GO};
 use crate::gpu;
 use crate::inotify::InotifyMonitor;
+use crate::programs;
 use crate::seccomp::SeccompMonitor;
 
 pub const INIT_IN_SANDBOX: &str = "/run/zts/init";
@@ -143,7 +144,12 @@ impl LinuxBackend {
         let cgroup_parent = cgroup::own_cgroup_dir().map_err(|e| ZtsError::Unsupported(format!("cgroup v2: {e}")))?;
         let control = cgroup_parent.join(format!("{}{id}", cgroup::NAME_PREFIX));
 
-        let guard = HostGuard::from_env(vec![app_dir.clone(), inst_dir.clone(), self.init_path.clone()]);
+        let sound_sock = inst_dir.join("audio.sock");
+        let sound_plugins = audio::find_plugins(&self.init_path);
+        let mut exposed = vec![app_dir.clone(), inst_dir.clone(), self.init_path.clone()];
+        exposed.extend(sound_plugins.iter().flat_map(|(a, b)| std::iter::once(a).chain(b)).cloned());
+
+        let guard = HostGuard::from_env(exposed);
         let mut b = BwrapBuilder::new(bwrap.clone(), guard);
         b.isolation(bwrap_supports(&bwrap, "--disable-userns"));
         b.system_base()?;
@@ -152,6 +158,7 @@ impl LinuxBackend {
         b.proc("/proc").dev("/dev").tmpfs("/run").tmpfs("/tmp");
         b.dir("/run/zts").perms_dir("0700", "/run/zts/xdg");
         b.ro_bind(&self.init_path, INIT_IN_SANDBOX)?;
+        no_web_pages(&mut b, &self.init_path, Path::new("/usr/bin/xdg-open"))?;
         b.bind(&ctl_path, CTL_IN_SANDBOX)?;
         b.bind(&home, HOME_IN_SANDBOX)?;
         if profile.sandbox.app_writable {
@@ -164,6 +171,19 @@ impl LinuxBackend {
         }
         if profile.audio.mode == AudioMode::OutputOnly {
             b.bind(&fifo_path, FIFO_IN_SANDBOX)?;
+            if let Some((p64, p32)) = &sound_plugins {
+                b.bind(&sound_sock, audio::SOCKET_IN_SANDBOX)?;
+                b.ro_bind(p64, &format!("{}/lib/zts.so", audio::PLUGIN_DIR_IN_SANDBOX))?;
+                match p32 {
+                    Some(p) => {
+                        b.ro_bind(p, &format!("{}/lib32/zts.so", audio::PLUGIN_DIR_IN_SANDBOX))?;
+                    }
+                    // A 32-bit program finds ALSA's own `plug` there, which goes to the FIFO.
+                    None => {
+                        b.symlink("/usr/lib32/libasound.so.2", &format!("{}/lib32/zts.so", audio::PLUGIN_DIR_IN_SANDBOX));
+                    }
+                }
+            }
         }
         let gpu = gpu::resolve(&profile.gpu)?;
         for d in &gpu.devices {
@@ -180,12 +200,17 @@ impl LinuxBackend {
             .setenv("SHELL", "/bin/sh")
             .setenv("PATH", "/usr/bin")
             .setenv("LANG", "C.UTF-8")
-            .setenv("TMPDIR", "/tmp")
+            .setenv("TMPDIR", &if profile.app.kind == AppKind::Linux { format!("{HOME_IN_SANDBOX}/{TEMP_IN_HOME}") } else { "/tmp".into() })
             .setenv("XDG_RUNTIME_DIR", "/run/zts/xdg")
             .setenv("ZTS_SANDBOX", "1")
             .setenv("ZTS_INSTANCE", id);
         for (k, v) in &gpu.env {
             b.setenv(k, v);
+        }
+        if profile.app.kind == AppKind::Linux {
+            // An AppImage mounts itself with FUSE, which the sandbox does not have: this has it unpack into its
+            // temporary folder instead.
+            b.setenv("APPIMAGE_EXTRACT_AND_RUN", "1");
         }
         if profile.app.kind == AppKind::Windows {
             b.setenv("WINEPREFIX", &format!("{HOME_IN_SANDBOX}/.wine"))
@@ -200,19 +225,18 @@ impl LinuxBackend {
             b.setenv(k, v);
         }
 
-        let exe_in = format!("{APP_IN_SANDBOX}/{}", profile.app.executable);
-        let workdir = Path::new(&exe_in).parent().map(|p| p.display().to_string()).unwrap_or_else(|| APP_IN_SANDBOX.into());
-        b.chdir(&workdir);
+        let started = started_file(profile, &home)?;
+        b.chdir(&started.folder);
         let (target, target_exec) = match profile.app.kind {
             AppKind::Linux => {
-                let mut t = vec![exe_in.clone()];
-                t.extend(profile.app.args.iter().cloned());
-                (t, exe_in.clone())
+                let mut t = vec![started.path.clone()];
+                t.extend(started.args.iter().cloned());
+                (t, started.path.clone())
             }
             AppKind::Windows => {
                 let wine = tool_paths["wine"].display().to_string();
-                let mut t = vec![wine.clone(), exe_in.clone()];
-                t.extend(profile.app.args.iter().cloned());
+                let mut t = vec![wine.clone(), started.path.clone()];
+                t.extend(started.args.iter().cloned());
                 (t, wine)
             }
         };
@@ -315,10 +339,14 @@ impl LinuxBackend {
             .map_err(|e| ZtsError::io("writing passwd/group", e))?;
         let home = req.store.home_dir(&p.app.name)?;
         db.create(&home).map_err(|e| ZtsError::io("creating sandbox home", e))?;
+        if p.app.kind == AppKind::Linux {
+            fresh_temp(&home).map_err(|e| ZtsError::io("emptying the app's temporary folder", e))?;
+        }
         if p.audio.mode == AudioMode::OutputOnly {
             audio::create_fifo(&built.fifo_path).map_err(|e| ZtsError::io("creating audio FIFO", e))?;
+            let sound = if audio::find_plugins(&self.init_path).is_some() { audio::asoundrc_with_plugin } else { audio::asoundrc }(p.audio.rate, p.audio.channels);
             // The home is the title's to write: a link it left at `.asoundrc` is replaced itself, never written through.
-            zts_core::canary::replace_managed_file(&home, Path::new(".asoundrc"), audio::asoundrc(p.audio.rate, p.audio.channels).as_bytes())
+            zts_core::canary::replace_managed_file(&home, Path::new(".asoundrc"), sound.as_bytes())
                 .map_err(|e| ZtsError::io("writing .asoundrc", e))?;
         }
         if let Some((path, spec)) = &built.display_spec {
@@ -382,6 +410,57 @@ impl LinuxBackend {
             }
         }
     }
+}
+
+/// What a run starts, as the sandbox sees it.
+#[derive(Debug, PartialEq, Eq)]
+struct Started {
+    path: String,
+    /// Its own folder: where games look for their data.
+    folder: String,
+    args: Vec<String>,
+}
+
+/// A native program's temporary folder, below its home: on the disk, because `/tmp` in the sandbox is memory and a big
+/// game unpacks gigabytes. (Wine keeps its own on drive C.)
+const TEMP_IN_HOME: &str = ".zts-tmp";
+
+/// Empty that folder before a launch. The title can write its home, so a link in its place is removed itself.
+fn fresh_temp(home: &Path) -> std::io::Result<()> {
+    let dir = home.join(TEMP_IN_HOME);
+    match fs::symlink_metadata(&dir) {
+        Ok(m) if m.is_dir() => fs::remove_dir_all(&dir)?,
+        Ok(_) => fs::remove_file(&dir)?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    std::os::unix::fs::DirBuilderExt::mode(&mut fs::DirBuilder::new(), 0o700).create(&dir)
+}
+
+/// What opens web pages for programs (Wine included) is `zts-init` in the sandbox, which only says that nothing was
+/// opened: the user's browser has no network there, and it would read the decoys in its own place and end the title.
+fn no_web_pages(b: &mut BwrapBuilder, init: &Path, opener: &Path) -> Result<()> {
+    // Bound over the real file: a link cannot be a mount point, and nothing can be created below the read-only /usr.
+    match fs::canonicalize(opener) {
+        Ok(real) if real.starts_with("/usr") && real.is_file() => b.ro_bind(init, &real.to_string_lossy()).map(|_| ()),
+        _ => Ok(()),
+    }
+}
+
+/// The added file, or the program the user chose from the title's Wine prefix (checked again here, at every launch).
+/// The added file's arguments are its own; the chosen program gets none.
+fn started_file(profile: &Profile, home: &Path) -> Result<Started> {
+    let (path, args) = match &profile.app.program {
+        Some(program) => {
+            let below = programs::check(home, program).map_err(|e| {
+                ZtsError::NotFound(format!("{e}; choose another program with `zts programs {}`, or run its installer again", profile.app.name))
+            })?;
+            (format!("{HOME_IN_SANDBOX}/{}", below.display()), Vec::new())
+        }
+        None => (format!("{APP_IN_SANDBOX}/{}", profile.app.executable), profile.app.args.clone()),
+    };
+    let folder = Path::new(&path).parent().map(|p| p.display().to_string()).unwrap_or_else(|| APP_IN_SANDBOX.into());
+    Ok(Started { path, folder, args })
 }
 
 /// Removes everything a launch created, even on early errors.
@@ -484,6 +563,11 @@ impl SandboxBackend for LinuxBackend {
         ino.watch_persistence(&home, &persistence).map_err(|e| ZtsError::io("watching persistence locations", e))?;
         handles.push(spawn_monitor(Box::new(ino), tx.clone(), stop.clone()).map_err(|e| ZtsError::io("spawning monitor", e))?);
 
+        let streams = if profile.audio.mode == AudioMode::OutputOnly && audio::find_plugins(&self.init_path).is_some() {
+            Some(StreamServer::start(&built.tool_paths["pw-cat"], &built.inst_dir.join("audio.sock")).map_err(|e| ZtsError::io("starting the sound server for the sandbox", e))?)
+        } else {
+            None
+        };
         let relay = if profile.audio.mode == AudioMode::OutputOnly {
             Some(
                 AudioRelay::start(&built.tool_paths["pw-cat"], &built.fifo_path, profile.audio.rate, profile.audio.channels)
@@ -632,15 +716,17 @@ impl SandboxBackend for LinuxBackend {
             }
         }
         let st = status.expect("loop exits only with a status");
-        handle_event("supervisor", BehaviorEvent::SandboxExited { code: st.code(), signal: st.signal(), policy_stop: false })?;
+        let code = built.display_spec.as_ref().filter(|_| st.success()).and_then(|(spec, _)| display::app_exit_code(spec)).or(st.code());
+        handle_event("supervisor", BehaviorEvent::SandboxExited { code, signal: st.signal(), policy_stop: false })?;
         if noise > 0 && !silent {
             zts_core::say_err!("zts: {noise} local socket events (unix/loopback) were counted but not logged");
         }
+        drop(streams);
         if let Some(r) = relay {
             r.stop();
         }
         drop(cleanup);
-        Ok(LaunchOutcome { exit_code: st.code(), signal: st.signal(), strongest_action: strongest, alerts: alert_count, tally })
+        Ok(LaunchOutcome { exit_code: code, signal: st.signal(), strongest_action: strongest, alerts: alert_count, tally })
     }
 
     fn freeze(&self, inst: &InstanceRecord) -> Result<()> {
@@ -672,6 +758,18 @@ impl SandboxBackend for LinuxBackend {
             Ok(_) => "running".into(),
             Err(e) => format!("unknown ({e})"),
         }
+    }
+
+    fn installed_programs(&self, store: &zts_core::store::Store, profile: &Profile) -> Result<Vec<String>> {
+        // A native Linux title has no Wine prefix, so nothing is ever installed next to it.
+        Ok(if profile.app.kind == AppKind::Windows { programs::find(&store.home_dir(&profile.app.name)?) } else { Vec::new() })
+    }
+
+    fn check_program(&self, store: &zts_core::store::Store, profile: &Profile, program: &str) -> Result<()> {
+        if profile.app.kind != AppKind::Windows {
+            return Err(ZtsError::Unsupported("only a Windows app can start a program from its sandbox".into()));
+        }
+        programs::check(&store.home_dir(&profile.app.name)?, program).map(|_| ()).map_err(ZtsError::NotFound)
     }
 
     fn resumed_note(&self) -> &'static str {
@@ -716,10 +814,65 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_web_page_is_never_opened_with_the_users_browser() {
+        let init = std::env::current_exe().unwrap();
+        let build = |opener: &str| {
+            let mut b = BwrapBuilder::new("/usr/bin/bwrap".into(), HostGuard::from_env(vec![init.clone()]));
+            no_web_pages(&mut b, &init, Path::new(opener)).unwrap();
+            b.finish(&["x".to_string()]).unwrap().argv
+        };
+        let argv = build("/usr/bin/env");
+        let at = argv.iter().position(|a| a == "/usr/bin/env" || a.ends_with("/coreutils")).expect("bound over the opener");
+        assert_eq!(argv[at - 2..at], ["--ro-bind".to_string(), init.display().to_string()]);
+        assert!(!build("/usr/bin/zts-no-such-opener").contains(&"--ro-bind".to_string()), "nothing to replace, nothing to bind");
+    }
+
+    /// What a program unpacks into its temporary folder goes to the disk: `/tmp` in the sandbox is memory, and a big
+    /// game's installer would fill it.
+    #[test]
+    fn a_native_program_gets_an_empty_temporary_folder_on_the_disk() {
+        let root = std::env::temp_dir().join(format!("zts-tmpdir-{}", random_token()));
+        let (home, outside) = (root.join("home"), root.join("outside"));
+        fs::create_dir_all(home.join(TEMP_IN_HOME).join("left/over")).unwrap();
+        fs::create_dir_all(outside.join("keep")).unwrap();
+        fresh_temp(&home).unwrap();
+        assert_eq!(fs::read_dir(home.join(TEMP_IN_HOME)).unwrap().count(), 0, "what the last run left is gone");
+        // The home is the title's to write: a link it put there goes itself, never what it points to.
+        fs::remove_dir(home.join(TEMP_IN_HOME)).unwrap();
+        std::os::unix::fs::symlink(&outside, home.join(TEMP_IN_HOME)).unwrap();
+        fresh_temp(&home).unwrap();
+        assert!(outside.join("keep").is_dir());
+        assert!(fs::symlink_metadata(home.join(TEMP_IN_HOME)).unwrap().is_dir());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
     fn instance_ids_are_valid_names() {
         let id = new_instance_id(&"a".repeat(64));
         assert!(validate_name(&id).is_ok(), "{id}");
         assert_ne!(new_instance_id("x"), new_instance_id("x"));
+    }
+
+    #[test]
+    fn a_run_starts_the_added_file_or_the_program_chosen_from_the_prefix() {
+        let home = std::env::temp_dir().join(format!("zts-started-{}", random_token()));
+        let game = home.join(".wine/drive_c/Games/My Game");
+        fs::create_dir_all(&game).unwrap();
+        fs::write(game.join("game.exe"), b"MZ").unwrap();
+        let mut p = Profile::new("g", AppKind::Windows, "sub/setup.exe", &"0".repeat(64));
+        p.app.args = vec!["/S".into()];
+        assert_eq!(started_file(&p, &home).unwrap(), Started { path: "/app/sub/setup.exe".into(), folder: "/app/sub".into(), args: vec!["/S".into()] });
+
+        // The installer's arguments are not the game's, and the game starts in its own folder.
+        p.app.program = Some("C:\\Games\\My Game\\game.exe".into());
+        let folder = format!("{HOME_IN_SANDBOX}/.wine/drive_c/Games/My Game");
+        assert_eq!(started_file(&p, &home).unwrap(), Started { path: format!("{folder}/game.exe"), folder, args: vec![] });
+
+        // Uninstalled since it was chosen: the run is refused and says what to do.
+        fs::remove_file(game.join("game.exe")).unwrap();
+        let e = started_file(&p, &home).unwrap_err().to_string();
+        assert!(e.contains("is not in this app's box") && e.contains("zts programs g"), "{e}");
+        fs::remove_dir_all(&home).unwrap();
     }
 
     #[test]

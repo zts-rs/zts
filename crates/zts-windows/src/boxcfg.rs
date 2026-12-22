@@ -22,6 +22,14 @@ use crate::winpath;
 pub const SYSTEM_DRIVE_ALLOW: &[&str] = &["Windows", "Program Files", "Program Files (x86)", "ProgramData"];
 /// Folders left open inside `ProgramData` by default.
 pub const PROGRAMDATA_ALLOW: &[&str] = &["Microsoft"];
+/// Links Windows keeps in `ProgramData` that point back into it. Sandboxie applies a closed rule on a link to the
+/// link's target, so closing `Application Data` closed all of `ProgramData`. They need no rule: what is opened
+/// through one is checked at its real path (measured on Sandboxie-Plus 1.19.1).
+pub const PROGRAMDATA_LINKS: &[&str] = &["Application Data", "Start Menu", "Templates"];
+/// Folders on the system drive where installers put games by default. An existing one is write-only: the driver
+/// hides what the host keeps there (a direct system call finds no file either) and the box gets its own copy.
+/// Closed instead, those installers fail.
+pub const GAME_DIRS: &[&str] = &["Games", "GOG Games"];
 
 /// Network devices: offline means no sockets at all, loopback included.
 pub const NETWORK_DEVICES: &[&str] = &["\\Device\\Afd", "\\Device\\Tcp", "\\Device\\Tcp6", "\\Device\\Udp", "\\Device\\Udp6", "\\Device\\RawIp", "\\Device\\RawIp6"];
@@ -78,6 +86,14 @@ pub const CLOSED_KEYS: &[&str] = &[
     "HKEY_CURRENT_USER\\Software\\Epic Games",
 ];
 
+/// The places the driver reads `Sandboxie.ini` from: the Windows folder, else Sandboxie's own. It names every box of
+/// this PC with its rules, zts's included, and no title needs it (a program in a box asks the driver).
+pub fn sandboxie_inis(host: &HostInfo) -> Vec<String> {
+    let mut v = vec![winpath::join(&host.system_root(), "Windows\\Sandboxie.ini")];
+    v.extend(host.sandboxie_dir.iter().map(|d| winpath::join(d, "Sandboxie.ini")));
+    v
+}
+
 /// Steam's folder holds its login tokens (`ssfn*`, `config\loginusers.vdf`, `config\config.vdf`) outside every
 /// profile. It is closed where Steam installs by default and where the host's `SteamPath` names it (another
 /// volume is closed anyway). A title is copied into the store, so a game that Steam installed is not run from here.
@@ -104,8 +120,8 @@ pub const PATH_SETTINGS: &[&str] = &[
 
 /// Scalar settings zts writes and the audit checks.
 pub const SCALAR_SETTINGS: &[&str] = &[
-    "ConfigLevel", "Enabled", "FileRootPath", "AutoDelete", "DropAdminRights",
-    "BlockNetworkFiles", "OpenClipboard", "FileTrace", "PipeTrace", "KeyTrace", "IpcTrace", "Template",
+    "ConfigLevel", "Enabled", "FileRootPath", "AutoDelete", "DropAdminRights", "FakeAdminRights",
+    "NotifyInternetAccessDenied", "SeparateUserFolders", "BlockNetworkFiles", "OpenClipboard", "FileTrace", "PipeTrace", "KeyTrace", "IpcTrace", "Template",
 ];
 
 /// Settings zts writes as `n`, so that no `y` in `[GlobalSettings]` reaches the
@@ -178,6 +194,8 @@ pub struct BoxConfig {
     pub settings: Vec<(String, String)>,
     /// Every tree closed in both forms (for the audit).
     pub closed_trees: Vec<String>,
+    /// Every tree that is write-only in both forms (for the audit).
+    pub write_only: Vec<String>,
     /// The title's own folders.
     pub app_dir: String,
     pub home_dir: String,
@@ -372,9 +390,16 @@ fn next_toward(dir: &str, target: &str) -> Option<String> {
     winpath::components(target).get(winpath::components(dir).len()).cloned()
 }
 
+/// What the current entries of the listed folders need.
+pub(crate) struct LevelRules {
+    pub closed: Vec<String>,
+    /// [`GAME_DIRS`] that exist.
+    pub write_only: Vec<String>,
+}
+
 /// List the current entries to close at the system drive root, each level
 /// of the store chain, the Sandbox folders and `ProgramData`.
-pub(crate) fn level_closures(input: &BoxInput<'_>, chain: &StoreChain, fs: &dyn HostFs) -> Result<Vec<String>> {
+pub(crate) fn level_rules(input: &BoxInput<'_>, chain: &StoreChain, fs: &dyn HostFs) -> Result<LevelRules> {
     let host = input.host;
     let root = box_root(host, &input.tid);
     let sys_root = host.system_root();
@@ -390,7 +415,8 @@ pub(crate) fn level_closures(input: &BoxInput<'_>, chain: &StoreChain, fs: &dyn 
     levels.push((host.sandbox_root.clone(), vec![host.user.clone()]));
     levels.push((host.user_sandbox_dir(), vec![box_name(&input.tid)]));
     levels.push((host.program_data.clone(), input.programdata_allow.clone()));
-    let mut out = Vec::new();
+    let mut out = LevelRules { closed: Vec::new(), write_only: Vec::new() };
+    let listed = |names: &[&str], e: &str| names.iter().any(|n| winpath::fold(n) == winpath::fold(e));
     for (dir, keep) in &levels {
         let entries = match fs.list_dir(dir) {
             Ok(e) => e,
@@ -399,9 +425,14 @@ pub(crate) fn level_closures(input: &BoxInput<'_>, chain: &StoreChain, fs: &dyn 
             Err(e) => return Err(refuse(format!("listing {dir}: {e}"))),
         };
         for e in entries {
-            if !keep.iter().any(|k| winpath::fold(k) == winpath::fold(&e.name)) {
-                out.push(winpath::join(dir, &e.name));
+            if keep.iter().any(|k| winpath::fold(k) == winpath::fold(&e.name)) {
+                continue;
             }
+            if e.reparse && winpath::eq(dir, &host.program_data) && listed(PROGRAMDATA_LINKS, &e.name) {
+                continue;
+            }
+            let own_copy = e.is_dir && !e.reparse && winpath::eq(dir, &sys_root) && listed(GAME_DIRS, &e.name);
+            if own_copy { &mut out.write_only } else { &mut out.closed }.push(winpath::join(dir, &e.name));
         }
     }
     Ok(out)
@@ -476,6 +507,15 @@ pub fn generate(input: &BoxInput<'_>, fs: &dyn HostFs) -> Result<BoxConfig> {
         b.set(k, "n");
     }
     b.set("DropAdminRights", "y");
+    // The rights stay dropped; a program that asks for them in its manifest (most installers do) is told it has them.
+    // Without this its start asks for a real elevation, which Sandboxie refuses (error 1223), and it never runs.
+    b.set("FakeAdminRights", "y");
+    // Sandboxie's own window for a refused connection (SBIE1307): zts's probe makes one at every launch, and the title's
+    // are in zts's alerts.
+    b.set("NotifyInternetAccessDenied", "n");
+    // One layout for every copy in the box: `drive\C\…`. The box's profile is the private home (`folders::reg_file`),
+    // and with the default (`y`) Sandboxie keeps the copy of what is in the profile under `user\current` instead.
+    b.set("SeparateUserFolders", "n");
     b.set("BlockNetworkFiles", "y");
     b.set("OpenClipboard", "n");
     for t in ["FileTrace", "PipeTrace", "KeyTrace", "IpcTrace"] {
@@ -491,10 +531,13 @@ pub fn generate(input: &BoxInput<'_>, fs: &dyn HostFs) -> Result<BoxConfig> {
         b.close(p.clone());
     }
     b.close(winpath::join(&host.system_root(), "Documents and Settings"));
-    b.close(winpath::join(&host.program_data, "Application Data"));
     // Credential folders outside the profiles.
     for d in steam_dirs(host) {
         b.close(d);
+    }
+
+    for f in sandboxie_inis(host) {
+        b.close(f);
     }
 
     // The store.
@@ -506,7 +549,8 @@ pub fn generate(input: &BoxInput<'_>, fs: &dyn HostFs) -> Result<BoxConfig> {
         b.close(box_root(host, sib));
     }
 
-    for t in level_closures(input, &chain, fs)? {
+    let levels = level_rules(input, &chain, fs)?;
+    for t in levels.closed {
         b.close(t);
     }
 
@@ -534,6 +578,10 @@ pub fn generate(input: &BoxInput<'_>, fs: &dyn HostFs) -> Result<BoxConfig> {
     for p in REMOVABLE_DEVICE_PATTERNS.iter().chain(CLOSED_PIPES) {
         b.set("ClosedFilePath", p.to_string());
     }
+    for t in &levels.write_only {
+        b.set("WriteFilePath", t.clone());
+        b.set("WriteFilePath", format!("{t}\\*"));
+    }
     for p in CLOSED_IPC {
         b.set("ClosedIpcPath", p.to_string());
     }
@@ -541,7 +589,7 @@ pub fn generate(input: &BoxInput<'_>, fs: &dyn HostFs) -> Result<BoxConfig> {
         b.set("ClosedKeyPath", k.to_string());
         b.set("ClosedKeyPath", format!("{k}\\*"));
     }
-    Ok(BoxConfig { name, settings: b.settings, closed_trees: trees, app_dir, home_dir, box_root: root })
+    Ok(BoxConfig { name, settings: b.settings, closed_trees: trees, write_only: levels.write_only, app_dir, home_dir, box_root: root })
 }
 
 #[cfg(test)]
@@ -576,6 +624,8 @@ pub(crate) mod tests {
                 vol("\\Device\\HarddiskVolume9", &["R:\\"], VolumeKind::RamDisk, "NTFS"),
             ],
             steam_path: None,
+            sandboxie_dir: Some("C:\\Program Files\\Sandboxie-Plus".into()),
+            link_classes: vec!["ChromeHTML".into()],
         }
     }
 
@@ -638,6 +688,24 @@ pub(crate) mod tests {
         assert_eq!(cfg.values("DropAdminRights").collect::<Vec<_>>(), ["y"]);
     }
 
+    /// Most installers ask for administrator rights in their manifest. With them dropped and nothing else said, the
+    /// start inside the box asks for a real elevation, which Sandboxie refuses: "The operation was canceled by the
+    /// user (1223)". The box keeps the rights dropped and only tells its programs that they have them.
+    #[test]
+    fn a_program_that_asks_for_administrator_rights_is_told_it_has_them_and_never_gets_them() {
+        let cfg = generate(&input(&host(), &default_store()), &mock_fs()).unwrap();
+        assert_eq!(cfg.values("DropAdminRights").collect::<Vec<_>>(), ["y"]);
+        assert_eq!(cfg.values("FakeAdminRights").collect::<Vec<_>>(), ["y"]);
+        assert!(SCALAR_SETTINGS.contains(&"FakeAdminRights"), "the audit reads it back");
+    }
+
+    /// zts's own probe tries the network at every launch: Sandboxie's window about it is not for the user.
+    #[test]
+    fn a_launch_does_not_pop_up_sandboxies_window_about_the_refused_network() {
+        let c = generate(&input(&host(), &default_store()), &mock_fs()).unwrap();
+        assert!(c.settings.contains(&("NotifyInternetAccessDenied".into(), "n".into())));
+    }
+
     /// Sandboxie matches a rule without `*` as a prefix of the path text, not by folder.
     #[test]
     fn a_closed_name_that_is_a_prefix_of_a_needed_path_refuses() {
@@ -686,7 +754,7 @@ pub(crate) mod tests {
     }
 
     fn cfg_of(pairs: &[(&str, &str)]) -> BoxConfig {
-        BoxConfig { name: "zts_x".into(), settings: kv(pairs), closed_trees: vec![], app_dir: String::new(), home_dir: String::new(), box_root: String::new() }
+        BoxConfig { name: "zts_x".into(), settings: kv(pairs), closed_trees: vec![], write_only: vec![], app_dir: String::new(), home_dir: String::new(), box_root: String::new() }
     }
 
     fn exact(_: &str, w: &str, r: &str) -> bool {
@@ -760,6 +828,20 @@ pub(crate) mod tests {
         assert!(closed(&cfg, "C:\\Program Files (x86)\\Steam") && closed(&cfg, "C:\\Program Files\\Steam"));
     }
 
+    /// `Sandboxie.ini` lists every box and its rules. A title could read it, and its writes looked like they worked
+    /// (they went to the box's copy).
+    #[test]
+    fn sandboxies_configuration_is_closed_and_the_folders_around_it_are_not() {
+        let cfg = generate(&input(&host(), &default_store()), &mock_fs()).unwrap();
+        for f in ["C:\\Windows\\Sandboxie.ini", "C:\\Program Files\\Sandboxie-Plus\\Sandboxie.ini"] {
+            assert!(closed(&cfg, f), "{f}");
+        }
+        assert!(!closed(&cfg, "C:\\Windows") && !closed(&cfg, "C:\\Program Files\\Sandboxie-Plus"));
+        let mut h = host();
+        h.sandboxie_dir = None;
+        assert!(closed(&generate(&input(&h, &default_store()), &mock_fs()).unwrap(), "C:\\Windows\\Sandboxie.ini"));
+    }
+
     /// The title gets an environment zts builds (`folders::box_env`), so the user's own variables (tokens kept in
     /// user variables included) and session details are reachable only through these keys; the rest hold saved
     /// sessions, agent keys or account ids of remote-access tools and game launchers.
@@ -790,7 +872,7 @@ pub(crate) mod tests {
     fn closes_profiles_store_private_siblings_and_other_volumes() {
         let h = host();
         let cfg = generate(&input(&h, &default_store()), &mock_fs()).unwrap();
-        for t in ["C:\\Users", "C:\\Users\\alice", "C:\\Users\\bob", "D:\\Profiles\\carol", "C:\\Documents and Settings", "C:\\ProgramData\\Application Data"] {
+        for t in ["C:\\Users", "C:\\Users\\alice", "C:\\Users\\bob", "D:\\Profiles\\carol", "C:\\Documents and Settings"] {
             assert!(closed(&cfg, t), "{t} not closed in both forms");
         }
         let store = default_store();
@@ -866,7 +948,7 @@ pub(crate) mod tests {
         let cfg = generate(&input(&h, &default_store()), &mock_fs()).unwrap();
         assert!(cfg.settings.iter().all(|(_, v)| !v.starts_with('!') && !v.contains(",")), "no program-scoped or ! rules");
         for (k, _) in cfg.settings.iter().filter(|(k, _)| PATH_SETTINGS.contains(&k.as_str())) {
-            assert!(!k.starts_with("Open") && !k.starts_with("Write") && !k.starts_with("Normal"), "{k}");
+            assert!(!k.starts_with("Open") && !k.starts_with("Normal"), "{k}");
             assert_ne!(k, "Template");
         }
         assert!(cfg.settings.iter().all(|(_, v)| !v.contains('%')), "no Sandboxie variables");
@@ -874,6 +956,7 @@ pub(crate) mod tests {
         assert_eq!(cfg.box_root, format!("C:\\Sandbox\\alice\\zts_{TID}"));
         assert_eq!(cfg.value("AutoDelete"), Some("n"));
         assert_eq!(cfg.value("BlockNetworkFiles"), Some("y"));
+        assert_eq!(cfg.value("SeparateUserFolders"), Some("n"));
         assert_eq!(cfg.value("OpenClipboard"), Some("n"));
         assert_eq!(cfg.name, format!("zts_{TID}"));
         // The Read rule for app\ is not inside any closed tree.
@@ -886,13 +969,60 @@ pub(crate) mod tests {
     fn default_store_chain_lockdown() {
         let h = host();
         let cfg = generate(&input(&h, &default_store()), &mock_fs()).unwrap();
-        for t in ["C:\\$Recycle.Bin", "C:\\System Volume Information", "C:\\pagefile.sys", "C:\\secret.txt", "C:\\Games", "C:\\zts\\S-1-5-21-2000", "C:\\ProgramData\\Package Cache", "C:\\ProgramData\\SteamStuff"] {
+        for t in ["C:\\$Recycle.Bin", "C:\\System Volume Information", "C:\\pagefile.sys", "C:\\secret.txt", "C:\\zts\\S-1-5-21-2000", "C:\\ProgramData\\Package Cache", "C:\\ProgramData\\SteamStuff"] {
             assert!(closed(&cfg, t), "{t}");
         }
         for open in ["C:\\Windows", "C:\\Program Files", "C:\\Program Files (x86)", "C:\\ProgramData", "C:\\Sandbox", "C:\\zts", &default_store(), "C:\\ProgramData\\Microsoft", "C:\\Sandbox\\alice"] {
             assert!(!cfg.closed_trees.iter().any(|t| winpath::eq(t, open)), "{open} must stay open");
         }
         assert!(!cfg.closed_trees.iter().any(|t| winpath::eq(t, &format!("C:\\Sandbox\\alice\\zts_{TID}"))));
+    }
+
+    /// Sandboxie applies a closed rule on a link to what the link points at, so closing Windows' own links into
+    /// `ProgramData` closed all of `ProgramData`, and with it the Start menu every installer writes to.
+    #[test]
+    fn the_links_windows_keeps_into_programdata_are_not_closed() {
+        let h = host();
+        let fs = mock_fs();
+        fs.reparse_dir("C:\\ProgramData\\Start Menu").reparse_dir("C:\\ProgramData\\Templates").reparse_dir("C:\\ProgramData\\Documents").reparse_dir("C:\\ProgramData\\elsewhere");
+        let cfg = generate(&input(&h, &default_store()), &fs).unwrap();
+        for t in ["Application Data", "Start Menu", "Templates"] {
+            assert!(!any_rule_mentions(&cfg, &format!("C:\\ProgramData\\{t}")), "{t}");
+        }
+        for t in ["Documents", "elsewhere", "Package Cache"] {
+            assert!(closed(&cfg, &format!("C:\\ProgramData\\{t}")), "{t}");
+        }
+        // A real folder of that name is an unlisted folder like any other.
+        fs.dir("C:\\ProgramData\\Templates");
+        let cfg = generate(&input(&h, &default_store()), &fs).unwrap();
+        assert!(closed(&cfg, "C:\\ProgramData\\Templates"));
+    }
+
+    /// `C:\Games` is where many installers put a game. Closed, the install fails on every PC that already has the
+    /// folder. Write-only, the box gets its own copy of the folder and never sees what the PC keeps there.
+    #[test]
+    fn a_games_folder_on_the_system_drive_is_write_only() {
+        let h = host();
+        let fs = mock_fs();
+        let write_only = |cfg: &BoxConfig, d: &str| {
+            [d.to_string(), format!("{d}\\*")].iter().all(|w| cfg.values("WriteFilePath").any(|v| v == w)) && !closed(cfg, d) && cfg.write_only.contains(&d.to_string())
+        };
+        let cfg = generate(&input(&h, &default_store()), &fs).unwrap();
+        assert!(write_only(&cfg, "C:\\Games"), "{:#?}", cfg.settings);
+        assert_eq!(cfg.values("WriteFilePath").count(), 2, "only a folder that exists needs the rule");
+        // Only on the system drive, only a real folder, and never one that holds the store.
+        let cfg = generate(&input(&h, "D:\\games\\zts"), &fs).unwrap();
+        assert!(write_only(&cfg, "C:\\Games") && cfg.values("WriteFilePath").all(|v| v.starts_with("C:")));
+        for make in [|fs: &MockFs| { fs.reparse_dir("C:\\GOG Games"); }, |fs: &MockFs| { fs.file("C:\\GOG Games"); }] {
+            let fs = mock_fs();
+            make(&fs);
+            let cfg = generate(&input(&h, &default_store()), &fs).unwrap();
+            assert!(closed(&cfg, "C:\\GOG Games") && !write_only(&cfg, "C:\\GOG Games"));
+        }
+        let fs = mock_fs();
+        fs.dir("C:\\Games\\zts\\private").dir("C:\\Games\\zts\\apps");
+        let cfg = generate(&input(&h, "C:\\Games\\zts"), &fs).unwrap();
+        assert_eq!(cfg.values("WriteFilePath").count(), 0, "the store's own folder is not hidden from the title");
     }
 
     #[test]
@@ -986,7 +1116,7 @@ mod report_pipe_tests {
 
     #[test]
     fn with_setting_adds_one_setting_and_leaves_the_original_alone() {
-        let cfg = BoxConfig { name: "zts_x".into(), settings: vec![("Enabled".into(), "y".into())], closed_trees: vec![], app_dir: String::new(), home_dir: String::new(), box_root: String::new() };
+        let cfg = BoxConfig { name: "zts_x".into(), settings: vec![("Enabled".into(), "y".into())], closed_trees: vec![], write_only: vec![], app_dir: String::new(), home_dir: String::new(), box_root: String::new() };
         let g = cfg.with_setting("OpenPipePath", "\\Device\\NamedPipe\\zrp-x");
         assert_eq!(g.settings.len(), 2);
         assert_eq!(cfg.settings.len(), 1);
