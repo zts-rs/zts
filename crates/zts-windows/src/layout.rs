@@ -90,7 +90,7 @@ enum Private {
 fn check_root_security_only(host: &HostInfo, fs: &dyn HostFs, store_root: &str) -> Result<()> {
     let sec = fs.security(store_root).map_err(|e| {
         ZtsError::Unsupported(format!(
-            "store root {store_root}: {e}; create it once as admin (owned by you, protected access list)"
+            "store root {store_root}: {e}; the zts installer creates it"
         ))
     })?;
     if sec.owner_sid != host.sid && sec.owner_sid != SID_ADMINISTRATORS {
@@ -101,13 +101,13 @@ fn check_root_security_only(host: &HostInfo, fs: &dyn HostFs, store_root: &str) 
     }
     if !sec.dacl_protected {
         return Err(ZtsError::Unsupported(format!(
-            "store root {store_root} does not have a protected access list (it inherits permissions); re-run the admin setup"
+            "store root {store_root} does not have a protected access list (it inherits permissions); run the zts installer again"
         )));
     }
     let bad = dacl_problems(host, &sec.dacl);
     if !bad.is_empty() {
         return Err(ZtsError::Unsupported(format!(
-            "store root {store_root} has an access list with {}; only you, SYSTEM and Administrators may have access — re-run the admin setup",
+            "store root {store_root} has an access list with {}; only you, SYSTEM and Administrators may have access — run the zts installer again",
             bad.join(", ")
         )));
     }
@@ -258,7 +258,7 @@ fn check_private_security(host: &HostInfo, fs: &dyn HostFs, store_root: &str, mo
     }
     if !bad.is_empty() {
         return Err(ZtsError::Unsupported(format!(
-            "private store files must have a protected access list for you and SYSTEM only: {}; re-run the admin setup or reset their permissions",
+            "private store files must have a protected access list for you and SYSTEM only: {}; reset their permissions",
             bad.join("; ")
         )));
     }
@@ -307,6 +307,19 @@ pub fn audit_store(store: &Store) -> Result<Vec<String>> {
         }
     }
     Ok(p)
+}
+
+/// [`audit_store`] for `zts doctor`, which may look while `zts add` is still copying into a folder it registers last
+/// (or a remove is half done): `None` then, because nothing in it can be judged yet. Problems found with nobody
+/// changing the store are real. The launch gate does not use this: it holds the store's lock already.
+pub fn audit_at_rest(store: &Store) -> Result<Option<Vec<String>>> {
+    match audit_store(store) {
+        Ok(p) if p.is_empty() => Ok(Some(p)),
+        _ => match store.lock_for_look()? {
+            Some(_lock) => audit_store(store).map(Some),
+            None => Ok(None),
+        },
+    }
 }
 
 fn names(dir: &Path) -> Result<Vec<String>> {

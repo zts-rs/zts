@@ -48,11 +48,17 @@ AppImages work; they unpack themselves into the app's private home.
 
 ### Windows setup
 
-Install Sandboxie-Plus and the WebView2 Runtime. Unpack the
-[Windows release](https://github.com/zts-rs/zts/releases/latest) and follow
-the [Windows installation guide](scripts/README-windows.md) to set up the
-store, group membership and binaries. The installer needs elevation once.
-Run `zts doctor` and launch applications as a standard user.
+On 64-bit Windows 11, run this in Terminal or PowerShell from the account that will use zts:
+
+```powershell
+powershell -ExecutionPolicy Bypass -c "irm https://zts-rs.github.io/zts/install.ps1 | iex"
+```
+
+Or download the zip from the [latest release](https://github.com/zts-rs/zts/releases/latest),
+choose **Extract All** and open `Install-zts.cmd`. Either way Windows asks for
+administrator rights once. The installer adds Sandboxie-Plus if it is missing,
+prepares your account and asks for a restart. After that `zts doctor` says `ready`.
+The [Windows guide](scripts/README-windows.md) lists every change it makes.
 
 ## Architecture
 
@@ -81,7 +87,7 @@ The sandbox is always offline. Online play and in-game downloads do not work, an
 a web link in an app is not opened in your browser. On Linux, game controllers are
 not passed into the sandbox.
 
-Windows testing used Windows 11 with Sandboxie-Plus 1.19.1.
+Windows testing used Windows 11 with Sandboxie-Plus 1.19.2.
 
 - **Short-lived processes.** In three tests with a 0 ms delay between a closed-path
   access and exit, the file was denied every time. Only one attempt produced an
@@ -134,8 +140,9 @@ gcc -O2 -Wall -Wextra -Werror -municode -o target/release/zts-probe.exe lab/deco
 Copy-Item crates/zts-ui/desktop/icons/zts.ico target/release/
 ```
 
-Pass the absolute path to `target\release` as `-SourceDir` to
-`scripts\install-windows-ui.ps1` during [Windows setup](#windows-setup).
+Then install that build with
+`powershell -ExecutionPolicy Bypass -File .\scripts\install-windows-ui.ps1 -SourceDir "$PWD\target\release"`.
+The programs carry their C runtime (`.cargo/config.toml`); a `RUSTFLAGS` variable would switch that off.
 
 ### Tests
 

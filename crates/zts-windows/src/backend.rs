@@ -30,7 +30,7 @@ use crate::helpers::{self, TitleHelperLog};
 use crate::folders;
 use crate::freeze::{kill_box, kill_box_until, FreezeOutcome, Freezer};
 use crate::host::{HostFs, HostInfo};
-use crate::layout::{audit_store, check_store, secure_store, StoreAccess};
+use crate::layout::{audit_at_rest, audit_store, check_store, secure_store, StoreAccess};
 use crate::monitors::{session_name, startup_snapshot, TraceClasses, CREDENTIAL_STORES, SBIE_TRACE};
 use crate::pipe::{self, PipeRequest};
 use crate::platform::{ControlRequest, JobLimits, LaunchSpec, MonitorPlan, Platform, ProcId, Watchdog, MAX_START_FOLDER};
@@ -348,6 +348,9 @@ struct RunGuard<'a> {
     log: Arc<dyn HelperLog>,
     /// Windows paths to remove (files, folders, links), most recent first.
     remove: Vec<String>,
+    /// Folders made on the way to those. Others may use them in the meantime (Sandboxie puts the title's own box in the
+    /// `C:\Sandbox\<user>` made for a test file), so they are taken back only if they are empty.
+    parents: Vec<String>,
     /// Files the probe wrote into the box copy for its write checks, as
     /// `(box root, path, text, match)`: only files the authenticated probe result says it created
     /// (`CREATE_NEW` succeeded), with the text the probe writes into them. They are NEVER deleted
@@ -373,30 +376,43 @@ struct RunGuard<'a> {
 }
 
 impl RunGuard<'_> {
-    /// Create `dir` (and missing parents) and remember the topmost folder created.
+    /// Create `dir`, a folder of this launch alone, and what is missing above it.
     fn create_dir(&mut self, dir: &str) -> io::Result<()> {
-        let mut top_new = None;
+        let own = !self.plat.local(dir).exists();
+        self.create_parents(&parent_of(dir))?;
+        self.make_dirs(dir)?;
+        if own {
+            self.remove.push(dir.to_string());
+        }
+        Ok(())
+    }
+
+    /// Create `dir` and what is missing above it, and remember which of them are new.
+    fn create_parents(&mut self, dir: &str) -> io::Result<()> {
+        let mut new = Vec::new();
         let mut cur = dir.to_string();
         while !self.plat.local(&cur).exists() {
-            top_new = Some(cur.clone());
+            new.push(cur.clone());
             let parent = parent_of(&cur);
             if parent == cur {
                 break;
             }
             cur = parent;
         }
-        // Folders under private\ are born with the store's protected list.
-        self.store.create_private_dirs(&self.plat.local(dir)).map_err(|e| io::Error::other(e.to_string()))?;
-        if let Some(t) = top_new {
-            self.remove.push(t);
-        }
+        self.make_dirs(dir)?;
+        self.parents.extend(new.into_iter().rev());
         Ok(())
+    }
+
+    /// Folders under private\ are born with the store's protected list.
+    fn make_dirs(&self, dir: &str) -> io::Result<()> {
+        self.store.create_private_dirs(&self.plat.local(dir)).map_err(|e| io::Error::other(e.to_string()))
     }
 
     /// Create a new file (never an existing one: that is refused with
     /// `AlreadyExists`, left untouched and not scheduled for removal).
     fn write_file(&mut self, path: &str, data: &[u8]) -> io::Result<()> {
-        self.create_dir(&parent_of(path))?;
+        self.create_parents(&parent_of(path))?;
         // CREATE_NEW; under private\ the store's creator makes the file with its final list.
         let mut f = self.store.create_new_private_file(&self.plat.local(path))?;
         self.remove.push(path.to_string());
@@ -431,6 +447,10 @@ impl RunGuard<'_> {
             if let Err(e) = r {
                 errs.push(format!("cannot remove the probe fixture {p}: {e}"));
             }
+        }
+        // One that is in use stays, and an empty one that cannot be removed does no harm: neither is a problem.
+        for p in std::mem::take(&mut self.parents).into_iter().rev() {
+            let _ = fs::remove_dir(self.plat.local(&p));
         }
         (errs, kept)
     }
@@ -681,7 +701,7 @@ impl SandboxieBackend {
         };
         let chain = boxcfg::check_store_root(&host, self.plat.fs(), &root).map_err(|e| match e {
             ZtsError::Io { context, source } if source.kind() == io::ErrorKind::NotFound => refuse(format!(
-                "the zts store {root} does not exist ({context}); an administrator creates it once (owned by you, protected access list), see `zts doctor`"
+                "the zts store {root} does not exist ({context}); the zts installer creates it (run it once from this account)"
             )),
             other => other,
         })?;
@@ -800,7 +820,10 @@ impl SandboxieBackend {
     /// [`Self::stop_trace`] for every title of this store that no supervisor holds. `own` is the title being
     /// launched: its lock is the caller's. Sessions of anything else (another user's store, a removed title) are
     /// not ours to judge and stay.
-    fn stop_leftover_traces(&self, store: &Store, own: &str) -> Result<()> {
+    ///
+    /// Returns whether another title is running, and its monitor with it.
+    fn stop_leftover_traces(&self, store: &Store, own: &str) -> Result<bool> {
+        let mut another_runs = false;
         for (name, tid) in store.title_map()? {
             // Asked first, so another title's lock is taken only when there is something to stop.
             if !self.plat.trace_session_running(&tid).unwrap_or(false) {
@@ -809,9 +832,11 @@ impl SandboxieBackend {
             let held = if name == own { None } else { store.lock_title(&name).ok() };
             if name == own || held.is_some() {
                 self.stop_trace(&tid);
+            } else {
+                another_runs = true;
             }
         }
-        Ok(())
+        Ok(another_runs)
     }
 
     fn monitor_names(profile: &Profile) -> Vec<String> {
@@ -1354,7 +1379,7 @@ impl SandboxBackend for SandboxieBackend {
         if !problems.is_empty() {
             return Err(gate_failure("the store has unexpected contents", &problems));
         }
-        self.stop_leftover_traces(req.store, &app)?;
+        let another_runs = self.stop_leftover_traces(req.store, &app)?;
         let sbie = self.plat.sbie();
         let procs = self.plat.procs();
         let box_name = ctx.handle.box_name.clone();
@@ -1363,7 +1388,7 @@ impl SandboxBackend for SandboxieBackend {
         // monitor threads are waited for.
         let mut monitor_threads = MonitorThreads { stop: stop.clone(), handles: Vec::new() };
         // The guard owns the startup control lock from here on (see `RunGuard::control`).
-        let mut g = RunGuard { plat: &*self.plat, store: req.store, app: app.clone(), log: log.clone(), remove: Vec::new(), box_check: Vec::new(), instance: None, control: startup.take(), kill: None, stop: stop.clone(), watchdog: None, quiet: profile.policy.silent };
+        let mut g = RunGuard { plat: &*self.plat, store: req.store, app: app.clone(), log: log.clone(), remove: Vec::new(), parents: Vec::new(), box_check: Vec::new(), instance: None, control: startup.take(), kill: None, stop: stop.clone(), watchdog: None, quiet: profile.policy.silent };
 
         // A sibling title and a sibling box must exist before the rules are
         // generated, so the probe always has real ones to fail against.
@@ -1496,6 +1521,9 @@ impl SandboxBackend for SandboxieBackend {
         let reg = winpath::join(&ctx.home, &format!("{top_dir}-folders.reg"));
         let helper = self.plat.probe_exe().map_err(|e| ZtsError::io("finding zts-probe.exe", e))?;
         g.write_file(&reg, (folders::reg_file(&ctx.home, &ctx.host.sid) + &folders::link_reg(&ctx.host, &helper)).as_bytes()).map_err(|e| ZtsError::io("writing the known-folder settings", e))?;
+        // What runs in the box from here to the title's start fills Sandboxie's trace log, which an earlier run left on.
+        // A title that is running reads the log itself, and a record read here would be missing there.
+        let reader = if another_runs { None } else { self.plat.drain_trace_log() };
         self.plat.import_box_registry(&box_name, &*job, &reg).map_err(|e| ZtsError::io("importing the known folders into the box registry", e))?;
 
         // The control pipe exists before the probe, so the probe proves it is closed.
@@ -1563,6 +1591,7 @@ impl SandboxBackend for SandboxieBackend {
             volume_baseline,
             require_sysmon: profile.windows.require_sysmon,
         };
+        drop(reader);
         let all = self.plat.monitors(&mplan).map_err(|e| refuse(format!("a required monitor could not start: {e}")))?;
         // Every monitor's first check runs here, before the title starts: a
         // required watcher that cannot see yet refuses the launch instead
@@ -1824,9 +1853,10 @@ impl SandboxBackend for SandboxieBackend {
         let mut v = self.plat.diagnostics();
         let home = self.zts_home.clone();
         let (ok, detail) = match self.open_store(home.as_deref(), StoreAccess::ReadOnly) {
-            Ok(store) => match audit_store(&store) {
-                Ok(p) if p.is_empty() => (true, format!("{} (location, chain, owner, access list, contents)", store.windows_root().map(|p| p.display().to_string()).unwrap_or_default())),
-                Ok(p) => (false, p.join("; ")),
+            Ok(store) => match audit_at_rest(&store) {
+                Ok(None) => (true, "an app is being added or removed right now; the files of the store are checked once that is done".into()),
+                Ok(Some(p)) if p.is_empty() => (true, format!("{} (location, chain, owner, access list, contents)", store.windows_root().map(|p| p.display().to_string()).unwrap_or_default())),
+                Ok(Some(p)) => (false, p.join("; ")),
                 Err(e) => (false, e.to_string()),
             },
             Err(e) => (false, e.to_string()),
@@ -2243,13 +2273,13 @@ mod tests {
         });
         let keep = "C:\\Users\\alice\\zts-probe-keep.txt".to_string();
         let job = t.plat.create_job("zts_x_1", JobLimits::default()).unwrap();
-        let mut g = RunGuard { plat: &*t.plat, store: &t.store, app: "demo".into(), log: Arc::new(NoHelperLog), remove: Vec::new(), box_check: Vec::new(), instance: None, control: None, kill: Some((job.clone(), "zts_x".into())), stop: Arc::new(AtomicBool::new(false)), watchdog: None, quiet: false };
+        let mut g = RunGuard { plat: &*t.plat, store: &t.store, app: "demo".into(), log: Arc::new(NoHelperLog), remove: Vec::new(), parents: Vec::new(), box_check: Vec::new(), instance: None, control: None, kill: Some((job.clone(), "zts_x".into())), stop: Arc::new(AtomicBool::new(false)), watchdog: None, quiet: false };
         g.write_file(&keep, b"fixture").unwrap();
         drop(g);
         assert!(t.plat.local(&keep).exists(), "a fixture is not removed while its box may still be running");
         // Once a later guard confirms the box empty, its own files go.
         t.plat.sys.with(|s| s.fail_kill = 0);
-        let mut g = RunGuard { plat: &*t.plat, store: &t.store, app: "demo".into(), log: Arc::new(NoHelperLog), remove: Vec::new(), box_check: Vec::new(), instance: None, control: None, kill: Some((job, "zts_x".into())), stop: Arc::new(AtomicBool::new(false)), watchdog: None, quiet: false };
+        let mut g = RunGuard { plat: &*t.plat, store: &t.store, app: "demo".into(), log: Arc::new(NoHelperLog), remove: Vec::new(), parents: Vec::new(), box_check: Vec::new(), instance: None, control: None, kill: Some((job, "zts_x".into())), stop: Arc::new(AtomicBool::new(false)), watchdog: None, quiet: false };
         let other = "C:\\Users\\alice\\zts-probe-gone.txt".to_string();
         g.write_file(&other, b"fixture").unwrap();
         drop(g);
@@ -2593,12 +2623,12 @@ mod tests {
         let rec = InstanceRecord { id: "demo-keep".into(), app: "demo".into(), backend: "sandboxie".into(), supervisor_pid: 1, control: "sbie:zts_x|job:zts_x_1".into(), started_ms: 0, supervisor_started: None };
         t.store.write_instance(&rec).unwrap();
         let job = t.plat.create_job("zts_x_1", JobLimits::default()).unwrap();
-        let g = RunGuard { plat: &*t.plat, store: &t.store, app: "demo".into(), log: Arc::new(NoHelperLog), remove: Vec::new(), box_check: Vec::new(), instance: Some(rec.id.clone()), control: None, kill: Some((job.clone(), "zts_x".into())), stop: Arc::new(AtomicBool::new(false)), watchdog: None, quiet: false };
+        let g = RunGuard { plat: &*t.plat, store: &t.store, app: "demo".into(), log: Arc::new(NoHelperLog), remove: Vec::new(), parents: Vec::new(), box_check: Vec::new(), instance: Some(rec.id.clone()), control: None, kill: Some((job.clone(), "zts_x".into())), stop: Arc::new(AtomicBool::new(false)), watchdog: None, quiet: false };
         drop(g); // e.g. the supervisor loop ended on an error
         assert_eq!(t.store.list_instances().unwrap().len(), 1, "kept so `zts kill` can still find the box");
 
         t.plat.sys.with(|s| s.fail_kill = 0);
-        let g = RunGuard { plat: &*t.plat, store: &t.store, app: "demo".into(), log: Arc::new(NoHelperLog), remove: Vec::new(), box_check: Vec::new(), instance: Some(rec.id.clone()), control: None, kill: Some((job, "zts_x".into())), stop: Arc::new(AtomicBool::new(false)), watchdog: None, quiet: false };
+        let g = RunGuard { plat: &*t.plat, store: &t.store, app: "demo".into(), log: Arc::new(NoHelperLog), remove: Vec::new(), parents: Vec::new(), box_check: Vec::new(), instance: Some(rec.id.clone()), control: None, kill: Some((job, "zts_x".into())), stop: Arc::new(AtomicBool::new(false)), watchdog: None, quiet: false };
         drop(g);
         assert!(t.store.list_instances().unwrap().is_empty(), "removed once the box is confirmed empty");
     }
@@ -2609,7 +2639,7 @@ mod tests {
         let path = "C:\\Users\\alice\\mine.txt".to_string();
         fs::create_dir_all(t.plat.local("C:\\Users\\alice")).unwrap();
         fs::write(t.plat.local(&path), b"the user's own file").unwrap();
-        let mut g = RunGuard { plat: &*t.plat, store: &t.store, app: "demo".into(), log: Arc::new(NoHelperLog), remove: Vec::new(), box_check: Vec::new(), instance: None, control: None, kill: None, stop: Arc::new(AtomicBool::new(false)), watchdog: None, quiet: false };
+        let mut g = RunGuard { plat: &*t.plat, store: &t.store, app: "demo".into(), log: Arc::new(NoHelperLog), remove: Vec::new(), parents: Vec::new(), box_check: Vec::new(), instance: None, control: None, kill: None, stop: Arc::new(AtomicBool::new(false)), watchdog: None, quiet: false };
         let e = g.write_file(&path, b"probe").unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::AlreadyExists);
         assert_eq!(g.clean_files(), (Vec::new(), Vec::new()));
@@ -3955,7 +3985,7 @@ mod tests {
             s.terminate_leaves_helper = true;
             s.procs.insert(300, MockProc { created: 5, box_name: Some(format!("zts_{tid}")), threads: vec![0], in_job: true, leaky: true });
         });
-        let g = RunGuard { plat: &*t.plat, store: &t.store, app: "demo".into(), log: Arc::new(journal(&t)), remove: Vec::new(), box_check: Vec::new(), instance: Some(rec.id.clone()), control: None, kill: Some((job, format!("zts_{tid}"))), stop: Arc::new(AtomicBool::new(false)), watchdog: None, quiet: false };
+        let g = RunGuard { plat: &*t.plat, store: &t.store, app: "demo".into(), log: Arc::new(journal(&t)), remove: Vec::new(), parents: Vec::new(), box_check: Vec::new(), instance: Some(rec.id.clone()), control: None, kill: Some((job, format!("zts_{tid}"))), stop: Arc::new(AtomicBool::new(false)), watchdog: None, quiet: false };
         drop(g);
         assert_eq!(t.store.list_instances().unwrap().len(), 1, "the box may still run: the record stays");
         let lines = helpers::blocking(&t.store, "demo", &t.plat.sys).unwrap();
@@ -4107,14 +4137,14 @@ mod tests {
         t.plat.sys.with(|s| {
             s.procs.insert(5555, MockProc { created: 9, box_name: None, threads: vec![0], in_job: false, leaky: false });
         });
-        let g = RunGuard { plat: &*t.plat, store: &t.store, app: "demo".into(), log: Arc::new(NoHelperLog), remove: Vec::new(), box_check: Vec::new(), instance: Some(rec.id.clone()), control: None, kill: None, stop: Arc::new(AtomicBool::new(false)), watchdog: None, quiet: false };
+        let g = RunGuard { plat: &*t.plat, store: &t.store, app: "demo".into(), log: Arc::new(NoHelperLog), remove: Vec::new(), parents: Vec::new(), box_check: Vec::new(), instance: Some(rec.id.clone()), control: None, kill: None, stop: Arc::new(AtomicBool::new(false)), watchdog: None, quiet: false };
         drop(g);
         assert_eq!(t.store.list_instances().unwrap().len(), 1, "kept: a helper may still be running");
         // Once it has exited, the next teardown removes the record.
         t.plat.sys.with(|s| {
             s.procs.remove(&5555);
         });
-        let g = RunGuard { plat: &*t.plat, store: &t.store, app: "demo".into(), log: Arc::new(NoHelperLog), remove: Vec::new(), box_check: Vec::new(), instance: Some(rec.id.clone()), control: None, kill: None, stop: Arc::new(AtomicBool::new(false)), watchdog: None, quiet: false };
+        let g = RunGuard { plat: &*t.plat, store: &t.store, app: "demo".into(), log: Arc::new(NoHelperLog), remove: Vec::new(), parents: Vec::new(), box_check: Vec::new(), instance: Some(rec.id.clone()), control: None, kill: None, stop: Arc::new(AtomicBool::new(false)), watchdog: None, quiet: false };
         drop(g);
         assert!(t.store.list_instances().unwrap().is_empty());
     }
@@ -4130,7 +4160,7 @@ mod tests {
         let done = AtomicBool::new(false);
         std::thread::scope(|sc| {
             sc.spawn(|| {
-                let g = RunGuard { plat: &*t.plat, store: &t.store, app: "demo".into(), log: Arc::new(NoHelperLog), remove: Vec::new(), box_check: Vec::new(), instance: Some(rec.id.clone()), control: None, kill: None, stop: Arc::new(AtomicBool::new(false)), watchdog: None, quiet: false };
+                let g = RunGuard { plat: &*t.plat, store: &t.store, app: "demo".into(), log: Arc::new(NoHelperLog), remove: Vec::new(), parents: Vec::new(), box_check: Vec::new(), instance: Some(rec.id.clone()), control: None, kill: None, stop: Arc::new(AtomicBool::new(false)), watchdog: None, quiet: false };
                 drop(g);
                 done.store(true, Ordering::SeqCst);
             });
@@ -4157,7 +4187,7 @@ mod tests {
         let rec = InstanceRecord { id: "demo-d".into(), app: "demo".into(), backend: "sandboxie".into(), supervisor_pid: 1, control: format!("sbie:zts_{tid}|job:zts_{tid}_3"), started_ms: 0, supervisor_started: None };
         t.store.write_instance(&rec).unwrap();
         let _stuck = t.store.lock_title_control("demo").unwrap();
-        let g = RunGuard { plat: &*t.plat, store: &t.store, app: "demo".into(), log: Arc::new(NoHelperLog), remove: Vec::new(), box_check: Vec::new(), instance: Some(rec.id.clone()), control: None, kill: None, stop: Arc::new(AtomicBool::new(false)), watchdog: None, quiet: false };
+        let g = RunGuard { plat: &*t.plat, store: &t.store, app: "demo".into(), log: Arc::new(NoHelperLog), remove: Vec::new(), parents: Vec::new(), box_check: Vec::new(), instance: Some(rec.id.clone()), control: None, kill: None, stop: Arc::new(AtomicBool::new(false)), watchdog: None, quiet: false };
         drop(g);
         assert_eq!(t.store.list_instances().unwrap().len(), 1, "no lock, no removal");
     }
@@ -4415,6 +4445,31 @@ mod tests {
         assert_eq!(t.plat.with(|s| s.trace_sessions_at_monitor_start.clone()), left, "stopped before this launch's own session starts");
     }
 
+    /// Sandboxie's trace log stays on after a run, holds 2 MB, and shows the user a window ("SBIE1242 Monitor buffer
+    /// overflow") when it is full. The launch's own programs in the box write more than that before the monitors read.
+    #[test]
+    fn the_trace_log_is_read_while_the_launch_gate_runs() {
+        let t = setup();
+        t.launch(&t.profile()).unwrap();
+        assert_eq!(t.plat.with(|s| s.drained_at.clone()), [("registry import", true), ("probe", true), ("monitors", false)]);
+        // A gate that fails ends it too.
+        t.plat.with(|s| s.probe_leaks = vec!["read:profile-top:volume-guid".into()]);
+        t.launch(&t.profile()).unwrap_err();
+        assert_eq!(t.plat.with(|s| s.trace_drains.load(Ordering::SeqCst)), 0, "a refused launch still reads the log");
+    }
+
+    /// A read takes the record out of the one log all titles share, and the running title's monitor needs its own.
+    #[test]
+    fn a_launch_leaves_the_trace_log_to_a_title_that_is_running() {
+        let t = setup();
+        let running = add_title(&t, "running");
+        t.plat.with(|s| s.trace_sessions = [running].into_iter().collect());
+        let supervisor = t.store.lock_title("running").unwrap();
+        t.launch(&t.profile()).unwrap();
+        drop(supervisor);
+        assert_eq!(t.plat.with(|s| s.drained_at.clone()), [("registry import", false), ("probe", false), ("monitors", false)]);
+    }
+
     #[test]
     fn a_standalone_kill_stops_the_trace_session_of_its_dead_supervisor() {
         let t = setup();
@@ -4613,7 +4668,7 @@ mod tests {
         t.plat.sys.with(|s| s.fail_kill = usize::MAX);
         let job = t.plat.create_job("j", JobLimits::default()).unwrap();
         let watchdog = Some(t.plat.spawn_watchdog(&rec.id).unwrap());
-        let g = RunGuard { plat: &*t.plat, store: &t.store, app: "demo".into(), log: Arc::new(NoHelperLog), remove: Vec::new(), box_check: Vec::new(), instance: Some(rec.id.clone()), control: None, kill: Some((job, format!("zts_{tid}"))), stop: Arc::new(AtomicBool::new(false)), watchdog, quiet: false };
+        let g = RunGuard { plat: &*t.plat, store: &t.store, app: "demo".into(), log: Arc::new(NoHelperLog), remove: Vec::new(), parents: Vec::new(), box_check: Vec::new(), instance: Some(rec.id.clone()), control: None, kill: Some((job, format!("zts_{tid}"))), stop: Arc::new(AtomicBool::new(false)), watchdog, quiet: false };
         drop(g);
         assert_eq!(t.store.list_instances().unwrap().len(), 1);
         assert!(t.plat.with(|s| s.disarmed.is_empty()), "the record is kept, so the watchdog must stay armed");
@@ -4887,6 +4942,63 @@ mod tests {
         let d = t.backend.probe();
         assert!(d.iter().any(|x| x.check == "test platform"));
         assert!(d.iter().any(|x| x.check.contains("store") && x.ok), "{d:#?}");
+    }
+
+    /// `zts add` copies the program into a new folder and registers it last. A look in between (the launcher looks
+    /// once, when it opens) must not say that this computer still needs setup.
+    #[test]
+    fn doctor_does_not_report_an_add_that_is_still_copying_as_a_broken_store() {
+        let t = setup();
+        let half_copied = t.store.windows_root().unwrap().join(zts_core::store::WIN_APPS).join("0123456789abcdef");
+        fs::create_dir_all(&half_copied).unwrap();
+        let look = || t.backend.probe().into_iter().find(|x| x.check == "zts store").unwrap();
+        let adding = t.store.lock_exclusive().unwrap();
+        let d = look();
+        assert!(d.ok, "{d:?}");
+        assert!(d.detail.contains("being added or removed"), "{d:?}");
+        drop(adding);
+        let d = look();
+        assert!(!d.ok, "nobody is adding it, so it does not belong there: {d:?}");
+        assert!(d.detail.contains("is not a title"), "{d:?}");
+        fs::remove_dir_all(&half_copied).unwrap();
+        assert!(look().ok);
+    }
+
+    /// The first launch on a computer finds no `C:\Sandbox`: zts makes it for a test file, and Sandboxie then puts the
+    /// title's own box in it. Taking the test file back must not take that box, with the known folders zts has just
+    /// written into its registry (the title then looked for its documents in the real, closed profile).
+    #[test]
+    fn the_first_launch_on_a_computer_keeps_the_box_it_has_just_prepared() {
+        let t = setup();
+        let sandbox = t.plat.local("C:\\Sandbox");
+        fs::remove_dir_all(&sandbox).unwrap();
+        assert!(!t.store.instances_dir().parent().unwrap().exists(), "a new store has no private\\run");
+        let hive = t.plat.local(&t.box_root()).join("RegHive");
+        let (seen, look, instances) = (Arc::new(Mutex::new(None)), hive.clone(), t.store.instances_dir());
+        let s2 = seen.clone();
+        t.plat.set_game(move |_| *s2.lock().unwrap() = Some((look.is_file(), fs::read_dir(&instances).map(|d| d.count()).unwrap_or(0))));
+        t.launch(&t.profile()).unwrap();
+        assert_eq!(*seen.lock().unwrap(), Some((true, 1)), "the box's registry and the instance record are there while the title runs");
+        assert!(fs::read_to_string(&hive).unwrap().contains("Shell Folders"));
+        // What zts made only for the probe is gone again.
+        let names = |d: &std::path::Path| fs::read_dir(d).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect::<Vec<_>>();
+        assert_eq!(names(&sandbox.join("alice")), [format!("zts_{}", t.store.title_id("demo").unwrap())]);
+        assert!(!names(&t.plat.local("C:\\")).iter().any(|n| n.starts_with("zts-probe-")));
+    }
+
+    #[test]
+    fn a_folder_made_for_a_test_file_stays_if_somebody_uses_it() {
+        let t = setup();
+        let mut g = RunGuard { plat: &*t.plat, store: &t.store, app: "demo".into(), log: Arc::new(NoHelperLog), remove: Vec::new(), parents: Vec::new(), box_check: Vec::new(), instance: None, control: None, kill: None, stop: Arc::new(AtomicBool::new(false)), watchdog: None, quiet: false };
+        g.write_file("C:\\new\\used\\ours.txt", b"probe").unwrap();
+        g.write_file("C:\\new\\empty\\ours.txt", b"probe").unwrap();
+        g.create_dir("C:\\new\\zts-probe-0a1b").unwrap();
+        fs::write(t.plat.local("C:\\new\\used\\theirs.txt"), b"x").unwrap();
+        assert_eq!(g.clean_files(), (Vec::new(), Vec::new()));
+        let left: Vec<_> = fs::read_dir(t.plat.local("C:\\new")).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(left, ["used"]);
+        let left: Vec<_> = fs::read_dir(t.plat.local("C:\\new\\used")).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(left, ["theirs.txt"]);
     }
 
     /// An installer puts the game inside the box; once it is chosen, Play starts it from there.

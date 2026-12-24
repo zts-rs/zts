@@ -89,7 +89,7 @@ pub trait HelperLog: Send + Sync {
     fn done(&self, id: &str) -> io::Result<()>;
 }
 
-/// A journal that records nothing (tests of code that never needs one).
+/// A journal that records nothing: for a helper that cannot touch a box, and for tests.
 pub struct NoHelperLog;
 
 impl HelperLog for NoHelperLog {

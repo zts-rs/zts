@@ -1,0 +1,4 @@
+# The Windows programs carry their C runtime. Otherwise a new Windows, which has no Visual C++ runtime, refuses to start
+# them ("VCRUNTIME140.dll was not found").
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

@@ -1,19 +1,33 @@
 <#
 .SYNOPSIS
-  Installs zts and the zts desktop app on Windows (PowerShell 5.1 or later), by default into C:\Program Files\zts.
+  Installs zts and everything it needs on Windows (PowerShell 5.1 or later), by default into C:\Program Files\zts.
 
 .DESCRIPTION
+  Start it from your own account, with or without administrator rights; Install-zts.cmd next to it does that with a
+  double-click. Without them it asks for them once (the Windows prompt), does what needs them in a second window, and
+  does the rest as you. That also works when somebody else's administrator password is typed into the prompt: the apps
+  folder, the group membership, the PATH and the shortcuts are still yours.
+
+  As administrator it sets up, once and only what is missing:
+    - the programs in the install folder;
+    - Sandboxie-Plus, the version zts is tested with: the installer from its GitHub release, run only if its SHA-256 is
+      the one written in this script. One that is already there stays as it is;
+    - your account's membership in Performance Log Users, which Windows applies at the next sign-in;
+    - the zts store C:\zts\<your SID>, open to you, the system and the administrators.
+  -SkipSetup leaves out the last three.
+
+  While an app runs, Sandboxie's control program runs too, hidden in the tray: the monitoring needs it. At its first start
+  it would ask to add settings for other programs to every sandbox. The setup turns that question off for your account.
+
   Copies zts.exe, zts-probe.exe, zts-ui.exe and zts.ico into the install folder, adds that folder to the
   user PATH, creates a Desktop and a Start menu shortcut for zts-ui.exe, and registers the per-user Explorer
   entry "Run in zts" for .exe files and folders (HKCU\Software\Classes\exefile\shell\RunInZts and
   HKCU\Software\Classes\Directory\shell\RunInZts, command
   "<folder>\zts-ui.exe" "%1").
 
-  Run it from an ELEVATED PowerShell (Run as administrator): C:\Program Files is writable only by
-  administrators, and that is also why a program there cannot be replaced by an unprivileged process. The
-  check is the first thing the script does; without elevation it stops before changing anything. The PATH
-  entry, the shortcuts and the Explorer entry are per user and belong to the account that runs the script (the
-  one that is signed in, when you start an elevated PowerShell from your own session).
+  C:\Program Files is writable only by administrators, and that is also why a program there cannot be replaced by an
+  unprivileged process. If the prompt is declined, nothing is changed. The PATH entry, the shortcuts and the Explorer
+  entry are per user and belong to the account that starts the script.
 
   It also refuses (before it creates or copies anything) a folder that someone who is not an administrator
   could write to, a folder under which someone else could delete or replace it (the folders above it are
@@ -23,8 +37,9 @@
   profile passes only if it is yours alone. A folder name with ; or % in it is refused too (they would break
   the PATH entry).
 
-  It does not touch the zts store, Sandboxie-Plus or any protected app. Running it again updates the files
-  and leaves one PATH entry, one shortcut of each kind and one Explorer entry. It records in
+  It does not touch any protected app. If the folder it installs from has a SHA256SUMS.txt (a release has one), every
+  file must match it. Running it again updates the files and leaves one PATH entry, one shortcut of each kind and one
+  Explorer entry. It records in
   HKCU\Software\zts\Installer whether it put the folder on the PATH, so that the uninstaller takes out only
   an entry the installer added.
 
@@ -32,7 +47,7 @@
   stay together, and the sandbox must be able to read that folder. The sandbox closes the whole user profile,
   so a folder inside it (for example %LOCALAPPDATA%) cannot work: zts then refuses to start any app.
 
-  Run elevated, it also allows the group Performance Log Users to turn on the two Windows trace providers zts
+  As administrator it also allows the group Performance Log Users to turn on the two Windows trace providers zts
   monitors apps with (Microsoft-Windows-Kernel-Process and Microsoft-Windows-Kernel-File). Windows 11 lets only
   administrators do that by default, and zts runs without administrator rights. It is one added access entry per
   provider, for the whole machine: members of that group (none by default) can then see which programs start
@@ -44,18 +59,38 @@
 
 .PARAMETER InstallDir
   Where to install. Default: C:\Program Files\zts (the Program Files folder of this Windows).
+
+.PARAMETER SkipSetup
+  Install the files, the PATH entry, the shortcuts and the Explorer entry only: no Sandboxie-Plus, group or store.
+
+.PARAMETER AppUser
+  The SID of the account that will run apps (it gets the group membership and the store). Default: the account that starts
+  the script. The script passes it to its own administrator part.
+
+.PARAMETER MachineOnly
+  Only the part that needs administrator rights. The script starts itself with this after the Windows prompt.
 #>
 [CmdletBinding()]
 param(
     [string]$SourceDir = '',
-    [string]$InstallDir = (Join-Path $env:ProgramFiles 'zts')
+    [string]$InstallDir = (Join-Path $env:ProgramFiles 'zts'),
+    [switch]$SkipSetup,
+    [string]$AppUser = '',
+    [switch]$MachineOnly
 )
 
 $ErrorActionPreference = 'Stop'
 # $PSScriptRoot is not reliable inside a param() default on Windows PowerShell 5.1, so the default is set here.
-if ([string]::IsNullOrWhiteSpace($SourceDir)) { $SourceDir = Split-Path -Parent $MyInvocation.MyCommand.Path }
+$self = $MyInvocation.MyCommand.Path
+if ([string]::IsNullOrWhiteSpace($SourceDir)) { $SourceDir = Split-Path -Parent $self }
 
 $required = @('zts.exe', 'zts-probe.exe', 'zts-ui.exe', 'zts.ico')
+# The Sandboxie-Plus zts is tested with. The same file and hash as the Sandboxie.Plus 1.19.2 package of winget, which is
+# not used here: a new Windows may not have winget ready yet, and it can stop to ask about its sources.
+$sandboxieVersion = '1.19.2'
+$sandboxieUrl = 'https://github.com/sandboxie-plus/Sandboxie/releases/download/v1.19.2/Sandboxie-Plus-x64-v1.19.2.exe'
+$sandboxieSha256 = '5ae95088171a4b57fc0263add36a576e3218abc2ab2e93197d82b84f2892773d'
+$traceGroup = 'S-1-5-32-559'   # Performance Log Users
 # "Run in zts" for .exe files and for folders (a multi-file game is added as its folder).
 $classesKeys = @('Software\Classes\exefile\shell\RunInZts', 'Software\Classes\Directory\shell\RunInZts')
 
@@ -343,37 +378,207 @@ public static extern uint EventAccessControl(ref Guid Guid, uint Operation, byte
     return $(if ($added -gt 0) { 'Performance Log Users may now turn on the process and file trace providers' } else { 'already allowed for Performance Log Users' })
 }
 
+# A release says what its files must be. A folder without SHA256SUMS.txt (a source build) has nothing to compare with.
+function Assert-BundleHashes([string]$dir, [string[]]$names) {
+    $list = Join-Path $dir 'SHA256SUMS.txt'
+    if (-not (Test-Path -LiteralPath $list -PathType Leaf)) { return }
+    $want = @{}
+    foreach ($line in (Get-Content -LiteralPath $list)) {
+        if ($line -match '^([0-9a-fA-F]{64}) [ *](.+)$') { $want[$Matches[2].Trim()] = $Matches[1] }
+    }
+    foreach ($name in $names) {
+        if (-not $want.ContainsKey($name)) { throw "SHA256SUMS.txt in $dir does not list $name. Download zts again. Nothing was changed." }
+        if ((Get-FileHash -LiteralPath (Join-Path $dir $name) -Algorithm SHA256).Hash -ine $want[$name]) {
+            throw "$name in $dir is not the file of the release (its SHA-256 is different), so the download is damaged or was changed. Download zts again. Nothing was changed."
+        }
+    }
+}
+
+# Smart App Control blocks every unsigned program, without a way to allow one. Found before anything is changed.
+function Assert-ProgramsMayRun {
+    $key = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('SYSTEM\CurrentControlSet\Control\CI\Policy')
+    if (-not $key) { return }
+    try { $state = $key.GetValue('VerifiedAndReputablePolicyState') } finally { $key.Close() }
+    if ($state -eq 1) { throw 'Smart App Control is on. It blocks every program that is not signed, and zts is not signed yet. You can turn it off in Windows Security > App & browser control > Smart App Control, and then run this again. Nothing was changed.' }
+}
+
+# Sandboxie-Plus, unless there is one. The download lands in a folder only administrators can write to, so the file that
+# was checked is the file that runs. Returns what happened, as text for the summary.
+function Install-Sandboxie {
+    if (Get-Service -Name 'SbieSvc' -ErrorAction SilentlyContinue) {
+        Start-Service -Name 'SbieSvc'
+        return 'already installed'
+    }
+    Write-Host "Downloading Sandboxie-Plus $sandboxieVersion (25 MB)..."
+    $dir = Join-Path $InstallDir ('setup-' + [Guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Path $dir | Out-Null
+    try {
+        $setup = Join-Path $dir 'Sandboxie-Plus.exe'
+        [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+        $ProgressPreference = 'SilentlyContinue'   # the progress bar of Windows PowerShell makes a download many times slower
+        try { Invoke-WebRequest -UseBasicParsing -Uri $sandboxieUrl -OutFile $setup }
+        catch { throw "Sandboxie-Plus could not be downloaded from $sandboxieUrl ($($_.Exception.Message)). Check the internet connection and run this again, or install Sandboxie-Plus yourself first." }
+        $hash = (Get-FileHash -LiteralPath $setup -Algorithm SHA256).Hash
+        if ($hash -ine $sandboxieSha256) { throw "the Sandboxie-Plus download is not the expected file (SHA-256 $hash), so it was not run. Run this again, or install Sandboxie-Plus yourself first." }
+        Write-Host 'Installing Sandboxie-Plus...'
+        $p = Start-Process -FilePath $setup -PassThru -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/SP-', '/ALLUSERS', '/MERGETASKS=!DesktopIcon,!RefreshBuild'
+        [void]$p.Handle   # without this Windows PowerShell does not keep the exit code
+        if (-not $p.WaitForExit(600000)) { throw 'the Sandboxie-Plus installer has not finished after 10 minutes. Restart Windows and run this again.' }
+        if ($p.ExitCode -ne 0) { throw "the Sandboxie-Plus installer failed (exit code $($p.ExitCode)). Restart Windows and run this again, or install Sandboxie-Plus yourself first." }
+    } finally {
+        Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue
+    }
+    for ($i = 0; $i -lt 60; $i++) {
+        if (@(Get-Service -Name 'SbieSvc', 'SbieDrv' -ErrorAction SilentlyContinue | Where-Object { $_.Status -eq 'Running' }).Count -eq 2) { return "installed ($sandboxieVersion)" }
+        Start-Sleep -Milliseconds 500
+    }
+    return "installed ($sandboxieVersion); its driver starts at the next restart"
+}
+
+# Sandboxie's control program (it comes up with the first app) opens its "Software Compatibility" window once, which offers
+# to open every sandbox, those of zts too, for other programs. Sandboxie writes a UserSettings_* value into the section of
+# the account that asks, so this runs as the user.
+function Disable-CompatibilityQuestion {
+    try {
+        $service = [string](Get-ItemProperty -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Services\SbieSvc').ImagePath
+        & (Join-Path (Split-Path -Parent $service.Trim('"')) 'SbieIni.exe') set UserSettings_Default SbieCtrl_AutoRunSoftCompat n | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw "SbieIni exit code $LASTEXITCODE" }
+    } catch {
+        Write-Host ('note: Sandboxie may show a "Software Compatibility" window with the first app; close it (' + $_.Exception.Message + ').')
+    }
+}
+
+# HKLM\SOFTWARE\zts\GroupMembers records an account this script added, so the uninstaller takes out only that.
+function Add-TraceGroupMember([string]$sid) {
+    try {
+        Add-LocalGroupMember -SID $traceGroup -Member $sid -ErrorAction Stop
+    } catch {
+        if ($_.FullyQualifiedErrorId -like 'MemberExists*') { return 'already a member of Performance Log Users' }
+        throw "could not add your account to Performance Log Users: $($_.Exception.Message)"
+    }
+    $record = [Microsoft.Win32.Registry]::LocalMachine.CreateSubKey('SOFTWARE\zts\GroupMembers')
+    try { $record.SetValue($sid, 1, [Microsoft.Win32.RegistryValueKind]::DWord) } finally { $record.Close() }
+    return 'added to Performance Log Users'
+}
+
+# Gives a folder exactly this protected access list. One that has it is left alone: writing it again would go through
+# every file below.
+function Set-FolderAccess([string]$dir, [string]$sddl) {
+    $want = New-Object Security.AccessControl.DirectorySecurity
+    $want.SetSecurityDescriptorSddlForm($sddl)
+    $has = (Get-Acl -LiteralPath $dir).GetSecurityDescriptorSddlForm([Security.AccessControl.AccessControlSections]::Access)
+    if ($has -cne $want.GetSecurityDescriptorSddlForm([Security.AccessControl.AccessControlSections]::Access)) { Set-Acl -LiteralPath $dir -AclObject $want }
+}
+
+# The store: C:\zts, which only administrators can change, and in it one folder per account. A folder that is there keeps
+# what is in it, and must be a real one that this account or the administrators made (anyone may create a folder in C:\).
+function Initialize-Store([string]$sid) {
+    $drive = "$env:SystemDrive\"
+    if ((New-Object IO.DriveInfo $drive).DriveFormat -ne 'NTFS') { throw "the zts store needs an NTFS drive, and $drive is not one." }
+    $top = Join-Path $drive 'zts'
+    $store = Join-Path $top $sid
+    $existed = Test-Path -LiteralPath $store
+    foreach ($dir in @($top, $store)) {
+        if (Test-Path -LiteralPath $dir) {
+            $item = Get-Item -LiteralPath $dir -Force
+            if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { throw "$dir is a link, so the store would be somewhere else. Remove or rename it and run this again." }
+            if (-not $item.PSIsContainer) { throw "$dir is a file. Remove or rename it and run this again." }
+            $owner = (Get-Acl -LiteralPath $dir).GetOwner([Security.Principal.SecurityIdentifier])
+            if (-not $owner -or (($safeSids -notcontains $owner.Value) -and ($owner.Value -ne $sid))) { throw "$dir belongs to another account ($(if ($owner) { Get-AccountName $owner })), so it is not used as the store. Look at what is in it, rename it, and run this again." }
+        } else {
+            New-Item -ItemType Directory -Path $dir | Out-Null
+        }
+        if ($dir -eq $top) {
+            Set-FolderAccess $top 'D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;0x1200a9;;;BU)'
+            & "$env:SystemRoot\System32\icacls.exe" $top /setowner '*S-1-5-32-544' /q | Out-Null
+        } else {
+            Set-FolderAccess $store "D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;$sid)"
+            & "$env:SystemRoot\System32\icacls.exe" $store /setowner "*$sid" /q | Out-Null
+        }
+        if ($LASTEXITCODE -ne 0) { throw "could not set the owner of $dir (icacls exit code $LASTEXITCODE)." }
+    }
+    return $store + $(if ($existed) { ' (kept)' } else { ' (created)' })
+}
+
+# Everything that needs administrator rights.
+function Install-Machine {
+    New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
+    foreach ($name in $required) {
+        $from = Join-Path $SourceDir $name
+        $to = Join-Path $InstallDir $name
+        if ((Normalize-Dir $from) -ine (Normalize-Dir $to)) {
+            try {
+                Copy-Item -LiteralPath $from -Destination $to -Force
+            } catch {
+                throw "Could not copy $name to $InstallDir. If zts or zts-ui is still running, close it (or run 'zts kill <app>') and try again. $($_.Exception.Message)"
+            }
+        }
+        # A copy keeps the "came from the internet" mark, and SmartScreen would ask at every start of the installed program.
+        Unblock-File -LiteralPath $to
+    }
+    Write-Host "zts installed in $InstallDir"
+    Write-Host "  Monitoring: $(Grant-TraceAccess)"
+    if ($SkipSetup) { return }
+    & (Join-Path $InstallDir 'zts.exe') --version | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "zts.exe is installed but does not start on this PC (code $LASTEXITCODE)." }
+    # The download is last: a store or an account that cannot be used is found before it.
+    Write-Host "  Store:      $(Initialize-Store $AppUser)"
+    Write-Host "  Account:    $(Add-TraceGroupMember $AppUser)"
+    Write-Host "  Sandboxie:  $(Install-Sandboxie)"
+}
+
+# Runs this script again with administrator rights, in a window of its own, and waits for it.
+function Invoke-Elevated {
+    $arguments = '-NoProfile -ExecutionPolicy Bypass -File "{0}" -MachineOnly -SourceDir "{1}" -InstallDir "{2}" -AppUser {3}' -f $self, $SourceDir, $InstallDir, $AppUser
+    if ($SkipSetup) { $arguments += ' -SkipSetup' }
+    Write-Host 'Windows asks for permission now: the setup needs administrator rights once. A second window shows its progress.'
+    try {
+        $p = Start-Process -FilePath "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -Verb RunAs -PassThru -ArgumentList $arguments
+    } catch {
+        throw "administrator rights were not given ($($_.Exception.Message)). Nothing was changed."
+    }
+    [void]$p.Handle
+    $p.WaitForExit()
+    if ($p.ExitCode -ne 0) { throw 'the part that needs administrator rights did not finish; its window said why. Run this again after fixing it.' }
+}
+
+# Whether this sign-in has the group already. Windows puts a new membership in the token at the next sign-in only.
+function Test-TraceGroupActive {
+    return (@([Security.Principal.WindowsIdentity]::GetCurrent().Groups | Where-Object { $_.Value -eq $traceGroup }).Count -gt 0)
+}
+
 try {
     if (-not (Test-AbsoluteDir $InstallDir $true)) { throw "InstallDir must be an absolute path such as C:\Program Files\zts: $InstallDir" }
     if (-not (Test-AbsoluteDir $SourceDir $false)) { throw "SourceDir must be an absolute path: $SourceDir" }
     $InstallDir = Normalize-Dir $InstallDir
     $SourceDir = Normalize-Dir $SourceDir
-
-    # First, before anything is changed: outside the user profile only an administrator can write.
-    if (-not (Test-InsideProfile $InstallDir) -and -not (Test-Elevated)) {
-        throw "installing into $InstallDir needs an elevated PowerShell. Close this window, open PowerShell with 'Run as administrator', and run this script again. Nothing was changed."
-    }
+    if (-not $AppUser) { $AppUser = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value }
+    if ($AppUser -notmatch '^S-1-(5-21|12-1)(-[0-9]+)+$') { throw "$AppUser is not the SID of a user account. Run this from the account that will use zts." }
 
     foreach ($name in $required) {
         if (-not (Test-Path -LiteralPath (Join-Path $SourceDir $name) -PathType Leaf)) {
-            throw "$name was not found in $SourceDir. Run this script from the folder that holds the zts files, or pass -SourceDir."
+            throw "$name was not found in $SourceDir. Extract the whole zip first and run this script from the extracted folder, or pass -SourceDir."
         }
     }
+    Assert-BundleHashes $SourceDir $required
+    if (-not $SkipSetup) { Assert-ProgramsMayRun }
 
     # The programs run with the rights of whoever starts them, so the folder must be one that nobody but the
     # administrators (and this account) can change, and not a link (checked before anything is created or copied).
     Assert-SafeInstallLocation $InstallDir $required
 
-    New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
-    foreach ($name in $required) {
-        $from = Join-Path $SourceDir $name
-        $to = Join-Path $InstallDir $name
-        if ((Normalize-Dir $from) -ieq (Normalize-Dir $to)) { continue }
-        try {
-            Copy-Item -LiteralPath $from -Destination $to -Force
-        } catch {
-            throw "Could not copy $name to $InstallDir. If zts or zts-ui is still running, close it (or run 'zts kill <app>') and try again. $($_.Exception.Message)"
-        }
+    # Outside the user profile only an administrator can write. Inside it the files need no rights, but the setup does.
+    $elevated = Test-Elevated
+    if ($MachineOnly -and -not $elevated) { throw 'this part needs administrator rights. Nothing was changed.' }
+    if ($elevated) {
+        Install-Machine
+        if ($MachineOnly) { exit 0 }
+    } elseif (Test-InsideProfile $InstallDir) {
+        $SkipSetup = $true
+        Install-Machine
+    } else {
+        Invoke-Elevated
+        Write-Host "zts installed in $InstallDir"
     }
 
     $ui = Join-Path $InstallDir 'zts-ui.exe'
@@ -408,34 +613,43 @@ try {
     }
 
     Send-EnvironmentChange
-    $traceState = Grant-TraceAccess
 
-    Write-Host "zts installed in $InstallDir"
     Write-Host ('  PATH:       ' + $(if ($pathAdded) { 'added to your user PATH (open a new terminal to use `zts`)' } else { 'already on your user PATH' }))
     Write-Host "  Shortcuts:  $desktopLink"
     Write-Host "              $menuLink"
     Write-Host '  Explorer:   right-click an .exe or a game folder and choose "Run in zts"'
-    Write-Host "  Monitoring: $traceState"
-    Write-Host 'Windows setup (Sandboxie-Plus, the zts store, Performance Log Users) is not done by this script: see README.md.'
 
     $me = [Security.Principal.WindowsIdentity]::GetCurrent().Name
     $desktopUser = Get-DesktopUser
     if ($desktopUser -and ($desktopUser -ine $me)) {
         Write-Host ''
         Write-Host "WARNING: this PowerShell runs as $me, but the desktop belongs to $desktopUser."
-        Write-Host "  The PATH entry, the shortcuts and the Explorer entry were created for $me, not for $desktopUser."
-        Write-Host "  Run this script again from an elevated PowerShell started in $desktopUser's own session."
+        Write-Host "  zts was set up for $me, not for $desktopUser. Run this script again as $desktopUser, without elevating first."
     }
     if (Test-InsideProfile $InstallDir) {
         Write-Host ''
         Write-Host "WARNING: $InstallDir is inside your user profile."
         Write-Host '  The zts sandbox closes the whole profile, so zts-probe.exe cannot run in the box from here and zts will'
         Write-Host '  refuse to start any app from this install (the launch gate times out). `zts doctor`, `zts add` and the'
-        Write-Host '  desktop app itself work. To start apps, install into the default folder from an elevated PowerShell:'
+        Write-Host '  desktop app itself work. To start apps, install into the default folder:'
         Write-Host '    powershell -ExecutionPolicy Bypass -File .\install-windows-ui.ps1'
+    }
+    if (-not $SkipSetup) {
+        Disable-CompatibilityQuestion
+        Write-Host ''
+        if (Test-TraceGroupActive) {
+            & (Join-Path $InstallDir 'zts.exe') doctor
+            if ($LASTEXITCODE -ne 0) { throw 'zts is installed, but the check above found a problem.' }
+            Write-Host 'zts is ready. Open it from the desktop.'
+        } else {
+            Write-Host 'ONE STEP LEFT: restart Windows (or sign out and in again), then open zts from the desktop.'
+            Write-Host '  Your account is new in the group that may monitor apps, and Windows applies that at the next sign-in.'
+            if (-not [Console]::IsInputRedirected -and (Read-Host 'Restart now? Save your work first. [y/N]') -match '^\s*y') { & "$env:SystemRoot\System32\shutdown.exe" /r /t 5 }
+        }
     }
     exit 0
 } catch {
     Write-Host ('install failed: ' + $_.Exception.Message)
+    if ($MachineOnly -and -not [Console]::IsInputRedirected) { [void](Read-Host 'Press Enter to close this window') }
     exit 1
 }

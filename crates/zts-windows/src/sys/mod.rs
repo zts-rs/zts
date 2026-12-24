@@ -353,6 +353,9 @@ impl Platform for WinPlatform {
     fn stop_trace_session(&self, tid: &str) -> io::Result<()> {
         trace::stop_session(&crate::monitors::session_name(tid))
     }
+    fn drain_trace_log(&self) -> Option<crate::monitors::TraceDrain> {
+        crate::monitors::TraceDrain::start(self.sbie.trace_reader().ok()?).ok()
+    }
     fn monitors(&self, plan: &MonitorPlan) -> std::result::Result<Vec<Box<dyn BehaviorMonitor>>, String> {
         watch::monitors(self, plan)
     }

@@ -611,6 +611,7 @@ mod tests {
         fs::remove_dir_all(&d).unwrap();
     }
 
+    #[cfg(unix)] // like the tests that use it
     fn chrome_spec(cat: &CanaryCatalog) -> &CanarySpec {
         cat.canaries.iter().find(|s| s.id == "chrome-ph").unwrap()
     }

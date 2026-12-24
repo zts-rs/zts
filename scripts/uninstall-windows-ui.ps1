@@ -19,23 +19,33 @@
   boxes. Remove an app and its data with `zts remove <app>` before uninstalling if you want them gone.
   It refuses while zts.exe or zts-ui.exe of the install folder is running, and says which one.
 
-  Like the installer it needs an ELEVATED PowerShell for a folder outside your user profile (the default,
-  C:\Program Files\zts, is one), and checks that first, before anything is changed. The PATH entry, the
-  shortcuts and the Explorer entry are the ones of the account that runs the script.
+  Run it from the account that installed zts. Like the installer it needs administrator rights for a folder outside your
+  user profile (the default, C:\Program Files\zts, is one) and asks for them once if it does not have them; if the
+  Windows prompt is declined, nothing is changed. The PATH entry, the shortcuts and the Explorer entry are the ones of
+  the account that starts the script.
 
   With the last install recorded on this account it also takes out the access entries the installer added for
   Performance Log Users on the two Windows trace providers (recorded in HKLM\SOFTWARE\zts\TraceAccess), and only
-  those. Windows applies that at the next restart.
+  those, and the account's membership in that group if the installer added it (HKLM\SOFTWARE\zts\GroupMembers).
+  Windows applies that at the next restart.
 
 .PARAMETER InstallDir
   Where zts was installed. Default: C:\Program Files\zts (the Program Files folder of this Windows).
+
+.PARAMETER MachineOnly
+  Only the part that needs administrator rights. The script starts itself with this after the Windows prompt, with the
+  account it is for (-AppUser, a SID) and how many other zts installs that account has (-OtherInstalls).
 #>
 [CmdletBinding()]
 param(
-    [string]$InstallDir = (Join-Path $env:ProgramFiles 'zts')
+    [string]$InstallDir = (Join-Path $env:ProgramFiles 'zts'),
+    [switch]$MachineOnly,
+    [string]$AppUser = '',
+    [int]$OtherInstalls = 0
 )
 
 $ErrorActionPreference = 'Stop'
+$self = $MyInvocation.MyCommand.Path
 
 $files = @('zts.exe', 'zts-probe.exe', 'zts-ui.exe', 'zts.ico')
 $classesKeys = @('Software\Classes\exefile\shell\RunInZts', 'Software\Classes\Directory\shell\RunInZts')
@@ -377,15 +387,11 @@ function Test-OwnFile([string]$file) {
 # Takes out the access entry the installer added on each recorded trace provider: Allow, Performance Log Users, exactly
 # TRACELOG_GUID_ENABLE (0x80). Any other entry stays, and so does everything when another zts install is recorded on
 # this account (it needs the entry). Returns what happened, as text for the summary.
-function Remove-TraceAccess {
+function Remove-TraceAccess([int]$others) {
     $record = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('SOFTWARE\zts\TraceAccess')
     if (-not $record) { return 'absent' }
     try { $guids = @($record.GetValueNames()) } finally { $record.Close() }
-    $installs = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($recordRoot)
-    if ($installs) {
-        try { $others = $installs.SubKeyCount } finally { $installs.Close() }
-        if ($others -gt 0) { return 'kept (another zts install uses it)' }
-    }
+    if ($others -gt 0) { return 'kept (another zts install uses it)' }
     if (-not (Test-Elevated)) { return 'kept (needs an elevated PowerShell)' }
     $key = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('SYSTEM\CurrentControlSet\Control\WMI\Security', $true)
     try {
@@ -409,16 +415,92 @@ function Remove-TraceAccess {
     return 'removed (Windows applies it at the next restart)'
 }
 
+# How many installs are recorded on this account, not counting the one in $dir.
+function Get-OtherInstalls([string]$dir) {
+    $installs = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($recordRoot)
+    if (-not $installs) { return 0 }
+    $mine = (Get-RecordName $dir).Substring($recordRoot.Length + 1)
+    try { return @($installs.GetSubKeyNames() | Where-Object { $_ -ine $mine }).Count } finally { $installs.Close() }
+}
+
+# Takes the account out of Performance Log Users, only if the installer put it there.
+function Remove-TraceGroupMember([string]$sid, [int]$others) {
+    $record = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('SOFTWARE\zts\GroupMembers')
+    if (-not $record) { return 'not added by zts' }
+    try { $added = (@($record.GetValueNames()) -contains $sid) } finally { $record.Close() }
+    if (-not $added) { return 'not added by zts' }
+    if ($others -gt 0) { return 'kept (another zts install uses it)' }
+    if (-not (Test-Elevated)) { return 'kept (needs an elevated PowerShell)' }
+    try {
+        Remove-LocalGroupMember -SID 'S-1-5-32-559' -Member $sid -ErrorAction Stop
+    } catch {
+        if ($_.FullyQualifiedErrorId -notlike 'MemberNotFound*') { throw }
+    }
+    $record = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('SOFTWARE\zts\GroupMembers', $true)
+    try { $record.DeleteValue($sid, $false); $empty = ($record.ValueCount -eq 0) } finally { $record.Close() }
+    if ($empty) { [Microsoft.Win32.Registry]::LocalMachine.DeleteSubKey('SOFTWARE\zts\GroupMembers', $false) }
+    return 'removed'
+}
+
+# Everything that needs administrator rights: the trace access, the group membership and the installed files.
+function Remove-Machine([int]$others) {
+    $traceState = Remove-TraceAccess $others
+    $groupState = Remove-TraceGroupMember $AppUser $others
+
+    # Only the installer's own files go: each is looked at first (not a link, not a folder, owned by the system, the
+    # administrators, TrustedInstaller or this account), and the folder is checked for links again right before.
+    $left = @()
+    $link = Get-LinkComponent $InstallDir
+    if ($link) { throw "$link became a link while the uninstaller ran; nothing in it was deleted." }
+    foreach ($name in $files) {
+        $file = Join-Path $InstallDir $name
+        if (Test-Path -LiteralPath $file) {
+            $why = Test-OwnFile $file
+            if ($why -ne '') { $left += ($name + ' (kept: ' + $why + ')'); continue }
+            try { Remove-Item -LiteralPath $file -Force } catch { $left += $name }
+        }
+    }
+    $folderState = 'absent'
+    if (Test-Path -LiteralPath $InstallDir -PathType Container) {
+        if ((Get-LinkComponent $InstallDir)) {
+            $folderState = 'kept (it is a link now)'
+        } elseif (@(Get-ChildItem -LiteralPath $InstallDir -Force).Count -eq 0) {
+            Remove-Item -LiteralPath $InstallDir -Force
+            $folderState = 'removed'
+        } else {
+            $folderState = 'kept (other files are in it)'
+        }
+    }
+
+    Write-Host "  Install folder:     $folderState"
+    Write-Host "  Trace access:       $traceState"
+    Write-Host "  Group membership:   $groupState"
+    if ($left.Count -gt 0) { throw ('could not delete: ' + ($left -join ', ')) }
+}
+
+# Runs this script again with administrator rights, in a window of its own, and waits for it.
+function Invoke-Elevated {
+    $arguments = '-NoProfile -ExecutionPolicy Bypass -File "{0}" -MachineOnly -InstallDir "{1}" -AppUser {2} -OtherInstalls {3}' -f $self, $InstallDir, $AppUser, (Get-OtherInstalls $InstallDir)
+    Write-Host 'Windows asks for permission now: removing the programs needs administrator rights.'
+    try {
+        $p = Start-Process -FilePath "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -Verb RunAs -PassThru -ArgumentList $arguments
+    } catch {
+        throw "administrator rights were not given ($($_.Exception.Message)). Nothing was changed."
+    }
+    [void]$p.Handle
+    $p.WaitForExit()
+    if ($p.ExitCode -ne 0) { throw 'the part that needs administrator rights did not finish; its window said why. Run this again after fixing it.' }
+}
+
 try {
     if ([string]::IsNullOrWhiteSpace($InstallDir) -or $InstallDir -notmatch '^[A-Za-z]:\\' -or $InstallDir -match '[\x00-\x1F"<>|*?]') {
         throw "InstallDir must be an absolute path such as C:\Program Files\zts: $InstallDir"
     }
     $InstallDir = Normalize-Dir $InstallDir
 
-    # First, before anything is changed: outside the user profile only an administrator can delete.
-    if (-not (Test-InsideProfile $InstallDir) -and -not (Test-Elevated)) {
-        throw "removing $InstallDir needs an elevated PowerShell. Close this window, open PowerShell with 'Run as administrator', and run this script again. Nothing was changed."
-    }
+    if (-not $AppUser) { $AppUser = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value }
+    $elevated = Test-Elevated
+    if ($MachineOnly -and -not $elevated) { throw 'this part needs administrator rights. Nothing was changed.' }
 
     # Nothing is deleted through a link: an install folder (or a folder above it) that is a junction or a symbolic link
     # would make this script delete in the place it points at, with an administrator's rights.
@@ -438,6 +520,15 @@ try {
     if ($running.Count -gt 0) {
         throw ('still running from ' + $InstallDir + ': ' + ($running -join ', ') + '. Close zts, or stop its apps with `zts kill <app>`, then run this again.')
     }
+
+    if ($MachineOnly) {
+        Remove-Machine $OtherInstalls
+        exit 0
+    }
+    # Asked for before anything is changed: a declined prompt leaves the install as it is. Inside the profile the files
+    # are the user's own.
+    $split = -not $elevated -and -not (Test-InsideProfile $InstallDir)
+    if ($split) { Invoke-Elevated }
 
     # What this install's record says is read, and the "the PATH value was created by an install" mark handed to the
     # other installs, BEFORE anything of this install is changed (shortcuts, Explorer entry, PATH, record). The hand-off
@@ -511,49 +602,22 @@ try {
             }
         }
         Remove-InstallRecord $InstallDir
-        $traceState = Remove-TraceAccess
     } finally {
         $lock.ReleaseMutex()
         $lock.Dispose()
     }
     Send-EnvironmentChange
 
-    # Only the installer's own files go: each is looked at first (not a link, not a folder, owned by the system, the
-    # administrators, TrustedInstaller or this account), and the folder is checked for links again right before.
-    $left = @()
-    $link = Get-LinkComponent $InstallDir
-    if ($link) { throw "$link became a link while the uninstaller ran; nothing in it was deleted." }
-    foreach ($name in $files) {
-        $file = Join-Path $InstallDir $name
-        if (Test-Path -LiteralPath $file) {
-            $why = Test-OwnFile $file
-            if ($why -ne '') { $left += ($name + ' (kept: ' + $why + ')'); continue }
-            try { Remove-Item -LiteralPath $file -Force } catch { $left += $name }
-        }
-    }
-    $folderState = 'absent'
-    if (Test-Path -LiteralPath $InstallDir -PathType Container) {
-        if ((Get-LinkComponent $InstallDir)) {
-            $folderState = 'kept (it is a link now)'
-        } elseif (@(Get-ChildItem -LiteralPath $InstallDir -Force).Count -eq 0) {
-            Remove-Item -LiteralPath $InstallDir -Force
-            $folderState = 'removed'
-        } else {
-            $folderState = 'kept (other files are in it)'
-        }
-    }
-
     Write-Host "zts uninstalled from $InstallDir"
     Write-Host "  Explorer entry:     $menuEntry"
     Write-Host "  Desktop shortcut:   $desktopState"
     Write-Host "  Start menu entry:   $menuState"
     Write-Host "  PATH entry:         $pathState"
-    Write-Host "  Install folder:     $folderState"
-    Write-Host "  Trace access:       $traceState"
+    if (-not $split) { Remove-Machine (Get-OtherInstalls $InstallDir) }
     Write-Host 'The zts store (C:\zts\<your SID>) and Sandboxie-Plus were not touched.'
-    if ($left.Count -gt 0) { throw ('could not delete: ' + ($left -join ', ')) }
     exit 0
 } catch {
     Write-Host ('uninstall failed: ' + $_.Exception.Message)
+    if ($MachineOnly -and -not [Console]::IsInputRedirected) { [void](Read-Host 'Press Enter to close this window') }
     exit 1
 }

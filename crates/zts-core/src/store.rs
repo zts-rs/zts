@@ -378,6 +378,23 @@ impl Store {
         }
     }
 
+    /// For a look at the store's layout that changes nothing (`zts doctor`): `None` while an add or a remove holds the
+    /// store, whose half-made folders are no fault. Otherwise a shared lock, so none can start before the look ends.
+    /// Unlike the other locks it creates no file: without one, nobody holds it.
+    pub fn lock_for_look(&self) -> Result<Option<StoreLock>> {
+        let Some(p) = self.lock_path() else { return Ok(Some(StoreLock { _file: None })) };
+        let f = match File::open(&p) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Some(StoreLock { _file: None })),
+            Err(e) => return Err(ZtsError::io(format!("opening {}", p.display()), e)),
+        };
+        match f.try_lock_shared() {
+            Ok(()) => Ok(Some(StoreLock { _file: Some(f) })),
+            Err(fs::TryLockError::WouldBlock) => Ok(None),
+            Err(fs::TryLockError::Error(e)) => Err(ZtsError::io("locking the zts store", e)),
+        }
+    }
+
     /// Exclusive per-title lock, taken before a launch first touches the title (its box, or on Linux its home:
     /// canaries, persistence baselines, the Wine prefix) and held until the supervisor ends, so two launches of
     /// one title can never both rewrite its settings or re-plant and re-baseline under each other. On the Linux
@@ -1868,11 +1885,20 @@ mod tests {
         store.add_mod("a", "m", &root.join("mod.zip")).unwrap();
         store.remove_app("b").unwrap();
 
-        // While an add holds the exclusive lock, a run is refused.
+        // While an add holds the exclusive lock, a run is refused and a look says why it may see half of it.
         let excl = store.lock_exclusive().unwrap();
         assert!(store.lock_for_run().is_err());
+        assert!(store.lock_for_look().unwrap().is_none());
         drop(excl);
-        assert!(store.lock_for_run().is_ok());
+        let run = store.lock_for_run().unwrap();
+        let look = store.lock_for_look().unwrap().expect("a run does not change the store's layout");
+        assert!(store.lock_exclusive().is_err());
+        drop((run, look));
+        // A look creates nothing: without a lock file nobody can be changing the store.
+        let lock_file = store.lock_path().unwrap();
+        fs::remove_file(&lock_file).unwrap();
+        assert!(store.lock_for_look().unwrap().is_some());
+        assert!(!lock_file.exists());
         fs::remove_dir_all(&root).unwrap();
     }
 

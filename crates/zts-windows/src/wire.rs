@@ -7,7 +7,7 @@
 //! Windows or Sandboxie.
 
 use std::io;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::monitors::{SysmonEvent, TraceKind, TraceRecord};
 
@@ -217,15 +217,47 @@ pub fn decode_monitor(type_: u32, pid: u32, name: String) -> TraceRecord {
 /// Nothing (more) to read.
 pub const STATUS_NO_MORE_ENTRIES: i32 = 0x8000_001A_u32 as i32;
 
+/// The driver has no state for this Windows session: no Sandboxie control program runs in it.
+const STATUS_UNSUCCESSFUL: i32 = 0xC000_0001_u32 as i32;
+const CONTROL_PROGRAM: &str = "Sandboxie keeps this log only while its control program (SandMan.exe or SbieCtrl.exe) runs";
+
 /// Turn the driver's resource monitor on through `SbieApi_MonitorControl(
-/// NewState, OldState)`. Without it every read fails with
-/// `STATUS_DEVICE_NOT_READY`. Nothing here turns it off: it is shared.
-pub fn monitor_enable(control: impl FnOnce(&mut u32, &mut u32) -> i32) -> Result<(), String> {
-    let (mut new, mut old) = (1u32, 0u32);
-    match control(&mut new, &mut old) {
-        0 => Ok(()),
-        st => Err(format!("SbieApi_MonitorControl(enable): status {:#x}", st as u32)),
+/// NewState, OldState)`, and say whether it is on. Without it every read fails
+/// with `STATUS_DEVICE_NOT_READY`. Nothing here turns it off: it is shared.
+///
+/// The call reports success also when it did nothing, which it does while no
+/// Sandboxie control program runs in this Windows session. `OldState` is the
+/// state before the call, so the second call tells what the first one did.
+pub fn monitor_enable(mut control: impl FnMut(&mut u32, &mut u32) -> i32) -> Result<bool, String> {
+    let mut on = false;
+    for _ in 0..2 {
+        let (mut new, mut old) = (1u32, 0u32);
+        match control(&mut new, &mut old) {
+            0 => on = old != 0,
+            st => return Err(format!("SbieApi_MonitorControl(enable): status {:#x}", st as u32)),
+        }
     }
+    Ok(on)
+}
+
+/// Turn the trace log on with `enable` ([`monitor_enable`]), and start a
+/// control program first if there is none. Usually the box's own first process
+/// (the launch gate's probe) has made Sandboxie start one, and it may still be
+/// on its way: then a second start does nothing, so only the log itself counts.
+pub fn turn_on_trace(mut enable: impl FnMut() -> Result<bool, String>, start_control: impl FnOnce() -> Result<(), String>, wait: Duration) -> Result<(), String> {
+    if enable()? {
+        return Ok(());
+    }
+    let started = start_control();
+    let deadline = Instant::now() + wait;
+    while !enable()? {
+        if Instant::now() >= deadline {
+            let why = started.err().map(|e| format!(" (starting one: {e})")).unwrap_or_default();
+            return Err(format!("it is off. {CONTROL_PROGRAM}, and none came up in {} s{why}. Open Sandboxie-Plus and try again", wait.as_secs()));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    Ok(())
 }
 
 /// One read through `SbieApi_MonitorGetEx(Type, Pid, Tid, Name)`: the oldest
@@ -261,6 +293,7 @@ pub fn monitor_read(call: impl FnOnce(&mut u32, &mut u32, &mut u32, &mut [u16; M
         }
         0 if type_ == 0 => Ok(None),
         0 => Ok(Some(decode_monitor(type_, pid, first_string(&name)))),
+        STATUS_UNSUCCESSFUL => Err(format!("SbieApi_MonitorGetEx: status {STATUS_UNSUCCESSFUL:#x}. {CONTROL_PROGRAM}; was it closed?")),
         st => Err(format!("SbieApi_MonitorGetEx: status {:#x}", st as u32)),
     }
 }
@@ -771,16 +804,41 @@ mod tests {
     fn enabling_the_trace_log_turns_it_on_and_never_off() {
         for was_on in [false, true] {
             let mut on = was_on;
-            monitor_enable(|new, old| {
+            let is_on = monitor_enable(|new, old| {
                 *old = u32::from(on);
                 on = *new != 0;
                 0
-            })
-            .unwrap();
-            assert!(on, "was_on={was_on}");
+            });
+            assert!(on && is_on == Ok(true), "was_on={was_on}: {is_on:?}");
         }
+        // Without a Sandboxie control program in this Windows session the driver has no log: the call "succeeds" and
+        // changes nothing.
+        assert_eq!(monitor_enable(|_, old| { *old = 0; 0 }), Ok(false));
         let e = monitor_enable(|_, _| 0xC000_0022_u32 as i32).unwrap_err();
         assert!(e.contains("SbieApi_MonitorControl(enable)") && e.contains("0xc0000022"), "{e}");
+    }
+
+    /// Found on a fresh Windows 11: with no SandMan or SbieCtrl running, every launch was refused with
+    /// "SbieApi_MonitorGetEx: status 0xc0000001".
+    #[test]
+    fn the_trace_log_gets_a_control_program_when_none_runs() {
+        let quick = Duration::from_millis(250);
+        // one runs already: none is started
+        assert_eq!(turn_on_trace(|| Ok(true), || panic!("started a second one"), quick), Ok(()));
+        // none runs: it is started, and the log comes on a little later; that its launcher complains does not matter then
+        // (the box's own first process may have started one at the same moment)
+        let looks = std::cell::Cell::new(0);
+        let after_three = || { looks.set(looks.get() + 1); Ok(looks.get() > 3) };
+        assert_eq!(turn_on_trace(after_three, || Err("exited with 1".into()), Duration::from_secs(5)), Ok(()));
+        // it never comes: refused, with what to do and why the start failed
+        let e = turn_on_trace(|| Ok(false), || Err("exited with 1".into()), quick).unwrap_err();
+        assert!(e.contains("SandMan.exe") && e.contains("SbieCtrl.exe") && e.contains("exited with 1"), "{e}");
+        assert!(turn_on_trace(|| Ok(false), || Ok(()), quick).is_err());
+        // an answer that is an error is not "off"
+        assert_eq!(turn_on_trace(|| Err("status 0xc0000022".into()), || panic!("started"), quick), Err("status 0xc0000022".into()));
+        // closed while a title runs
+        let e = monitor_read(|_, _, _, _| 0xC000_0001_u32 as i32).unwrap_err();
+        assert!(e.contains("SbieCtrl.exe"), "{e}");
     }
 
     /// `Process_Api_Enum` (1.19.1): with a count pointer it is in/out and holds the CAPACITY, pids start at element 0;

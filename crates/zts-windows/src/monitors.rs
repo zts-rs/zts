@@ -5,7 +5,7 @@
 //! are in `sys`.
 
 use std::collections::{BTreeSet, VecDeque};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -44,6 +44,16 @@ pub struct LossCounters {
 /// supervisor that is killed.
 pub fn session_name(tid: &str) -> String {
     format!("zts-{tid}")
+}
+
+/// What `zts doctor` says about a group the account needs. `active`: the group is in this sign-in's token, which is what
+/// counts. `listed`: the account is in the group itself, and Windows reads that at the next sign-in only. `fix`: who adds it.
+pub fn membership(active: bool, listed: bool, why: &str, fix: &str) -> String {
+    match (active, listed) {
+        (true, _) => "member".into(),
+        (false, true) => format!("added, but this sign-in is older: sign out and in again, or restart Windows ({why})"),
+        (false, false) => format!("not a member: {why} ({fix}; sign out and in again)"),
+    }
 }
 
 /// Why Windows did not turn a trace provider on. Error 5 is a permission: current Windows 11 admits only SYSTEM and
@@ -481,9 +491,9 @@ pub struct TraceRecord {
 }
 
 pub trait SbieTraceSource: Send {
-    /// Turn the driver's trace log on. It is off until somebody asks for it, and
-    /// a read then fails. There is no way to turn it off: other readers (another
-    /// title, SandMan) share it.
+    /// Turn the driver's trace log on, and make sure it is. It is off until
+    /// somebody asks for it, and a read then fails. There is no way to turn it
+    /// off: other readers (another title, SandMan) share it.
     fn enable(&mut self) -> Result<(), String>;
     /// `Err` = the trace log could not be read or lost entries.
     fn next_record(&mut self, timeout: Duration) -> Result<Option<TraceRecord>, String>;
@@ -616,6 +626,43 @@ impl<S: SbieTraceSource> BehaviorMonitor for SbieTraceMonitor<S> {
                 Ok(None) => {}
                 Ok(Some(rec)) => self.consider(rec, sink),
             }
+        }
+    }
+}
+
+/// Reads the trace log away on a thread of its own while it lives. The log stays on after a run and holds 2 MB; when
+/// nobody reads it, it fills up, and Sandboxie puts a window in front of the user ("SBIE1242 Monitor buffer overflow").
+/// The programs zts itself runs in the box before the title starts write more than that. None of it is the title's:
+/// [`SbieTraceMonitor`] reads past the same records in `ready`.
+pub struct TraceDrain {
+    stop: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl TraceDrain {
+    /// The log is not turned on for this. While it is off a read fails, and it is tried again: the box's first program
+    /// or another reader may turn it on.
+    pub fn start(mut source: impl SbieTraceSource + 'static) -> std::io::Result<TraceDrain> {
+        const PAUSE: Duration = Duration::from_millis(20);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopped = stop.clone();
+        let thread = std::thread::Builder::new().name("trace-drain".into()).spawn(move || {
+            while !stopped.load(Ordering::SeqCst) {
+                if source.next_record(PAUSE).is_err() {
+                    std::thread::sleep(PAUSE);
+                }
+            }
+        })?;
+        Ok(TraceDrain { stop, thread: Some(thread) })
+    }
+}
+
+impl Drop for TraceDrain {
+    /// Returns once nothing is read any more: the next record may be the title's.
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
         }
     }
 }
@@ -1854,6 +1901,44 @@ mod tests {
         Ok(Some(TraceRecord { pid: 500, kind: TraceKind::File, path: path.into(), denied: true }))
     }
 
+    /// It must not turn the log on (then there would be more to read), and an off log may be turned on by somebody else
+    /// at any moment, so a failed read does not end it.
+    #[test]
+    fn a_trace_drain_reads_until_it_is_dropped() {
+        struct Log {
+            left: Arc<AtomicUsize>,
+            reads: Arc<AtomicUsize>,
+        }
+        impl SbieTraceSource for Log {
+            fn enable(&mut self) -> Result<(), String> {
+                panic!("a drain turned the trace log on");
+            }
+            fn next_record(&mut self, _: Duration) -> Result<Option<TraceRecord>, String> {
+                if self.reads.fetch_add(1, Ordering::SeqCst) == 0 {
+                    return Err("SbieApi_MonitorGetEx: status 0xc00000a3".into());
+                }
+                match self.left.load(Ordering::SeqCst) {
+                    0 => Ok(None),
+                    n => {
+                        self.left.store(n - 1, Ordering::SeqCst);
+                        denied("\\Device\\Afd")
+                    }
+                }
+            }
+        }
+        let (left, reads) = (Arc::new(AtomicUsize::new(5000)), Arc::new(AtomicUsize::new(0)));
+        let drain = TraceDrain::start(Log { left: left.clone(), reads: reads.clone() }).unwrap();
+        let end = Instant::now() + Duration::from_secs(5);
+        while left.load(Ordering::SeqCst) > 0 && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(left.load(Ordering::SeqCst), 0);
+        drop(drain);
+        let after = reads.load(Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(30));
+        assert_eq!(reads.load(Ordering::SeqCst), after, "still reading after the drop: it would take the title's own records");
+    }
+
     #[test]
     fn trace_monitor_turns_the_log_on_before_its_first_read() {
         let mut m = SbieTraceMonitor::new(OffTrace { on: false, enable_fails: false }, BOX, Arc::new(sys()), classes());
@@ -1992,6 +2077,17 @@ mod tests {
         let stop = Arc::new(AtomicBool::new(false));
         let m = SbieTraceMonitor::new(MockTrace(Script { items: vec![Err("trace buffer overflow".into())].into(), stop: stop.clone() }), BOX, Arc::new(sys()), classes());
         assert_lost_and_killed(&run_monitor(Box::new(m), stop), "overflow");
+    }
+
+    /// The installer adds the account to the group, and Windows puts that in the token at the next sign-in. Until then
+    /// doctor said "not a member: an admin adds you once", which sent people back to a step that was already done.
+    #[test]
+    fn a_new_group_member_is_told_to_sign_in_again() {
+        assert_eq!(membership(true, true, "needed", "ask X"), "member");
+        assert_eq!(membership(true, false, "needed", "ask X"), "member");
+        let added = membership(false, true, "needed", "ask X");
+        assert!(added.contains("restart") && added.contains("sign out") && !added.contains("not a member"), "{added}");
+        assert_eq!(membership(false, false, "needed", "ask X"), "not a member: needed (ask X; sign out and in again)");
     }
 
     /// Found on a real Windows 11: the two kernel providers admit only SYSTEM and Administrators, so a member of

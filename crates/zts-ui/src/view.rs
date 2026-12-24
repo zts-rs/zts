@@ -168,10 +168,11 @@ pub fn parse_doctor(success: bool, output: &str) -> Readiness {
                 // before the group match: this check's detail names the group the installer allows
                 l if l.contains("ETW trace providers") => "Run the zts installer once more as an administrator, so Windows lets zts monitor apps from your account. Then check again.",
                 // before the ETW match: this check's detail names the ETW monitor it is needed for
-                l if l.contains("Performance Log Users") => "An administrator must add this Windows account to the Performance Log Users group. Then sign out, sign in again and check again.",
+                l if l.contains("Performance Log Users") && l.contains("this sign-in is older") => "One step left. Restart Windows (or sign out and in again), so it lets zts monitor apps from your account.",
+                l if l.contains("Performance Log Users") => "Run the zts installer from this Windows account. It adds the account to the Performance Log Users group. Then sign out, sign in again and check again.",
                 // before the backend match: a backend that cannot start because of Sandboxie says so
-                l if l.contains("Sandboxie") => "Install Sandboxie-Plus (or repair it) so its driver and service are running, then check again.",
-                l if l.contains("ETW") || l.contains("store") || l.contains("backend") => "Finish the Windows zts setup for this account, then check again.",
+                l if l.contains("Sandboxie") => "Sandboxie-Plus is missing or not running. Run the zts installer again to install it, then restart Windows and check again.",
+                l if l.contains("ETW") || l.contains("store") || l.contains("backend") => "Run the zts installer from this Windows account to finish the setup, then check again.",
                 _ => "A required protection check failed. Run zts doctor in a terminal for the setup details.",
             };
             if !issues.contains(&hint) {
@@ -368,7 +369,7 @@ mod tests {
     }
 
     /// The two Windows setup steps a user can fix are named: Sandboxie-Plus (missing, driver or service stopped, or the
-    /// backend refusing because of it) and the Performance Log Users group (an admin adds the account, then sign out and
+    /// backend refusing because of it) and the Performance Log Users group (the installer adds the account, then sign out and
     /// in). The generic "finish the setup" hint said neither.
     #[test]
     fn windows_doctor_failures_name_the_step_that_fixes_them() {
@@ -387,14 +388,19 @@ mod tests {
             let hint = one(line);
             assert!(hint.contains("Sandboxie-Plus"), "{line}: {hint}");
         }
-        let perf = one("  [FAIL] Performance Log Users                        not a member: needed for the ETW monitor (an admin adds you once; sign out and in again)");
+        let perf = one("  [FAIL] Performance Log Users                        not a member: needed for the ETW monitor (the zts installer adds you once; sign out and in again)");
         assert!(perf.contains("Performance Log Users") && perf.contains("sign out"), "{perf}");
+        // The installer has added the account; only the sign-in is missing, and no administrator is needed for that.
+        let added = one("  [FAIL] Performance Log Users                        added, but this sign-in is older: sign out and in again, or restart Windows (needed for the ETW monitor)");
+        assert!(added.contains("Restart") && added.contains("sign out") && !added.contains("administrator"), "{added}");
         // Windows refuses the trace providers to a non-administrator until the installer has allowed them once.
         let trace = one("  [FAIL] ETW trace providers                          Microsoft-Windows-Kernel-Process: Windows error 5: run install-windows-ui.ps1 once from an elevated PowerShell, it allows the Performance Log Users group to turn them on");
         assert!(trace.contains("installer") && trace.contains("administrator") && !trace.contains("sign out"), "{trace}");
         // the other Windows failures keep the general setup hint
         let store = one("  [FAIL] zts store                                    folder-mounted volume");
         assert!(!store.contains("Sandboxie") && !store.contains("Performance"), "{store}");
+        let missing = one("  [FAIL] zts store                                    unsupported: C:\\zts: C:\\zts not found (the zts installer creates it)");
+        assert!(missing.contains("installer"), "{missing}");
     }
 
     #[test]

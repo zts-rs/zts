@@ -411,6 +411,9 @@ impl SbieCtl for Sbie {
     }
 }
 
+/// How long Sandboxie's control program gets to come up when none runs.
+const CONTROL_PROGRAM_WAIT: Duration = Duration::from_secs(20);
+
 /// Reads Sandboxie's resource-monitor log (see `wire::monitor_read`).
 pub struct TraceReader {
     sbie: std::sync::Arc<Sbie>,
@@ -420,7 +423,15 @@ impl SbieTraceSource for TraceReader {
     fn enable(&mut self) -> Result<(), String> {
         let control = self.sbie.monitor_control.ok_or("SbieApi_MonitorControl is missing")?;
         // SAFETY: two valid in/out pointers.
-        wire::monitor_enable(|new, old| unsafe { control(new, old) })
+        let enable = || wire::monitor_enable(|new, old| unsafe { control(new, old) });
+        // `Start.exe run_sbie_ctrl` asks Sandboxie's service to start the control program this account uses (SandMan if
+        // it was ever opened, else SbieCtrl, hidden in the tray). It cannot touch a box, so it needs no journal entry.
+        let start = || match run_tool(&self.sbie.start_exe(), &["run_sbie_ctrl".into()], Duration::from_secs(20), &std::sync::atomic::AtomicBool::new(false), &crate::ctl::NoHelperLog) {
+            Ok(0) => Ok(()),
+            Ok(c) => Err(format!("Start.exe run_sbie_ctrl exited with {c}")),
+            Err(e) => Err(e.to_string()),
+        };
+        wire::turn_on_trace(enable, start, CONTROL_PROGRAM_WAIT)
     }
 
     fn next_record(&mut self, timeout: Duration) -> Result<Option<TraceRecord>, String> {

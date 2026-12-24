@@ -188,6 +188,7 @@ impl ProbeSetup<'_> {
     /// generator closes them (temporary siblings and top-level folders).
     pub fn pre_generation_dirs(&self) -> Vec<String> {
         let mut v = self.top_dirs();
+        v.push(self.store(&format!("apps\\{}", self.sibling_tid)));
         v.push(self.sibling_home());
         v.push(self.sibling_box_dir());
         v

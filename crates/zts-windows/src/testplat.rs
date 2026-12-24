@@ -8,7 +8,7 @@ use std::fs;
 use std::hash::{Hash, Hasher};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -20,6 +20,7 @@ use zts_core::Result;
 
 use crate::ctl::{JobCtl, MockJob, MockProc, MockSystem, ProcessCtl, SbieCtl};
 use crate::host::{Entry, FileId, FileIdentity, FileProbe, HostFs, HostInfo, SecurityInfo, Volume, VolumeKind};
+use crate::monitors::{SbieTraceSource, TraceDrain, TraceRecord};
 use crate::pipe::PipeRequest;
 use crate::platform::{ControlRequest, ControlServer, JobLimits, LaunchSpec, MonitorPlan, Platform, ProcId, ReportServer, Watchdog};
 use crate::probe::AliasSource;
@@ -210,6 +211,10 @@ pub struct TestState {
     pub trace_sessions: std::collections::BTreeSet<String>,
     /// `trace_sessions` as it was when the monitors were last made.
     pub trace_sessions_at_monitor_start: std::collections::BTreeSet<String>,
+    /// The trace log is being read away at this moment (what `drain_trace_log` returned is alive).
+    pub trace_drains: Arc<AtomicUsize>,
+    /// `(step, the trace log was being read away during it)` for the registry import, the probe and the monitors.
+    pub drained_at: Vec<(&'static str, bool)>,
     /// Windows paths whose `stat` fails with access denied.
     pub stat_denied: Vec<String>,
     /// The probe leaves a process running in the box.
@@ -713,8 +718,16 @@ impl Platform for TestPlatform {
         }
         Ok(())
     }
+    fn drain_trace_log(&self) -> Option<TraceDrain> {
+        TraceDrain::start(QuietTrace::counted_in(self.with(|s| s.trace_drains.clone()))).ok()
+    }
     fn import_box_registry(&self, box_name: &str, _: &dyn JobCtl, reg_file: &str) -> io::Result<()> {
+        self.note_drain("registry import");
         let text = fs::read_to_string(self.local(reg_file))?;
+        // The first program in a box makes its folder and its registry hive.
+        let box_root = self.local(&winpath::join(&winpath::join("C:\\Sandbox", USER), box_name));
+        fs::create_dir_all(&box_root)?;
+        fs::write(box_root.join("RegHive"), &text)?;
         self.with(|s| s.reg_imports.push((box_name.into(), text)));
         if self.with(|s| s.reg_import_leaves_process) {
             self.sys.spawn(7700, Some(box_name), 1);
@@ -782,6 +795,7 @@ impl Platform for TestPlatform {
         Ok(Arc::new(MockReport(path)))
     }
     fn run_probe(&self, box_name: &str, _: &dyn JobCtl, plan_file: &str, plan_sha: &str, nonce: &str, report: &dyn ReportServer) -> io::Result<Vec<u8>> {
+        self.note_drain("probe");
         // The box can open the report pipe only if its settings hold exactly that grant.
         let grant = crate::boxcfg::report_pipe_grant(report.pipe_path()).map_err(io::Error::other)?;
         let granted = self.sys.with(|s| s.written.as_ref().is_some_and(|w| w.values("OpenPipePath").any(|v| v == grant)));
@@ -985,6 +999,7 @@ impl Platform for TestPlatform {
         Ok(())
     }
     fn monitors(&self, plan: &MonitorPlan) -> std::result::Result<Vec<Box<dyn BehaviorMonitor>>, String> {
+        self.note_drain("monitors");
         self.with(|s| {
             s.monitor_decoys = plan.decoys.clone();
             s.monitor_exec_allow = plan.exec_allow.clone();
@@ -1013,7 +1028,37 @@ impl Platform for TestPlatform {
     }
 }
 
+/// An empty trace log that counts itself while somebody reads it.
+struct QuietTrace(Arc<AtomicUsize>);
+impl QuietTrace {
+    fn counted_in(n: Arc<AtomicUsize>) -> Self {
+        n.fetch_add(1, Ordering::SeqCst);
+        QuietTrace(n)
+    }
+}
+impl Drop for QuietTrace {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+impl SbieTraceSource for QuietTrace {
+    fn enable(&mut self) -> std::result::Result<(), String> {
+        Ok(())
+    }
+    fn next_record(&mut self, _: Duration) -> std::result::Result<Option<TraceRecord>, String> {
+        std::thread::sleep(Duration::from_millis(1));
+        Ok(None)
+    }
+}
+
 impl TestPlatform {
+    fn note_drain(&self, step: &'static str) {
+        self.with(|s| {
+            let on = s.trace_drains.load(Ordering::SeqCst) > 0;
+            s.drained_at.push((step, on));
+        });
+    }
+
     /// Every Windows path under the fake drive (for "nothing left behind" checks).
     pub fn all_files(&self) -> Vec<String> {
         fn walk(dir: &Path, out: &mut Vec<PathBuf>) {

@@ -370,7 +370,7 @@ pub fn check_store_root(host: &HostInfo, fs: &dyn HostFs, store_root: &str) -> R
         levels.push((cur.clone(), name.clone()));
         cur = winpath::join(&cur, name);
         let e = fs.stat(&cur).map_err(|e| {
-            refuse(format!("{cur}: {e} (the store root is created by the one-time admin setup)"))
+            refuse(format!("{cur}: {e} (the zts installer creates it)"))
         })?;
         if e.reparse {
             return Err(refuse(format!("{cur} is a reparse point (junction, symlink or mount point); the store chain must be real folders")));

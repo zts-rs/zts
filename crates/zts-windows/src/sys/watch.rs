@@ -14,7 +14,8 @@ use std::ptr::{null, null_mut};
 use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_NO_MORE_ITEMS, ERROR_SHARING_VIOLATION};
-use windows_sys::Win32::Security::{CheckTokenMembership, CreateWellKnownSid, WinBuiltinEventLogReadersGroup, WinBuiltinPerfLoggingUsersSid, WELL_KNOWN_SID_TYPE};
+use windows_sys::Win32::NetworkManagement::NetManagement::{NetApiBufferFree, NetLocalGroupGetMembers, LOCALGROUP_MEMBERS_INFO_0, MAX_PREFERRED_LENGTH};
+use windows_sys::Win32::Security::{CheckTokenMembership, CreateWellKnownSid, LookupAccountSidW, WinBuiltinEventLogReadersGroup, WinBuiltinPerfLoggingUsersSid, WELL_KNOWN_SID_TYPE};
 use windows_sys::Win32::System::Registry::{RegCloseKey, RegEnumValueW, RegLoadAppKeyW, RegOpenKeyExW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, HKEY_USERS, KEY_READ, REG_EXPAND_SZ, REG_SZ};
 
 use super::{from_wide, wide, win_error, WinPlatform};
@@ -195,13 +196,18 @@ pub fn monitors(plat: &WinPlatform, plan: &MonitorPlan) -> Result<Vec<Box<dyn Be
     Ok(v)
 }
 
-fn member_of(kind: WELL_KNOWN_SID_TYPE) -> io::Result<bool> {
+fn well_known_sid(kind: WELL_KNOWN_SID_TYPE) -> io::Result<[u8; 68]> {
     let mut sid = [0u8; 68]; // SECURITY_MAX_SID_SIZE
     let mut len = sid.len() as u32;
     // SAFETY: buffer of SECURITY_MAX_SID_SIZE bytes.
     if unsafe { CreateWellKnownSid(kind, null_mut(), sid.as_mut_ptr() as *mut c_void, &mut len) } == 0 {
         return Err(super::last_error("CreateWellKnownSid"));
     }
+    Ok(sid)
+}
+
+fn member_of(kind: WELL_KNOWN_SID_TYPE) -> io::Result<bool> {
+    let mut sid = well_known_sid(kind)?;
     let mut is = 0;
     // SAFETY: null token = this thread's effective token.
     if unsafe { CheckTokenMembership(null_mut(), sid.as_mut_ptr() as *mut c_void, &mut is) } == 0 {
@@ -210,22 +216,48 @@ fn member_of(kind: WELL_KNOWN_SID_TYPE) -> io::Result<bool> {
     Ok(is != 0)
 }
 
+/// Whether this user is listed in the local group itself (directly), whatever the token of this sign-in says.
+fn listed_in(kind: WELL_KNOWN_SID_TYPE) -> io::Result<bool> {
+    let mut sid = well_known_sid(kind)?;
+    // The group is found by its name, which depends on the language of Windows.
+    let (mut name, mut domain) = ([0u16; 257], [0u16; 257]);
+    let (mut nlen, mut dlen, mut usage) = (name.len() as u32, domain.len() as u32, 0);
+    // SAFETY: valid SID and buffers.
+    if unsafe { LookupAccountSidW(null(), sid.as_mut_ptr() as *mut c_void, name.as_mut_ptr(), &mut nlen, domain.as_mut_ptr(), &mut dlen, &mut usage) } == 0 {
+        return Err(super::last_error("LookupAccountSidW"));
+    }
+    let me = super::hostinfo::user_sid()?;
+    let mut buf: *mut u8 = null_mut();
+    let (mut read, mut total) = (0u32, 0u32);
+    // SAFETY: NUL-terminated name, valid out-pointers; MAX_PREFERRED_LENGTH asks for the whole list in one call.
+    let r = unsafe { NetLocalGroupGetMembers(null(), name.as_ptr(), 0, &mut buf, MAX_PREFERRED_LENGTH, &mut read, &mut total, null_mut()) };
+    if r != 0 {
+        return Err(win_error("NetLocalGroupGetMembers", r));
+    }
+    // SAFETY: the call returned `read` entries (none with a null buffer).
+    let members = if buf.is_null() { &[][..] } else { unsafe { std::slice::from_raw_parts(buf as *const LOCALGROUP_MEMBERS_INFO_0, read as usize) } };
+    let listed = members.iter().any(|m| super::fsx::sid_string(m.lgrmi0_sid).is_ok_and(|s| s == me));
+    // SAFETY: the buffer the call allocated, freed once and not used after.
+    unsafe { NetApiBufferFree(buf as *const c_void) };
+    Ok(listed)
+}
+
 pub fn diagnostics() -> Vec<Diagnostic> {
     let mut v = Vec::new();
-    let group = |kind, check: &str, required: bool, why: &str| {
+    let group = |kind, check: &str, required: bool, why: &str, fix: &str| {
         let r = member_of(kind);
         Diagnostic {
             check: check.into(),
             ok: matches!(r, Ok(true)),
             required,
             detail: match r {
-                Ok(true) => "member".into(),
-                Ok(false) => format!("not a member: {why} (an admin adds you once; sign out and in again)"),
+                // A list that cannot be read only costs the better hint.
+                Ok(active) => crate::monitors::membership(active, !active && listed_in(kind).unwrap_or(false), why, fix),
                 Err(e) => e.to_string(),
             },
         }
     };
-    v.push(group(WinBuiltinPerfLoggingUsersSid, "Performance Log Users", true, "needed for the ETW monitor"));
+    v.push(group(WinBuiltinPerfLoggingUsersSid, "Performance Log Users", true, "needed for the ETW monitor", "the zts installer adds you once"));
     let providers = super::trace::check_providers();
     v.push(Diagnostic {
         check: "ETW trace providers".into(),
@@ -233,7 +265,7 @@ pub fn diagnostics() -> Vec<Diagnostic> {
         required: true,
         detail: providers.err().unwrap_or_else(|| "Kernel-Process and Kernel-File can be turned on from this account".into()),
     });
-    v.push(group(WinBuiltinEventLogReadersGroup, "Event Log Readers", false, "needed only for Sysmon"));
+    v.push(group(WinBuiltinEventLogReadersGroup, "Event Log Readers", false, "needed only for Sysmon", "an administrator can add you"));
     let sysmon = ["Sysmon64", "Sysmon"].iter().find_map(|s| super::sbie::service_running(s).ok().map(|r| (s, r)));
     v.push(Diagnostic {
         check: "Sysmon".into(),

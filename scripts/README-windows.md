@@ -1,67 +1,64 @@
 # zts for Windows
 
-The Windows bundle contains `zts.exe`, `zts-probe.exe`, `zts-ui.exe`, `zts.ico`,
-the two PowerShell scripts and `SHA256SUMS.txt`. The executables are unsigned.
-Check the hashes against the release checksums before running the installer.
-
-## Before you install
-
-Use an NTFS system drive, WebView2 and Sandboxie-Plus. The tested combination
-is Windows 11 with Sandboxie-Plus 1.19.1.
-
-Run `whoami /user` in a regular terminal and note the SID of the account
-that will run apps. From an elevated PowerShell window, add that account
-to **Performance Log Users** for ETW access. Sign out and back in after the
-group change. **Event Log Readers** is also needed if you use Sysmon.
-
-Create the store **once** on the system drive. Use the SID of the app user,
-which may differ from the administrator's SID. For an existing store, check
-its permissions with `zts doctor` instead of recreating it.
-
-```powershell
-$sid = [System.Security.Principal.SecurityIdentifier]::new((Read-Host 'App user SID')).Value
-$store = Join-Path "$env:SystemDrive\zts" $sid
-New-Item -ItemType Directory -Path $store -ErrorAction Stop
-icacls $store /inheritance:r /grant:r "*${sid}:(OI)(CI)F" "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F"
-if ($LASTEXITCODE -ne 0) { throw 'Could not protect the store' }
-icacls $store /setowner "*$sid"
-if ($LASTEXITCODE -ne 0) { throw 'Could not set the store owner' }
-```
-
-The root grants access only to the app user, SYSTEM and Administrators.
-zts applies a narrower access list to private state.
+You need 64-bit Windows 11 on an NTFS system drive, and administrator rights once.
 
 ## Install
 
-From an elevated PowerShell window in the unpacked release directory, run
+Start from the account that will use zts. In Terminal or PowerShell, run
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\install-windows-ui.ps1
+powershell -ExecutionPolicy Bypass -c "irm https://zts-rs.github.io/zts/install.ps1 | iex"
 ```
 
-The installer also lets **Performance Log Users** turn on the two Windows trace
-providers zts monitors apps with. Windows 11 reserves them for administrators,
-and zts runs without administrator rights. Members of that group can then see
-which programs start and which files are opened on this PC. The uninstaller
-removes the entry again; Windows applies that at the next restart.
+Or download `zts-v…-windows-x86_64.zip` from the
+[latest release](https://github.com/zts-rs/zts/releases/latest), right-click it,
+choose **Extract All**, and open `Install-zts.cmd` in the new folder.
 
-For a [source build](https://github.com/zts-rs/zts#building-from-source),
-run this from the repository root instead.
+Approve the Windows prompt. When the installer asks for it, restart Windows (or sign
+out and in again). Then open **zts** from the desktop. In a terminal, `zts doctor`
+should end with `doctor: ready`.
+
+The programs are not signed yet. If Windows warns about `Install-zts.cmd`, choose **Run**,
+or **More info** and then **Run anyway**. Smart App Control, which some new PCs have on,
+blocks every unsigned program and has no such button; the installer says so and stops.
+
+## What the installer changes
+
+| | |
+| --- | --- |
+| Programs | `zts.exe`, `zts-probe.exe`, `zts-ui.exe` and `zts.ico` in `C:\Program Files\zts`, after checking them against `SHA256SUMS.txt` |
+| Sandboxie-Plus | Version 1.19.2 from its GitHub release, run only if its SHA-256 matches the one in the script. One you already have stays as it is |
+| Group | Your account joins **Performance Log Users**. Windows applies that at the next sign-in, which is why it asks for a restart |
+| Trace access | That group may turn on the two Windows trace providers zts monitors apps with |
+| Store | `C:\zts\<your SID>`, open only to you, SYSTEM and Administrators |
+| Your account | A PATH entry, a desktop and a Start menu shortcut, and **Run in zts** in Explorer. Sandboxie's one-time "Software Compatibility" question is turned off |
+
+Windows 11 reserves the trace providers for administrators, and zts runs without
+administrator rights. Members of Performance Log Users can then see which programs start
+and which files are opened on this PC.
+
+While an app runs, you see Sandboxie's icon next to the clock. Its trace log, which zts
+reads, works only while that program runs. If you close it, zts stops the app.
+
+The installer refuses writable or redirected installation paths that could let another
+user replace the programs. It keeps an existing store with everything in it, and refuses
+one that another account made. Run it again at any time to update zts or repair the setup.
+Close zts first.
+
+If a different administrator approves the prompt, zts is still set up for the account that
+started the installer. For **Event Log Readers**, which only the optional Sysmon support
+needs, add the account yourself.
+
+`install-windows-ui.ps1` does the work and takes options: `-InstallDir` for another
+folder, and `-SkipSetup` to leave out Sandboxie-Plus, the group and the store. For a
+[source build](https://github.com/zts-rs/zts#windows-build), run it from the repository root:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\scripts\install-windows-ui.ps1 -SourceDir "$PWD\target\release"
 ```
 
-The installer copies the binaries and icon to `C:\Program Files\zts`.
-Keep the probe next to `zts.exe`. The probe must run inside the box before
-each launch, and the box cannot access your user profile. The installer
-refuses writable or redirected installation paths that could let another
-user replace the executable.
-
-The PATH entry, shortcuts and Explorer verbs belong to the account that
-runs the installer. If you elevate as a different administrator, use
-`C:\Program Files\zts\zts.exe` and `zts-ui.exe` directly from your usual
-account. Run `zts doctor` without elevation before importing an app.
+Keep the probe next to `zts.exe`. It runs inside the box before each launch, and the box
+cannot see your user profile, so an install folder in there does not work.
 
 ## Run in zts
 
@@ -84,16 +81,16 @@ the browser files in the box are decoys.
 
 ## Remove
 
-Close zts and its desktop launcher. From an elevated PowerShell window
-in the release directory, run
+Close zts and its desktop launcher. In PowerShell, in the extracted release folder, run
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\uninstall-windows-ui.ps1
 ```
 
 If you chose a custom `-InstallDir`, pass the same value to the uninstaller.
-It removes the installed files and its own shortcuts, Explorer verbs and
-PATH entry. It leaves the store, Sandboxie-Plus and box contents alone.
+It removes the installed files, its own shortcuts, Explorer verbs and PATH entry, the
+trace access, and the group membership if the installer added it. It leaves the store,
+Sandboxie-Plus and box contents alone.
 
 To remove one app, stop it with `zts kill <app>` if needed, then run
 `zts remove <app> --yes`. This removes the imported app and its Sandboxie

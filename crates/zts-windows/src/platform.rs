@@ -222,6 +222,8 @@ pub trait Platform: Send + Sync {
     /// a live supervisor's monitor reads its session.
     fn stop_trace_session(&self, tid: &str) -> io::Result<()>;
 
+    /// Read Sandboxie's trace log away until the result is dropped; `None` = this Sandboxie has no log to read.
+    fn drain_trace_log(&self) -> Option<crate::monitors::TraceDrain>;
     /// The required monitors (and Sysmon if asked for); `Err` = one could not start.
     fn monitors(&self, plan: &MonitorPlan) -> std::result::Result<Vec<Box<dyn BehaviorMonitor>>, String>;
     fn serve_control(&self, pipe: &str, tx: Sender<ControlRequest>) -> io::Result<Box<dyn ControlServer>>;
