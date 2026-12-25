@@ -3,7 +3,8 @@
 use serde::{Deserialize, Serialize};
 
 use crate::monitor::{AddressFamily, BehaviorEvent, SOCK_DGRAM, SOCK_STREAM, SOCK_TYPE_MASK};
-use crate::profile::PolicySection;
+use crate::profile::{PolicySection, Profile};
+use crate::programs;
 
 /// Ordered: `Log < Freeze < Kill`, so the strongest action wins with `max`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -138,6 +139,21 @@ macro_rules! say_err {
     };
 }
 
+/// Text on stdout, as it is. What cannot be written (`zts list | head`) is nobody's loss.
+pub fn say_stdout(text: &str) {
+    use std::io::Write;
+    let mut out = std::io::stdout();
+    let _ = out.write_all(text.as_bytes()).and_then(|()| out.flush());
+}
+
+/// `println!` that never panics.
+#[macro_export]
+macro_rules! say {
+    ($($arg:tt)*) => {
+        $crate::policy::say_stdout(&(format!($($arg)*) + "\n"))
+    };
+}
+
 /// What a session did, for the one summary line of a silent run: critical decisions, blocked attempts that
 /// were only logged (network attempts, anything the sandbox itself denied), and other logged events.
 /// The exit row and the always-quiet local sockets / allowlisted execs are no event of the session.
@@ -173,6 +189,81 @@ impl Tally {
     }
 }
 
+/// How many different quiet events (rule and target) of one run are told apart. The ones after that count as one per rule.
+const DIFFERENT_EVENTS: usize = 256;
+
+/// The quiet events of one run that were already written. A game that has no network may try its server hundreds of
+/// times a second for hours; written out, each try is a locked and synced line of some 600 bytes. So the same event is
+/// written the first three times and then the 10th, 100th, 1000th ... time, and the exit record says how many were only
+/// counted. Anything critical, and anything that made zts act, is written every time.
+#[derive(Debug, Default)]
+pub struct Repeats {
+    seen: std::collections::HashMap<String, u64>,
+    only_counted: u64,
+}
+
+impl Repeats {
+    /// What the record of this event says was done, or `None` if the event is only counted.
+    pub fn applied(&mut self, event: &BehaviorEvent, d: &Decision, applied: &str) -> Option<String> {
+        if let BehaviorEvent::SandboxExited { .. } = event {
+            return Some(match self.only_counted {
+                0 => applied.to_string(),
+                n => format!("{applied}; {n} repeated events of this run were counted, not written"),
+            });
+        }
+        if d.is_critical() {
+            return Some(applied.to_string());
+        }
+        let target = match event {
+            BehaviorEvent::Exec { path, .. } | BehaviorEvent::CanaryAccess { path, .. } | BehaviorEvent::PersistenceWrite { path, .. } => path.clone(),
+            BehaviorEvent::Socket { family, sock_type, .. } => format!("{family:?} {sock_type}"),
+            BehaviorEvent::Connect { family, addr, .. } => format!("{family:?} {}", addr.as_deref().unwrap_or("")),
+            BehaviorEvent::MonitorLost { monitor, .. } => monitor.clone(),
+            BehaviorEvent::LockdownGap { detail } => detail.clone(),
+            BehaviorEvent::IoUring { .. } | BehaviorEvent::SandboxExited { .. } => String::new(),
+        };
+        let mut key = format!("{}\n{target}", d.rule);
+        if self.seen.len() >= DIFFERENT_EVENTS && !self.seen.contains_key(&key) {
+            key = d.rule.clone();
+        }
+        let n = self.seen.entry(key).or_default();
+        *n += 1;
+        match *n {
+            1..=3 => Some(applied.to_string()),
+            n if 10u64.pow(n.ilog10()) == n => Some(format!("{applied}; number {n} of the same event in this run, most of them only counted")),
+            _ => {
+                self.only_counted += 1;
+                None
+            }
+        }
+    }
+}
+
+/// Whether a new start-up entry is the one that the setup of a runtime (Visual C++, .NET: every installer made with WiX's
+/// bundles) writes while it works, to go on if the PC is restarted: a `RunOnce` value that is named like the folder of
+/// the cached installer it starts. Games bring such setups along and start them themselves. `entry` is what the monitors
+/// report: `machine\RunOnce: {id} = "C:\ProgramData\Package Cache\{id}\setup.exe" /burn.runonce`, or a line of Wine's
+/// registry file with its quoting.
+fn resumes_a_setup(entry: &str) -> bool {
+    let Some((key, value)) = entry.split_once(": ") else { return false };
+    let value = match value.strip_prefix('"').and_then(|v| v.strip_suffix('"')).and_then(|v| v.split_once("\"=\"")) {
+        Some((name, command)) => format!("{name} = {}", command.replace("\\\"", "\"").replace("\\\\", "\\")),
+        None => value.to_string(),
+    };
+    let Some((name, command)) = value.split_once(" = ") else { return false };
+    let is_id = name.len() == 38 && name.starts_with('{') && name.ends_with('}') && name[1..37].bytes().all(|b| b.is_ascii_hexdigit() || b == b'-');
+    let Some(file) = command.strip_prefix('"').and_then(|c| c.strip_suffix("\" /burn.runonce")) else { return false };
+    let parts: Vec<&str> = file.split('\\').collect();
+    let [.., cache, folder, exe] = parts.as_slice() else { return false };
+    key.to_ascii_lowercase().ends_with("\\runonce")
+        && is_id
+        && cache.eq_ignore_ascii_case("Package Cache")
+        && folder.eq_ignore_ascii_case(name)
+        && exe.to_ascii_lowercase().ends_with(".exe")
+        && !file.contains(['"', '/'])
+        && !parts.contains(&"..")
+}
+
 #[derive(Debug, Clone)]
 pub struct PolicyEngine {
     cfg: PolicySection,
@@ -184,18 +275,33 @@ pub struct PolicyEngine {
     /// `true` when the backend can answer a syscall with EPERM (Linux seccomp
     /// user-notify). `false` on Windows: every reaction is after the fact.
     can_gate_syscalls: bool,
+    /// Whether the run was started to install something (see [`PolicyEngine::started_file`]).
+    installs: bool,
 }
 
 impl PolicyEngine {
     /// `cfg` is read as the profile means it: with `silent` on, through [`PolicySection::effective`].
     pub fn new(cfg: PolicySection) -> Self {
-        PolicyEngine { cfg: cfg.effective(), profile: cfg, implicit_exec_allow: Vec::new(), can_gate_syscalls: true }
+        PolicyEngine { cfg: cfg.effective(), profile: cfg, implicit_exec_allow: Vec::new(), can_gate_syscalls: true, installs: false }
     }
 
     /// `false` makes `deny_syscall` false on every rule (io_uring included) and
     /// marks every decision `after_the_fact`.
     pub fn with_syscall_gating(mut self, can_gate_syscalls: bool) -> Self {
         self.can_gate_syscalls = can_gate_syscalls;
+        self
+    }
+
+    /// The engine of a run of `profile`.
+    pub fn for_run(profile: &Profile) -> Self {
+        Self::new(profile.policy.clone()).started_file(profile.app.program.as_deref().unwrap_or(&profile.app.executable))
+    }
+
+    /// The file a run starts, by its path or name. An installer adds start-up entries as part of its work, and freezing
+    /// it there leaves half a game behind; the entry itself does nothing outside the box. So a freeze over one becomes a
+    /// warning while an installer runs. (A `kill` that the profile sets stays.)
+    fn started_file(mut self, file: &str) -> Self {
+        self.installs = programs::sets_something_up(file.rsplit(['/', '\\']).next().unwrap_or(file));
         self
     }
 
@@ -272,6 +378,13 @@ impl PolicyEngine {
                     )
                 }
             }
+            BehaviorEvent::IoUring { browser_engine: true, .. } => Decision {
+                action: Action::Log,
+                rule: "io_uring.browser_engine".into(),
+                severity: Severity::Warning,
+                deny_syscall: true,
+                enforcement: None,
+            },
             BehaviorEvent::IoUring { .. } => Decision {
                 action: self.cfg.on_io_uring,
                 rule: "io_uring".into(),
@@ -281,8 +394,10 @@ impl PolicyEngine {
                 enforcement: None,
             },
             BehaviorEvent::CanaryAccess { .. } => d(self.cfg.on_canary, "canary", Severity::Critical),
-            BehaviorEvent::PersistenceWrite { .. } => {
-                d(self.cfg.on_persistence, "persistence", Severity::Warning.max(sev(self.cfg.on_persistence)))
+            BehaviorEvent::PersistenceWrite { path, .. } => {
+                let severity = Severity::Warning.max(sev(self.cfg.on_persistence));
+                let expected = self.cfg.on_persistence == Action::Freeze && (self.installs || resumes_a_setup(path));
+                d(if expected { Action::Log } else { self.cfg.on_persistence }, "persistence", severity)
             }
             BehaviorEvent::MonitorLost { .. } => {
                 // Fail-closed even if a profile somehow carried `log` here.
@@ -325,7 +440,7 @@ mod tests {
         assert_eq!(exec.action, Action::Log);
         assert!(!exec.deny_syscall);
 
-        let uring = e.decide(&BehaviorEvent::IoUring { pid: 1 });
+        let uring = e.decide(&BehaviorEvent::IoUring { pid: 1, browser_engine: false });
         assert_eq!(uring.action, Action::Kill);
         assert!(uring.deny_syscall);
 
@@ -378,7 +493,7 @@ mod tests {
 
     #[test]
     fn linux_decisions_have_no_enforcement_field() {
-        let d = engine().decide(&BehaviorEvent::IoUring { pid: 1 });
+        let d = engine().decide(&BehaviorEvent::IoUring { pid: 1, browser_engine: false });
         assert_eq!(d.enforcement, None);
         let j = serde_json::to_string(&d).unwrap();
         assert_eq!(j, r#"{"action":"kill","rule":"io_uring","severity":"critical","deny_syscall":true}"#);
@@ -389,7 +504,7 @@ mod tests {
         let cfg = PolicySection { on_exec: Action::Kill, ..PolicySection::default() };
         let e = PolicyEngine::new(cfg).with_syscall_gating(false);
         for ev in [
-            BehaviorEvent::IoUring { pid: 1 },
+            BehaviorEvent::IoUring { pid: 1, browser_engine: false },
             BehaviorEvent::Exec { pid: 1, path: "C:\\x.exe".into() },
             BehaviorEvent::Socket { pid: 1, family: AddressFamily::Inet, sock_type: SOCK_RAW },
             BehaviorEvent::CanaryAccess { path: "x".into(), canary: "c".into(), access: "open".into() },
@@ -399,7 +514,7 @@ mod tests {
             assert_eq!(d.enforcement, Some(Enforcement::AfterTheFact), "{ev:?}");
             assert!(d.action >= Action::Freeze, "{ev:?}");
         }
-        let d = e.decide(&BehaviorEvent::IoUring { pid: 1 }).prevented();
+        let d = e.decide(&BehaviorEvent::IoUring { pid: 1, browser_engine: false }).prevented();
         assert_eq!(d.enforcement, Some(Enforcement::Prevented));
         assert!(serde_json::to_string(&d).unwrap().contains(r#""enforcement":"prevented""#));
     }
@@ -433,7 +548,7 @@ mod tests {
         vec![
             BehaviorEvent::CanaryAccess { path: "x".into(), canary: "ssh".into(), access: "open".into() },
             BehaviorEvent::MonitorLost { monitor: "seccomp".into(), reason: "x".into() },
-            BehaviorEvent::IoUring { pid: 1 },
+            BehaviorEvent::IoUring { pid: 1, browser_engine: false },
             BehaviorEvent::Socket { pid: 1, family: AddressFamily::Inet, sock_type: SOCK_RAW },
         ]
     }
@@ -508,7 +623,7 @@ mod tests {
                 assert_eq!(d.severity, Severity::Critical, "{ev:?}");
                 assert!(d.is_critical(), "{ev:?}");
             }
-            assert!(e.decide(&BehaviorEvent::IoUring { pid: 1 }).deny_syscall);
+            assert!(e.decide(&BehaviorEvent::IoUring { pid: 1, browser_engine: false }).deny_syscall);
         }
     }
 
@@ -549,6 +664,58 @@ mod tests {
         assert!(p.is_critical(), "a freeze is always something the user must hear about");
         let g = e.decide(&BehaviorEvent::LockdownGap { detail: "volume".into() });
         assert_eq!(g.action, Action::Freeze);
+    }
+
+    /// What Microsoft's Visual C++ setup (and every other installer made with WiX) writes so that it could go on after a
+    /// restart of the PC, as the Windows backend reports it.
+    const BUNDLE_ENTRY: &str = r#"machine-wow64\RunOnce: {0b5169e3-39da-4313-808e-1f9c0407f3bf} = "C:\ProgramData\Package Cache\{0b5169e3-39da-4313-808e-1f9c0407f3bf}\VC_redist.x86.exe" /burn.runonce"#;
+
+    fn entry(path: &str) -> BehaviorEvent {
+        BehaviorEvent::PersistenceWrite { path: path.into(), location: "box-run-key".into() }
+    }
+
+    #[test]
+    fn an_installer_that_adds_a_start_up_entry_is_not_stopped_half_way() {
+        for file in ["setup.exe", r"C:\Users\u\Desktop\Setup_Some_Game_1.6.exe", "installer/Game.msi", "game-installer.run", r"D:\_CommonRedist\vcredist\2022\VC_redist.x64.exe", "dotnet-runtime-8.0-win-x64.exe"] {
+            let e = PolicyEngine::new(PolicySection::default()).started_file(file);
+            let d = e.decide(&entry("machine\\Run: Launcher = C:\\Game\\launcher.exe"));
+            assert_eq!((d.action, d.severity), (Action::Log, Severity::Warning), "{file}");
+            assert!(alert_visible(false, &d), "it is still told: {file}");
+        }
+        for file in ["Game.exe", r"C:\GOG Games\Some Game\game.exe", "game.x86_64"] {
+            let e = PolicyEngine::new(PolicySection::default()).started_file(file);
+            assert_eq!(e.decide(&entry("machine\\Run: Launcher = C:\\Game\\launcher.exe")).action, Action::Freeze, "{file}");
+        }
+    }
+
+    #[test]
+    fn a_profile_that_kills_on_a_start_up_entry_does_so_for_an_installer_too() {
+        let cfg = PolicySection { on_persistence: Action::Kill, ..PolicySection::default() };
+        let e = PolicyEngine::new(cfg).started_file("setup.exe");
+        assert_eq!(e.decide(&entry("machine\\Run: x = y")).action, Action::Kill);
+        assert_eq!(e.decide(&entry(BUNDLE_ENTRY)).action, Action::Kill);
+    }
+
+    #[test]
+    fn a_runtime_that_a_game_sets_up_itself_may_ask_to_go_on_after_a_restart() {
+        let e = PolicyEngine::new(PolicySection::default()).started_file("Game.exe");
+        let d = e.decide(&entry(BUNDLE_ENTRY));
+        assert_eq!((d.action, d.severity), (Action::Log, Severity::Warning));
+        // The same entry as a line of Wine's registry file.
+        let wine = "[Software\\\\Microsoft\\\\Windows\\\\CurrentVersion\\\\RunOnce] 1700000000\n\"{0b5169e3-39da-4313-808e-1f9c0407f3bf}\"=\"\\\"C:\\\\ProgramData\\\\Package Cache\\\\{0b5169e3-39da-4313-808e-1f9c0407f3bf}\\\\VC_redist.x86.exe\\\" /burn.runonce\"\n";
+        let wine = crate::canary::registry_run_entries(wine);
+        assert_eq!(e.decide(&entry(&wine[0])).action, Action::Log, "{wine:?}");
+        // Only exactly that: the value is named like the folder of the cached installer it starts.
+        for other in [
+            r#"machine\RunOnce: {0b5169e3-39da-4313-808e-1f9c0407f3bf} = "C:\ProgramData\Package Cache\{11111111-39da-4313-808e-1f9c0407f3bf}\VC_redist.x86.exe" /burn.runonce"#,
+            r#"machine\RunOnce: updater = "C:\ProgramData\Package Cache\{0b5169e3-39da-4313-808e-1f9c0407f3bf}\VC_redist.x86.exe" /burn.runonce"#,
+            r#"machine\RunOnce: {0b5169e3-39da-4313-808e-1f9c0407f3bf} = "C:\Users\u\AppData\{0b5169e3-39da-4313-808e-1f9c0407f3bf}\VC_redist.x86.exe" /burn.runonce"#,
+            r#"machine\RunOnce: {0b5169e3-39da-4313-808e-1f9c0407f3bf} = "C:\ProgramData\Package Cache\{0b5169e3-39da-4313-808e-1f9c0407f3bf}\..\..\x.exe" /burn.runonce"#,
+            r#"machine\RunOnce: {0b5169e3-39da-4313-808e-1f9c0407f3bf} = "C:\ProgramData\Package Cache\{0b5169e3-39da-4313-808e-1f9c0407f3bf}\VC_redist.x86.exe" /burn.runonce & evil.exe"#,
+            r#"machine\Run: {0b5169e3-39da-4313-808e-1f9c0407f3bf} = "C:\ProgramData\Package Cache\{0b5169e3-39da-4313-808e-1f9c0407f3bf}\VC_redist.x86.exe" /burn.runonce"#,
+        ] {
+            assert_eq!(e.decide(&entry(other)).action, Action::Freeze, "{other}");
+        }
     }
 
     #[test]
@@ -658,20 +825,35 @@ mod tests {
         assert_eq!(out, b"zts: a line\n");
     }
 
-    /// `eprintln!` panics on a stderr that cannot be written. In the supervisors and in the CLI's run path a panic ends
-    /// the kill-retry worker (nobody restarts it while the box lives), skips the alert log or replaces the exit code, so
-    /// they print through `say_err!` (which ignores a failed write). A broken stderr cannot be made in a unit test, so this
-    /// reads the sources: no `eprintln!` may be left above the test module of these files.
+    /// Every program with a current Node in it (Electron, NW.js) asks for io_uring at its start and goes on without it.
+    /// It never gets it, like any other; only the kill is left out, because the question alone says nothing about it.
+    #[test]
+    fn a_browser_engine_that_asks_for_io_uring_is_refused_but_not_ended() {
+        for e in [engine(), silent(PolicySection::default())] {
+            let d = e.decide(&BehaviorEvent::IoUring { pid: 1, browser_engine: true });
+            assert!(d.deny_syscall, "{d:?}");
+            assert_eq!((d.action, d.severity, d.rule.as_str()), (Action::Log, Severity::Warning, "io_uring.browser_engine"));
+            assert!(!d.is_critical());
+            assert_eq!(e.decide(&BehaviorEvent::IoUring { pid: 1, browser_engine: false }).action, Action::Kill);
+        }
+    }
+
+    /// `println!` and `eprintln!` panic on an output that cannot be written (`zts list | head`). In the supervisors and in
+    /// the CLI's run path a panic ends the kill-retry worker (nobody restarts it while the box lives), skips the alert log
+    /// or replaces the exit code, so they print through `say!` and `say_err!` (which ignore a failed write). A broken
+    /// output cannot be made in a unit test, so this reads the sources: neither may be left above the test module of
+    /// these files.
     #[test]
     fn the_supervisors_and_the_cli_do_not_print_with_a_macro_that_panics() {
         for (name, source) in [
             ("zts-linux/src/backend.rs", include_str!("../../zts-linux/src/backend.rs")),
             ("zts-windows/src/backend.rs", include_str!("../../zts-windows/src/backend.rs")),
             ("zts-cli/src/main.rs", include_str!("../../zts-cli/src/main.rs")),
+            ("zts-linux/src/bin/zts-init.rs", include_str!("../../zts-linux/src/bin/zts-init.rs")),
         ] {
             let production = source.split("#[cfg(test)]").next().unwrap();
-            let bad: Vec<_> = production.lines().enumerate().filter(|(_, l)| l.contains("eprintln!") && !l.trim_start().starts_with("//")).map(|(n, _)| n + 1).collect();
-            assert!(bad.is_empty(), "{name} prints with eprintln! at line(s) {bad:?}: use zts_core::say_err!");
+            let bad: Vec<_> = production.lines().enumerate().filter(|(_, l)| (l.contains("print!(") || l.contains("println!(")) && !l.trim_start().starts_with("//")).map(|(n, _)| n + 1).collect();
+            assert!(bad.is_empty(), "{name} prints with a macro that panics at line(s) {bad:?}: use zts_core::say! or say_err!");
         }
     }
 
@@ -725,5 +907,61 @@ mod tests {
         assert_eq!(d.action, Action::Freeze);
         assert_eq!(d.rule, "lockdown_gap");
         assert_eq!(d.severity, Severity::Critical);
+    }
+
+    fn connect(addr: &str) -> BehaviorEvent {
+        BehaviorEvent::Connect { pid: 7, family: AddressFamily::Inet, addr: Some(addr.into()), loopback: false }
+    }
+
+    /// A game that tries its server again every few milliseconds must not fill the disk with the same line (each one
+    /// is a locked, synced write): the first ones are written, then every tenfold, and the exit record says how many
+    /// were only counted.
+    #[test]
+    fn the_same_quiet_event_over_and_over_is_written_a_few_times_and_then_counted() {
+        let engine = silent(PolicySection::default());
+        let mut repeats = Repeats::default();
+        let event = connect("1.1.1.1:443");
+        let d = engine.decide(&event);
+        let written: Vec<(u32, String)> = (1..=5000).filter_map(|n| repeats.applied(&event, &d, "logged").map(|a| (n, a))).collect();
+        assert_eq!(written.iter().map(|w| w.0).collect::<Vec<_>>(), [1, 2, 3, 10, 100, 1000]);
+        assert_eq!(written[0].1, "logged", "an event that did not repeat reads as before");
+        assert_eq!(written[4].1, "logged; number 100 of the same event in this run, most of them only counted");
+        let exit = BehaviorEvent::SandboxExited { code: Some(0), signal: None, policy_stop: false };
+        assert_eq!(repeats.applied(&exit, &engine.decide(&exit), "logged").unwrap(), "logged; 4994 repeated events of this run were counted, not written");
+        // another process of the title doing the same is the same event; another target is not
+        let other = BehaviorEvent::Connect { pid: 8, family: AddressFamily::Inet, addr: Some("1.1.1.1:443".into()), loopback: false };
+        assert_eq!(repeats.applied(&other, &d, "logged"), None);
+        assert_eq!(repeats.applied(&connect("2.2.2.2:443"), &d, "logged").as_deref(), Some("logged"));
+    }
+
+    /// A program that walks through addresses never repeats itself. The number of different targets is bounded too.
+    #[test]
+    fn many_different_targets_do_not_fill_the_log_either() {
+        let engine = silent(PolicySection::default());
+        let mut repeats = Repeats::default();
+        let written = (0..100_000u32)
+            .filter(|n| {
+                let event = connect(&format!("10.{}.{}.{}:80", n >> 16, (n >> 8) & 255, n & 255));
+                repeats.applied(&event, &engine.decide(&event), "logged").is_some()
+            })
+            .count();
+        assert!((200..=300).contains(&written), "{written}");
+        // what is seen for the first time under another rule is still written
+        let exec = BehaviorEvent::Exec { pid: 1, path: "/usr/bin/helper".into() };
+        assert!(repeats.applied(&exec, &engine.decide(&exec), "logged").is_some());
+    }
+
+    /// Whatever stopped the title, or is critical in itself, is written every time.
+    #[test]
+    fn a_critical_event_is_never_only_counted() {
+        let engine = PolicyEngine::new(PolicySection::default());
+        let mut repeats = Repeats::default();
+        let canary = BehaviorEvent::CanaryAccess { path: "x".into(), canary: "c".into(), access: "open".into() };
+        let d = engine.decide(&canary);
+        assert!((0..500).all(|_| repeats.applied(&canary, &d, "killed").as_deref() == Some("killed")));
+        let quiet = Decision { action: Action::Log, severity: Severity::Critical, ..d };
+        assert!((0..500).all(|_| repeats.applied(&canary, &quiet, "logged").is_some()));
+        let frozen = Decision { action: Action::Freeze, severity: Severity::Info, ..quiet };
+        assert!((0..500).all(|_| repeats.applied(&canary, &frozen, "frozen").is_some()));
     }
 }

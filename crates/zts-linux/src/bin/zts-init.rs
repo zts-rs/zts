@@ -10,6 +10,8 @@
 //! 5. stay until it and every program it left running have ended (a launcher
 //!    closes itself once the game runs), then let Wine save its registry.
 //!
+//! If the title has a terminal, that becomes its controlling one (`/dev/tty`).
+//!
 //! Run as `xdg-open` (zts puts it in that place) it only says that a web page
 //! was not opened: a browser in the sandbox has no network, and it would read
 //! the decoys at its own place and end the title.
@@ -63,14 +65,14 @@ fn main() {
     use zts_linux::seccomp::install_notify_filter;
 
     fn fail(msg: impl std::fmt::Display) -> ! {
-        eprintln!("zts-init: {msg}");
+        zts_core::say_err!("zts-init: {msg}");
         std::process::exit(125);
     }
 
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     if std::env::args_os().next().is_some_and(|me| std::path::Path::new(&me).ends_with("xdg-open")) {
         let what = args.first().map(|a| a.to_string_lossy().into_owned()).unwrap_or_default();
-        eprintln!("zts: the app wanted to open {what:?}; zts keeps it offline, so nothing was opened");
+        zts_core::say_err!("zts: the app wanted to open {what:?}; zts keeps it offline, so nothing was opened");
         return;
     }
     let (ctl, wineserver, cmd) = match args.as_slice() {
@@ -82,6 +84,14 @@ fn main() {
         }
         _ => fail("usage: zts-init --ctl <socket> [--wineserver <path>] -- <program> [args…]"),
     };
+
+    // The title's own terminal (zts gives it one when it is started from one) is what `/dev/tty` means to it.
+    // SAFETY: plain system calls; bwrap made this process the leader of a new session.
+    unsafe {
+        if let Some(fd) = (0..=1).find(|fd| libc::isatty(*fd) == 1) {
+            libc::ioctl(fd, libc::TIOCSCTTY, 0);
+        }
+    }
 
     let mut sock = UnixStream::connect(ctl).unwrap_or_else(|e| fail(format!("connect {}: {e}", ctl.to_string_lossy())));
     let _ = sock.set_read_timeout(Some(Duration::from_secs(30)));
@@ -128,7 +138,7 @@ fn main() {
     // Policy kills and explicit kills still act on the cgroup immediately.
     if let Some(server) = wineserver {
         if let Err(e) = shutdown_wine(server) {
-            eprintln!("zts-init: Wine registry shutdown: {e}");
+            zts_core::say_err!("zts-init: Wine registry shutdown: {e}");
         }
     }
     if let Some(signal) = status.signal() {
@@ -145,6 +155,6 @@ fn main() {
 
 #[cfg(not(target_os = "linux"))]
 fn main() {
-    eprintln!("zts-init only runs on Linux");
+    zts_core::say_err!("zts-init only runs on Linux");
     std::process::exit(69);
 }

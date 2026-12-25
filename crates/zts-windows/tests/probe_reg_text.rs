@@ -27,7 +27,7 @@ int main(int argc, char **argv) {
 
 #[test]
 fn a_registry_value_is_accepted_only_as_one_whole_terminated_string() {
-    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("reg_text");
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("reg_text-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let (src, exe) = (dir.join("driver.c"), dir.join("driver"));
     std::fs::write(&src, DRIVER).unwrap();
@@ -57,4 +57,5 @@ fn a_registry_value_is_accepted_only_as_one_whole_terminated_string() {
         let out = Command::new(&exe).arg(cb.to_string()).args(units.iter().map(u16::to_string)).output().unwrap();
         assert_eq!(String::from_utf8_lossy(&out.stdout), *want, "{why}");
     }
+    let _ = std::fs::remove_dir_all(&dir);
 }

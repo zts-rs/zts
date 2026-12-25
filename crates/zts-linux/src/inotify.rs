@@ -394,10 +394,11 @@ mod tests {
         let cat = CanaryCatalog::standard();
         let canaries = cat.plant(&home, AppKind::Windows, "t").unwrap();
         let pers = cat.prepare_persistence(&home, AppKind::Windows).unwrap();
-        let mut m = InotifyMonitor::new().unwrap();
-        m.watch_canaries(&canaries).unwrap();
-        m.watch_persistence(&home, &pers).unwrap();
-        assert!(m.drain().unwrap().is_empty(), "planting must not raise events after watches are added");
+        // (planting raises no events once the watches are there)
+        let mut m = quiet_monitor(|m| {
+            m.watch_canaries(&canaries).unwrap();
+            m.watch_persistence(&home, &pers).unwrap();
+        });
 
         let _ = fs::read(home.join(".ssh/id_ed25519")).unwrap();
         fs::write(home.join(".config/autostart/evil.desktop"), b"[Desktop Entry]").unwrap();
@@ -423,10 +424,23 @@ mod tests {
         let home = std::env::temp_dir().join(format!("zts-ino-{tag}-{}", zts_core::canary::random_token()));
         fs::create_dir_all(&home).unwrap();
         let pers = CanaryCatalog::standard().prepare_persistence(&home, AppKind::Windows).unwrap();
-        let mut m = InotifyMonitor::new().unwrap();
-        m.watch_persistence(&home, &pers).unwrap();
-        assert!(m.drain().unwrap().is_empty());
+        let m = quiet_monitor(|m| m.watch_persistence(&home, &pers).unwrap());
         (home, m)
+    }
+
+    /// A monitor with the watches that `watch` adds and nothing to report yet. A program that another test starts holds
+    /// this process's open files for a moment, and a file that was just planted counts as written when that ends: then
+    /// it is tried again.
+    fn quiet_monitor(watch: impl Fn(&mut InotifyMonitor)) -> InotifyMonitor {
+        for _ in 0..50 {
+            let mut m = InotifyMonitor::new().unwrap();
+            watch(&mut m);
+            if m.drain().unwrap().is_empty() {
+                return m;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        panic!("the watched files keep changing");
     }
 
     /// `drain` on another thread, so a read that blocks fails the test instead of hanging it.

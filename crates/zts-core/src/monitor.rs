@@ -119,7 +119,12 @@ pub enum BehaviorEvent {
     Exec { pid: u32, path: String },
     Socket { pid: u32, family: AddressFamily, sock_type: i32 },
     Connect { pid: u32, family: AddressFamily, addr: Option<String>, loopback: bool },
-    IoUring { pid: u32 },
+    /// `browser_engine`: the program is Chromium's engine (Electron, NW.js). Written only when true, as `policy_stop` is.
+    IoUring {
+        pid: u32,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        browser_engine: bool,
+    },
     CanaryAccess { path: String, canary: String, access: String },
     PersistenceWrite { path: String, location: String },
     MonitorLost { monitor: String, reason: String },
@@ -269,7 +274,7 @@ mod tests {
             "failing"
         }
         fn run(&mut self, sink: &EventSink) -> Result<(), String> {
-            sink.emit(BehaviorEvent::IoUring { pid: 1 });
+            sink.emit(BehaviorEvent::IoUring { pid: 1, browser_engine: false });
             Err("fd closed".into())
         }
     }

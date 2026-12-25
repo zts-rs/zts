@@ -6,15 +6,20 @@
 //!   variables); every closed tree gets two rules, `T` (so its names can't be
 //!   listed) and `T\*`;
 //! - nothing the title needs lives inside a closed tree, so there are **no
-//!   exceptions**: no `!` program exclusions and no `Open*`/`Write*` rules; the
-//!   only `Read*` rule is the title's own `app\` folder;
+//!   exceptions**: no `!` program exclusions and no `Open*` rules; the only
+//!   `Read*` rule is the title's own `app\` folder. A `Write*` rule closes the
+//!   host's folder just the same and only lets the box have one of its own with
+//!   that name (see [`CLOSED_DRIVE_DIRS`]);
 //! - only free-edition settings are used, and rules are matched the classic way,
 //!   where a closed rule always wins (see [`OFF_SWITCHES`]).
 
+use std::io;
+
+use zts_core::profile::AppChanges;
 use zts_core::{Result, ZtsError};
 
 use crate::audit::driver_spelling;
-use crate::host::{HostFs, HostInfo, VolumeKind};
+use crate::host::{HostFs, HostInfo, Volume, VolumeKind};
 use crate::winpath;
 
 /// Folders left open at the top of the system drive (`ProgramData` and the
@@ -26,10 +31,12 @@ pub const PROGRAMDATA_ALLOW: &[&str] = &["Microsoft"];
 /// link's target, so closing `Application Data` closed all of `ProgramData`. They need no rule: what is opened
 /// through one is checked at its real path (measured on Sandboxie-Plus 1.19.1).
 pub const PROGRAMDATA_LINKS: &[&str] = &["Application Data", "Start Menu", "Templates"];
-/// Folders on the system drive where installers put games by default. An existing one is write-only: the driver
-/// hides what the host keeps there (a direct system call finds no file either) and the box gets its own copy.
-/// Closed instead, those installers fail.
-pub const GAME_DIRS: &[&str] = &["Games", "GOG Games"];
+/// Folders at the top of a drive that stay closed: what Windows keeps for itself (so does every name that starts with
+/// `$`), and where stores and boxes are. Every other plain folder there, and in `ProgramData`, is write-only: the driver
+/// hides what the host keeps in it, exactly as for a closed one (a direct system call finds no file either), but the box
+/// gets its own copy. Closed instead, an installer that uses a folder the PC already has fails: `C:\Games`, or the
+/// `ProgramData\Package Cache` of Microsoft's runtimes.
+pub const CLOSED_DRIVE_DIRS: &[&str] = &["System Volume Information", "Recovery", "zts", "Sandbox"];
 
 /// Network devices: offline means no sockets at all, loopback included.
 pub const NETWORK_DEVICES: &[&str] = &["\\Device\\Afd", "\\Device\\Tcp", "\\Device\\Tcp6", "\\Device\\Udp", "\\Device\\Udp6", "\\Device\\RawIp", "\\Device\\RawIp6"];
@@ -185,6 +192,8 @@ pub struct BoxInput<'a> {
     /// Every other title id present under `apps\` (including a temporary probe sibling).
     pub siblings: Vec<String>,
     pub programdata_allow: Vec<String>,
+    /// What the title may do in its own `app\\`.
+    pub app_changes: AppChanges,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -230,7 +239,7 @@ impl BoxConfig {
     }
 }
 
-/// One `SbieIni` call on the box section.
+/// One change of the box section, named after the `SbieIni` call that makes it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IniOp {
     /// `set <box> <key> <value>`: the key holds this one value.
@@ -243,10 +252,10 @@ pub enum IniOp {
     Clear(String),
 }
 
-/// The `SbieIni` calls that turn the box section currently stored (`old`) into `cfg`. Each call is a process of its
-/// own, so unchanged keys are skipped and a multi-value key where only a few entries changed (such as `ClosedFilePath`
-/// swapping the per-run probe directory) is patched with `delete` + `append` whenever that takes fewer calls than
-/// rewriting the whole key (`set` then `append`). `same(key, written, existing)` compares one value in the driver's
+/// The changes that turn the box section currently stored (`old`) into `cfg`. A change may cost a process of its own
+/// (see [`write_changes`]), so unchanged keys are skipped and a multi-value key where only a few entries changed (such
+/// as `ClosedFilePath` swapping the per-run probe directory) is patched with `delete` + `append` whenever that takes
+/// fewer calls than rewriting the whole key (`set` then `append`). `same(key, written, existing)` compares one value in the driver's
 /// spelling; order does not matter because the audit compares multi-value keys as multisets. Duplicate collapse or an
 /// empty existing value falls back to a full rewrite so `SbieIni delete` never removes a kept copy. Nothing is trusted
 /// to this: the driver's expanded view is read back and audited after the reload anyway.
@@ -300,6 +309,23 @@ pub fn plan_box_write(old: &[(String, String)], cfg: &BoxConfig, same: &dyn Fn(&
     ops
 }
 
+/// Sends all changes of a box in one go.
+pub type SendAll<'a> = &'a dyn Fn(&[IniOp]) -> io::Result<()>;
+
+/// Write the changes `left()` still finds: first all of them in one go (`together`: one save, one reload), and what is
+/// not in the settings after that one by one (`each`). Saving once instead of once per rule is what makes a first
+/// launch take seconds: a new box has some 200 rules, and every save rewrites `Sandboxie.ini` and reloads the driver.
+/// The one-by-one way stays for what the first one lost, such as another program that made Sandboxie read its file again
+/// in between. A refusal is an error and is not tried the other way: `SbieIni.exe` ends with 0 for a refused change too.
+pub fn write_changes(mut left: impl FnMut() -> io::Result<Vec<IniOp>>, together: Option<SendAll<'_>>, mut each: impl FnMut(&IniOp) -> io::Result<()>) -> io::Result<()> {
+    let mut ops = left()?;
+    if let (Some(together), false) = (together, ops.is_empty()) {
+        together(&ops)?;
+        ops = left()?;
+    }
+    ops.iter().try_for_each(&mut each)
+}
+
 /// The checked store root and the chain of folders from its volume root down to it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoreChain {
@@ -313,6 +339,25 @@ pub struct StoreChain {
 
 fn refuse(msg: String) -> ZtsError {
     ZtsError::Unsupported(msg)
+}
+
+/// The volume of a store root, if it is one that can hold a store: a fixed local NTFS one.
+pub(crate) fn check_store_volume<'a>(host: &'a HostInfo, store_root: &str) -> Result<&'a Volume> {
+    let vol = host
+        .volume_of(store_root)
+        .ok_or_else(|| refuse(format!("store root {store_root} is not on a mounted local volume")))?;
+    match vol.kind {
+        VolumeKind::Fixed => {}
+        VolumeKind::Removable => return Err(refuse(format!("store root {store_root} is on a removable volume"))),
+        VolumeKind::Remote => return Err(refuse(format!("store root {store_root} is on a network volume"))),
+        VolumeKind::RamDisk => return Err(refuse(format!("store root {store_root} is on a RAM disk"))),
+        VolumeKind::CdRom => return Err(refuse(format!("store root {store_root} is on an optical drive"))),
+        VolumeKind::Unknown => return Err(refuse(format!("store root {store_root} is on a volume of unknown type"))),
+    }
+    if !vol.fs_name.eq_ignore_ascii_case("NTFS") {
+        return Err(refuse(format!("store root {store_root} must be on NTFS (found {:?})", vol.fs_name)));
+    }
+    Ok(vol)
 }
 
 /// The store root must be an absolute drive path outside every
@@ -334,20 +379,7 @@ pub fn check_store_root(host: &HostInfo, fs: &dyn HostFs, store_root: &str) -> R
     if winpath::within(&store_root, &host.sandbox_root) || winpath::within(&host.sandbox_root, &store_root) {
         return Err(refuse(format!("store root {store_root} is inside (or contains) the Sandbox root {}", host.sandbox_root)));
     }
-    let vol = host
-        .volume_of(&store_root)
-        .ok_or_else(|| refuse(format!("store root {store_root} is not on a mounted local volume")))?;
-    match vol.kind {
-        VolumeKind::Fixed => {}
-        VolumeKind::Removable => return Err(refuse(format!("store root {store_root} is on a removable volume"))),
-        VolumeKind::Remote => return Err(refuse(format!("store root {store_root} is on a network volume"))),
-        VolumeKind::RamDisk => return Err(refuse(format!("store root {store_root} is on a RAM disk"))),
-        VolumeKind::CdRom => return Err(refuse(format!("store root {store_root} is on an optical drive"))),
-        VolumeKind::Unknown => return Err(refuse(format!("store root {store_root} is on a volume of unknown type"))),
-    }
-    if !vol.fs_name.eq_ignore_ascii_case("NTFS") {
-        return Err(refuse(format!("store root {store_root} must be on NTFS (found {:?})", vol.fs_name)));
-    }
+    let vol = check_store_volume(host, &store_root)?;
     let volume_root = vol
         .mount_points
         .iter()
@@ -393,7 +425,7 @@ fn next_toward(dir: &str, target: &str) -> Option<String> {
 /// What the current entries of the listed folders need.
 pub(crate) struct LevelRules {
     pub closed: Vec<String>,
-    /// [`GAME_DIRS`] that exist.
+    /// Plain folders an installer may use as well (see [`CLOSED_DRIVE_DIRS`]).
     pub write_only: Vec<String>,
 }
 
@@ -409,13 +441,17 @@ pub(crate) fn level_rules(input: &BoxInput<'_>, chain: &StoreChain, fs: &dyn Hos
     levels.push((sys_root.clone(), keep_sys));
     for (dir, next) in &chain.levels {
         if !winpath::eq(dir, &sys_root) {
-            levels.push((dir.clone(), vec![next.clone()]));
+            // (The boxes are on the store's drive: see `drives`.)
+            levels.push((dir.clone(), std::iter::once(next.clone()).chain(next_toward(dir, &root)).collect()));
         }
     }
     levels.push((host.sandbox_root.clone(), vec![host.user.clone()]));
     levels.push((host.user_sandbox_dir(), vec![box_name(&input.tid)]));
     levels.push((host.program_data.clone(), input.programdata_allow.clone()));
     let mut out = LevelRules { closed: Vec::new(), write_only: Vec::new() };
+    // A folder that is or holds one of these stays closed as a whole.
+    let private: Vec<String> = [&host.users_dir, &host.profile_dir].into_iter().chain(&host.profiles).cloned().chain(steam_dirs(host)).collect();
+    let for_installers = |dir: &str| [&sys_root, &chain.volume_root, &host.program_data].iter().any(|d| winpath::eq(dir, d));
     let listed = |names: &[&str], e: &str| names.iter().any(|n| winpath::fold(n) == winpath::fold(e));
     for (dir, keep) in &levels {
         let entries = match fs.list_dir(dir) {
@@ -431,8 +467,9 @@ pub(crate) fn level_rules(input: &BoxInput<'_>, chain: &StoreChain, fs: &dyn Hos
             if e.reparse && winpath::eq(dir, &host.program_data) && listed(PROGRAMDATA_LINKS, &e.name) {
                 continue;
             }
-            let own_copy = e.is_dir && !e.reparse && winpath::eq(dir, &sys_root) && listed(GAME_DIRS, &e.name);
-            if own_copy { &mut out.write_only } else { &mut out.closed }.push(winpath::join(dir, &e.name));
+            let path = winpath::join(dir, &e.name);
+            let own_copy = e.is_dir && !e.reparse && for_installers(dir) && !e.name.starts_with('$') && !listed(CLOSED_DRIVE_DIRS, &e.name) && !private.iter().any(|p| winpath::within(p, &path));
+            if own_copy { &mut out.write_only } else { &mut out.closed }.push(path);
         }
     }
     Ok(out)
@@ -518,11 +555,21 @@ pub fn generate(input: &BoxInput<'_>, fs: &dyn HostFs) -> Result<BoxConfig> {
     b.set("SeparateUserFolders", "n");
     b.set("BlockNetworkFiles", "y");
     b.set("OpenClipboard", "n");
-    for t in ["FileTrace", "PipeTrace", "KeyTrace", "IpcTrace"] {
-        b.set(t, "d");
+    // What the trace log gets. The driver logs an open of a closed path whatever these say. With `d`, `FileTrace` adds every
+    // CreateFile, Close and attribute query of the title, allowed or not, and `KeyTrace` every key it writes to in the box:
+    // thousands of records in a moment, more than the log holds. The other two are the opposite: without `d` the driver
+    // logs every pipe and every named object that is opened.
+    for (t, v) in [("FileTrace", "n"), ("KeyTrace", "n"), ("PipeTrace", "d"), ("IpcTrace", "d")] {
+        b.set(t, v);
     }
-    b.set("ReadFilePath", app_dir.clone());
-    b.set("ReadFilePath", format!("{app_dir}\\*"));
+    // A file the title changes is copied into the box first, whatever its size: older versions of Sandboxie stop at 80 MB,
+    // and one resource archive of a game is larger.
+    b.set("CopyLimitKb", "-1");
+    // Without a rule Sandboxie keeps the title's changes to its own folder in the box, like those anywhere else.
+    if input.app_changes == AppChanges::Refuse {
+        b.set("ReadFilePath", app_dir.clone());
+        b.set("ReadFilePath", format!("{app_dir}\\*"));
+    }
 
     // Whole profiles, no exceptions.
     b.close(host.users_dir.clone());
@@ -539,6 +586,11 @@ pub fn generate(input: &BoxInput<'_>, fs: &dyn HostFs) -> Result<BoxConfig> {
     for f in sandboxie_inis(host) {
         b.close(f);
     }
+    // A browser shows nothing in the offline box, and it reads the logins of every browser as it starts: in the private
+    // home those are zts's decoys, and an installer that opened its "thank you" page was killed for it.
+    for program in &host.browsers {
+        b.close(program.clone());
+    }
 
     // The store.
     b.close(winpath::join(&store, zts_core::store::WIN_PRIVATE));
@@ -550,8 +602,8 @@ pub fn generate(input: &BoxInput<'_>, fs: &dyn HostFs) -> Result<BoxConfig> {
     }
 
     let levels = level_rules(input, &chain, fs)?;
-    for t in levels.closed {
-        b.close(t);
+    for t in &levels.closed {
+        b.close(t.clone());
     }
 
     // Every other volume by device name; removable classes; network.
@@ -570,6 +622,7 @@ pub fn generate(input: &BoxInput<'_>, fs: &dyn HostFs) -> Result<BoxConfig> {
     needed.extend(SYSTEM_DRIVE_ALLOW.iter().map(|d| winpath::join(&sys_root, d)));
     needed.extend(input.programdata_allow.iter().map(|d| winpath::join(&host.program_data, d)));
     check_no_rule_reaches(host, &b.trees, &needed)?;
+    check_no_rule_reaches(host, &levels.write_only, &needed)?;
     let trees = b.trees.clone();
     for t in &trees {
         b.set("ClosedFilePath", t.clone());
@@ -626,6 +679,7 @@ pub(crate) mod tests {
             steam_path: None,
             sandboxie_dir: Some("C:\\Program Files\\Sandboxie-Plus".into()),
             link_classes: vec!["ChromeHTML".into()],
+            browsers: vec!["C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe".into()],
         }
     }
 
@@ -653,6 +707,7 @@ pub(crate) mod tests {
             tid: TID.into(),
             siblings: vec![SIB.into()],
             programdata_allow: PROGRAMDATA_ALLOW.iter().map(|s| s.to_string()).collect(),
+            app_changes: AppChanges::Keep,
         }
     }
 
@@ -761,8 +816,7 @@ pub(crate) mod tests {
         w == r
     }
 
-    /// Every launch writes the box three times (rules, report pipe grant, its revoke), and each value is one SbieIni
-    /// process: only what differs from what the driver applies now is written.
+    /// Every launch writes the box three times (rules, report pipe grant, its revoke): only what differs from what the driver applies now is written.
     #[test]
     fn a_box_write_touches_only_the_keys_that_differ() {
         let base = [("ConfigLevel", "10"), ("ClosedFilePath", "C:\\a"), ("ClosedFilePath", "C:\\a\\*"), ("ClosedKeyPath", "HKEY_LOCAL_MACHINE\\SAM")];
@@ -787,6 +841,82 @@ pub(crate) mod tests {
         // A key the driver has and the config has not is cleared, before anything is written.
         let old = kv(&[("Template", "qWave"), ("ConfigLevel", "10"), ("ClosedFilePath", "C:\\a"), ("ClosedFilePath", "C:\\a\\*"), ("ClosedKeyPath", "HKEY_LOCAL_MACHINE\\SAM")]);
         assert_eq!(plan_box_write(&old, &cfg, &exact), vec![IniOp::Clear("Template".into())]);
+    }
+
+    /// The settings as Sandboxie keeps them, changed the way its service does it.
+    fn apply(section: &mut Vec<(String, String)>, op: &IniOp) {
+        match op {
+            IniOp::Set(k, v) => {
+                section.retain(|(n, _)| n != k);
+                section.push((k.clone(), v.clone()));
+            }
+            IniOp::Append(k, v) => section.push((k.clone(), v.clone())),
+            IniOp::Delete(k, v) => section.retain(|(n, x)| n != k || x != v),
+            IniOp::Clear(k) => section.retain(|(n, _)| n != k),
+        }
+    }
+
+    /// Run [`write_changes`] on a store that loses the changes `lost` picks when they are sent together. Returns what is
+    /// stored at the end, how often a whole lot was sent, and the changes made one by one.
+    fn written(cfg: &BoxConfig, lost: impl Fn(&IniOp) -> bool, can_batch: bool) -> (Vec<(String, String)>, usize, Vec<IniOp>) {
+        let store = std::cell::RefCell::new(kv(&[("Template", "old")]));
+        let (lots, single) = (std::cell::Cell::new(0), std::cell::RefCell::new(vec![]));
+        let together = |ops: &[IniOp]| {
+            lots.set(lots.get() + 1);
+            ops.iter().filter(|o| !lost(o)).for_each(|o| apply(&mut store.borrow_mut(), o));
+            Ok(())
+        };
+        write_changes(
+            || Ok(plan_box_write(&store.borrow(), cfg, &exact)),
+            can_batch.then_some(&together as SendAll<'_>),
+            |o| {
+                single.borrow_mut().push(o.clone());
+                apply(&mut store.borrow_mut(), o);
+                Ok(())
+            },
+        )
+        .unwrap();
+        (store.into_inner(), lots.get(), single.into_inner())
+    }
+
+    #[test]
+    fn a_box_is_written_with_one_save_and_what_that_lost_one_by_one() {
+        let cfg = cfg_of(&[("ConfigLevel", "10"), ("ClosedFilePath", "C:\\a"), ("ClosedFilePath", "C:\\b")]);
+        assert_eq!(written(&cfg, |_| false, true), (cfg.settings.clone(), 1, vec![]));
+
+        // Something made Sandboxie forget a change before it was saved: only that one is written again.
+        let b = IniOp::Append("ClosedFilePath".into(), "C:\\b".into());
+        assert_eq!(written(&cfg, |o| *o == b, true), (cfg.settings.clone(), 1, vec![b]));
+
+        // A Sandboxie without the call: every change one by one, as before.
+        let (stored, lots, single) = written(&cfg, |_| false, false);
+        assert_eq!((stored, lots, single.len()), (cfg.settings.clone(), 0, 4));
+
+        // Nothing to change: nothing is sent.
+        let calls = std::cell::Cell::new(0);
+        let together = |_: &[IniOp]| -> io::Result<()> {
+            calls.set(calls.get() + 1);
+            Ok(())
+        };
+        write_changes(|| Ok(vec![]), Some(&together), |_| panic!("nothing to write")).unwrap();
+        assert_eq!(calls.get(), 0);
+    }
+
+    #[test]
+    fn every_rule_of_a_box_can_be_sent_to_the_service() {
+        let cfg = generate(&input(&host(), &default_store()), &mock_fs()).unwrap();
+        let ops = plan_box_write(&[], &cfg, &exact);
+        assert!(ops.len() > 50, "{}", ops.len());
+        for op in ops {
+            crate::wire::ini_request(&cfg.name, &op, false).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_refused_box_write_is_an_error_and_is_not_tried_the_other_way() {
+        let refuse = |_: &[IniOp]| -> io::Result<()> { Err(io::Error::other("protected by a password")) };
+        let e = write_changes(|| Ok(vec![IniOp::Clear("A".into())]), Some(&refuse), |_| panic!("SbieIni.exe would end with 0")).unwrap_err();
+        assert!(e.to_string().contains("password"));
     }
 
     #[test]
@@ -814,6 +944,14 @@ pub(crate) mod tests {
 
     /// Steam keeps its login tokens (`ssfn*`, `config\loginusers.vdf`, `config\config.vdf`) in its own folder, outside
     /// every profile: that folder is closed where Steam installs by default and where the host's `SteamPath` says it is.
+    #[test]
+    fn no_browser_of_this_pc_starts_in_a_box() {
+        let h = host();
+        let cfg = generate(&input(&h, &default_store()), &mock_fs()).unwrap();
+        let edge = &h.browsers[0];
+        assert!(closed(&cfg, edge) && !closed(&cfg, &winpath::parent(edge).unwrap()), "{:#?}", cfg.settings);
+    }
+
     #[test]
     fn steams_folder_is_closed_where_it_installs_and_where_the_host_says_it_is() {
         let mut h = host();
@@ -893,6 +1031,15 @@ pub(crate) mod tests {
         assert!(cfg.values("ClosedKeyPath").any(|v| v == "HKEY_LOCAL_MACHINE\\SAM\\*"));
     }
 
+    /// Sandboxie's trace log is small, and it tells the user in a window of its own when it is full. With any trace of
+    /// files on, the driver also logs every file call that is allowed: an ordinary program filled the log at its start.
+    #[test]
+    fn the_trace_log_gets_refused_opens_only() {
+        let cfg = generate(&input(&host(), &default_store()), &mock_fs()).unwrap();
+        let traces = ["FileTrace", "KeyTrace", "PipeTrace", "IpcTrace"].map(|t| cfg.value(t).unwrap());
+        assert_eq!(traces, ["n", "n", "d", "d"]);
+    }
+
     /// A title that has never run has no box folder, so the listing of `C:\Sandbox\<user>` cannot find it. Its box
     /// would appear while this title runs, with no rule against it.
     #[test]
@@ -917,18 +1064,18 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn own_title_folders_are_neither_closed_nor_opened_and_app_is_read_only() {
+    fn own_title_folders_are_neither_closed_nor_opened_and_app_is_read_only_if_the_profile_says_so() {
         let h = host();
-        let cfg = generate(&input(&h, &default_store()), &mock_fs()).unwrap();
+        let mut i = input(&h, &default_store());
         let own = format!("{}\\apps\\{TID}", default_store());
-        let rules: Vec<_> = cfg.settings.iter().filter(|(_, v)| winpath::within(v.trim_end_matches("\\*"), &own)).collect();
-        assert_eq!(
-            rules,
-            vec![
-                &("ReadFilePath".to_string(), format!("{own}\\app")),
-                &("ReadFilePath".to_string(), format!("{own}\\app\\*")),
-            ]
-        );
+        let rules = |cfg: &BoxConfig| -> Vec<_> { cfg.settings.iter().filter(|(_, v)| winpath::within(v.trim_end_matches("\\*"), &own)).cloned().collect() };
+        // Without a rule Sandboxie keeps what the title changes there in the box, whatever its size.
+        let cfg = generate(&i, &mock_fs()).unwrap();
+        assert_eq!(rules(&cfg), vec![]);
+        assert_eq!(cfg.value("CopyLimitKb"), Some("-1"));
+        i.app_changes = AppChanges::Refuse;
+        let cfg = generate(&i, &mock_fs()).unwrap();
+        assert_eq!(rules(&cfg), vec![("ReadFilePath".to_string(), format!("{own}\\app")), ("ReadFilePath".to_string(), format!("{own}\\app\\*"))]);
         assert!(!any_rule_mentions(&cfg, &format!("{own}\\home")));
         assert_eq!(cfg.app_dir, format!("{own}\\app"));
         assert_eq!(cfg.home_dir, format!("{own}\\home"));
@@ -969,7 +1116,7 @@ pub(crate) mod tests {
     fn default_store_chain_lockdown() {
         let h = host();
         let cfg = generate(&input(&h, &default_store()), &mock_fs()).unwrap();
-        for t in ["C:\\$Recycle.Bin", "C:\\System Volume Information", "C:\\pagefile.sys", "C:\\secret.txt", "C:\\zts\\S-1-5-21-2000", "C:\\ProgramData\\Package Cache", "C:\\ProgramData\\SteamStuff"] {
+        for t in ["C:\\$Recycle.Bin", "C:\\System Volume Information", "C:\\pagefile.sys", "C:\\secret.txt", "C:\\zts\\S-1-5-21-2000"] {
             assert!(closed(&cfg, t), "{t}");
         }
         for open in ["C:\\Windows", "C:\\Program Files", "C:\\Program Files (x86)", "C:\\ProgramData", "C:\\Sandbox", "C:\\zts", &default_store(), "C:\\ProgramData\\Microsoft", "C:\\Sandbox\\alice"] {
@@ -989,30 +1136,33 @@ pub(crate) mod tests {
         for t in ["Application Data", "Start Menu", "Templates"] {
             assert!(!any_rule_mentions(&cfg, &format!("C:\\ProgramData\\{t}")), "{t}");
         }
-        for t in ["Documents", "elsewhere", "Package Cache"] {
+        for t in ["Documents", "elsewhere"] {
             assert!(closed(&cfg, &format!("C:\\ProgramData\\{t}")), "{t}");
         }
         // A real folder of that name is an unlisted folder like any other.
         fs.dir("C:\\ProgramData\\Templates");
         let cfg = generate(&input(&h, &default_store()), &fs).unwrap();
-        assert!(closed(&cfg, "C:\\ProgramData\\Templates"));
+        assert!(write_only(&cfg, "C:\\ProgramData\\Templates"));
     }
 
-    /// `C:\Games` is where many installers put a game. Closed, the install fails on every PC that already has the
-    /// folder. Write-only, the box gets its own copy of the folder and never sees what the PC keeps there.
+    fn write_only(cfg: &BoxConfig, d: &str) -> bool {
+        [d.to_string(), format!("{d}\\*")].iter().all(|w| cfg.values("WriteFilePath").any(|v| v == w)) && !closed(cfg, d) && cfg.write_only.contains(&d.to_string())
+    }
+
+    /// Installers put games in `C:\Games`, `C:\GOG Games` or a folder the user already has, and Microsoft's runtimes keep
+    /// their installers in `ProgramData\Package Cache`. Closed, each of them fails on every PC that already has the folder.
+    /// Write-only, the box gets its own copy of the folder and never sees what the PC keeps there.
     #[test]
-    fn a_games_folder_on_the_system_drive_is_write_only() {
+    fn a_plain_folder_an_installer_may_use_is_write_only() {
         let h = host();
         let fs = mock_fs();
-        let write_only = |cfg: &BoxConfig, d: &str| {
-            [d.to_string(), format!("{d}\\*")].iter().all(|w| cfg.values("WriteFilePath").any(|v| v == w)) && !closed(cfg, d) && cfg.write_only.contains(&d.to_string())
-        };
+        fs.dir("C:\\My stuff");
         let cfg = generate(&input(&h, &default_store()), &fs).unwrap();
-        assert!(write_only(&cfg, "C:\\Games"), "{:#?}", cfg.settings);
-        assert_eq!(cfg.values("WriteFilePath").count(), 2, "only a folder that exists needs the rule");
-        // Only on the system drive, only a real folder, and never one that holds the store.
-        let cfg = generate(&input(&h, "D:\\games\\zts"), &fs).unwrap();
-        assert!(write_only(&cfg, "C:\\Games") && cfg.values("WriteFilePath").all(|v| v.starts_with("C:")));
+        for d in ["C:\\Games", "C:\\My stuff", "C:\\ProgramData\\Package Cache", "C:\\ProgramData\\SteamStuff"] {
+            assert!(write_only(&cfg, d), "{d}: {:#?}", cfg.settings);
+        }
+        assert_eq!(cfg.values("WriteFilePath").count(), 8, "only a folder that exists needs the rule");
+        // A link or a file of that name, and what Windows or zts keeps for itself, stays closed.
         for make in [|fs: &MockFs| { fs.reparse_dir("C:\\GOG Games"); }, |fs: &MockFs| { fs.file("C:\\GOG Games"); }] {
             let fs = mock_fs();
             make(&fs);
@@ -1020,16 +1170,39 @@ pub(crate) mod tests {
             assert!(closed(&cfg, "C:\\GOG Games") && !write_only(&cfg, "C:\\GOG Games"));
         }
         let fs = mock_fs();
+        fs.dir("C:\\$WinREAgent").dir("C:\\Recovery").dir("C:\\Steam");
+        let mut h2 = host();
+        h2.steam_path = Some("C:\\Steam".into());
+        let cfg = generate(&input(&h2, &default_store()), &fs).unwrap();
+        for d in ["C:\\$WinREAgent", "C:\\Recovery", "C:\\$Recycle.Bin", "C:\\System Volume Information", "C:\\Users", "C:\\Steam"] {
+            assert!(closed(&cfg, d) && !cfg.write_only.contains(&d.to_string()), "{d}");
+        }
+    }
+
+    /// On the drive the store was moved to, the same; but beside a folder of the store's own chain everything stays closed.
+    #[test]
+    fn the_store_is_never_inside_a_write_only_folder() {
+        let h = host();
+        let cfg = generate(&input(&h, "D:\\games\\zts"), &mock_fs()).unwrap();
+        assert!(write_only(&cfg, "C:\\Games") && write_only(&cfg, "D:\\other"));
+        assert!(!cfg.write_only.iter().any(|d| winpath::within("D:\\games\\zts", d)), "{:?}", cfg.write_only);
+        assert!(closed(&cfg, "D:\\games\\other2") && closed(&cfg, "C:\\zts"));
+        let fs = mock_fs();
         fs.dir("C:\\Games\\zts\\private").dir("C:\\Games\\zts\\apps");
         let cfg = generate(&input(&h, "C:\\Games\\zts"), &fs).unwrap();
-        assert_eq!(cfg.values("WriteFilePath").count(), 0, "the store's own folder is not hidden from the title");
+        assert!(!cfg.write_only.contains(&"C:\\Games".to_string()), "the store's own folder is not hidden from the title");
+        // Sandboxie matches a rule without a wildcard as a prefix: it would hide the folder the title needs.
+        let fs = mock_fs();
+        fs.dir("C:\\Program");
+        let e = generate(&input(&h, &default_store()), &fs).unwrap_err().to_string();
+        assert!(e.contains("C:\\Program") && e.contains("rename"), "{e}");
     }
 
     #[test]
     fn zts_home_on_d_chain_lockdown() {
         let h = host();
         let cfg = generate(&input(&h, "D:\\games\\zts"), &mock_fs()).unwrap();
-        for t in ["D:\\other", "D:\\$Recycle.Bin", "D:\\top.txt", "D:\\Profiles", "D:\\games\\notes.txt", "D:\\games\\other2", "D:\\games\\zts\\private", "C:\\zts"] {
+        for t in ["D:\\$Recycle.Bin", "D:\\top.txt", "D:\\Profiles", "D:\\games\\notes.txt", "D:\\games\\other2", "D:\\games\\zts\\private", "C:\\zts"] {
             assert!(closed(&cfg, t), "{t}");
         }
         assert!(!cfg.values("ClosedFilePath").any(|v| v.starts_with("\\Device\\HarddiskVolume4")), "no device rule for the store's volume");
@@ -1037,6 +1210,28 @@ pub(crate) mod tests {
             assert!(!cfg.closed_trees.iter().any(|t| winpath::eq(t, open)), "{open}");
         }
         assert_eq!(cfg.app_dir, format!("D:\\games\\zts\\apps\\{TID}\\app"));
+    }
+
+    /// Big games do not fit on every system drive: with the store on another one, the boxes are there too, and what
+    /// other titles and accounts keep on either drive stays hidden.
+    #[test]
+    fn a_store_on_another_drive_has_its_boxes_there() {
+        let mut h = host();
+        h.sandbox_root = "D:\\Sandbox".into();
+        let fs = mock_fs();
+        for dir in [format!("D:\\Sandbox\\alice\\zts_{TID}"), "D:\\Sandbox\\alice\\zts_ffffffffffffffff".into(), "D:\\Sandbox\\bob".into(), "D:\\Big Games".into(), "C:\\Sandbox\\alice\\zts_eeeeeeeeeeeeeeee".into()] {
+            fs.dir(&dir);
+        }
+        let cfg = generate(&input(&h, "D:\\games\\zts"), &fs).unwrap();
+        assert_eq!(cfg.box_root, format!("D:\\Sandbox\\alice\\zts_{TID}"));
+        assert_eq!(cfg.value("FileRootPath"), Some(cfg.box_root.as_str()));
+        for t in ["D:\\Sandbox\\alice\\zts_ffffffffffffffff", "D:\\Sandbox\\bob", "C:\\Sandbox", "D:\\Profiles", "D:\\games\\other2"] {
+            assert!(closed(&cfg, t), "{t}");
+        }
+        for open in ["D:\\Sandbox", "D:\\Sandbox\\alice", cfg.box_root.as_str(), "D:\\"] {
+            assert!(!cfg.closed_trees.iter().any(|t| winpath::eq(t, open)) && !write_only(&cfg, open), "{open}");
+        }
+        assert!(write_only(&cfg, "D:\\Big Games"), "an installer may use it");
     }
 
     #[test]

@@ -101,21 +101,37 @@ pub fn reg_file(home: &str, sid: &str) -> String {
 }
 
 /// Links the box opens with zts's own message instead of a browser, next to what the user chose ([`HostInfo::link_classes`]).
-const LINK_CLASSES: &[&str] = &["http", "https", "MSEdgeHTM"];
+const LINK_CLASSES: &[&str] = &["http", "https", "microsoft-edge", "MSEdgeHTM"];
 
-/// `.reg` text (below [`reg_file`]'s) that makes a web link in the box start `helper` (`zts-probe.exe link <address>`).
-/// The box is offline, so a browser there shows nothing, and it reads its own saved logins as it starts: in the private
-/// home that is zts's decoy, and an installer or a game that opened its web site was killed for it.
+/// `.reg` text (below [`reg_file`]'s) that makes a web link in the box start `helper` (`zts-probe.exe link <address>`),
+/// and a browser started by its name (`start msedge <address>`) too. The box is offline, so a browser there shows
+/// nothing; one started by its full path is refused (`HostInfo::browsers` are closed, see [`crate::boxcfg::generate`]).
 pub fn link_reg(host: &HostInfo, helper: &str) -> String {
     let command = reg_escape(&format!("\"{helper}\" link \"%1\""));
     let mut classes: Vec<&str> = LINK_CLASSES.to_vec();
     classes.extend(host.link_classes.iter().map(String::as_str).filter(|c| !LINK_CLASSES.contains(c)));
-    classes.iter().map(|c| format!("[HKEY_CURRENT_USER\\Software\\Classes\\{c}\\shell\\open\\command]\r\n@=\"{command}\"\r\n\r\n")).collect()
+    let links = classes.iter().map(|c| format!("[HKEY_CURRENT_USER\\Software\\Classes\\{c}\\shell\\open\\command]\r\n@=\"{command}\"\r\n\r\n"));
+    let names: std::collections::BTreeSet<String> = host.browsers.iter().filter_map(|b| b.rsplit('\\').next()).map(str::to_lowercase).collect();
+    let by_name = names.iter().map(|name| format!("[HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths\\{name}]\r\n@=\"{}\"\r\n\r\n", reg_escape(helper)));
+    links.chain(by_name).collect()
 }
 
-/// The boxed program's whole environment (the host environment is never
-/// inherited): system locations, plus every per-user variable pointing into
-/// the private home.
+/// The environment of the whole machine, which Sandboxie's `Start.exe` reads in the box.
+const SYSTEM_ENVIRONMENT: &str = "HKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment";
+
+/// `.reg` text (below [`reg_file`]'s) with the title's temp folder. `Start.exe` sets every variable of the machine's
+/// environment again right before it starts the title, over the ones zts gave it, so TEMP was `C:\Windows\TEMP`: a
+/// normal user cannot list the files there, and it is nobody's private folder.
+pub fn temp_reg(env: &[(String, String)]) -> String {
+    let values: String = ["TEMP", "TMP"]
+        .iter()
+        .filter_map(|name| env.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| format!("\"{name}\"=\"{}\"\r\n", reg_escape(v))))
+        .collect();
+    format!("[{SYSTEM_ENVIRONMENT}]\r\n{values}\r\n")
+}
+
+/// The environment zts starts the title with (the user's own variables are never inherited; the machine's are added in
+/// the box, see [`temp_reg`]): system locations, plus every per-user variable pointing into the private home.
 pub fn box_env(host: &HostInfo, home: &str) -> Vec<(String, String)> {
     let sys = host.system_root();
     let windir = winpath::join(&sys, "Windows");
@@ -217,6 +233,22 @@ mod tests {
             let want = format!("[HKEY_CURRENT_USER\\Software\\Classes\\{class}\\shell\\open\\command]\r\n@=\"\\\"C:\\\\Program Files\\\\zts\\\\zts-probe.exe\\\" link \\\"%1\\\"\"\r\n");
             assert!(r.contains(&want), "{class}: {r}");
         }
+        assert!(r.contains("[HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths\\msedge.exe]\r\n@=\"C:\\\\Program Files\\\\zts\\\\zts-probe.exe\"\r\n"), "{r}");
+    }
+
+    /// Sandboxie's `Start.exe` sets every variable of the box's SYSTEM environment again right before it starts the
+    /// title, over what zts gave it: TEMP was `C:\\Windows\\TEMP`, whose files a normal user cannot list.
+    #[test]
+    fn the_temp_folder_is_set_in_the_boxs_system_environment_too() {
+        let mut env = box_env(&host(), HOME);
+        let r = temp_reg(&env);
+        let key = "[HKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment]\r\n";
+        let temp = reg_escape(&format!("{HOME}\\AppData\\Local\\Temp"));
+        assert_eq!(r, format!("{key}\"TEMP\"=\"{temp}\"\r\n\"TMP\"=\"{temp}\"\r\n\r\n"));
+        // The profile's own value (`[sandbox.env]`) counts.
+        env.retain(|(k, _)| k != "TMP");
+        env.push(("Tmp".into(), "D:\\t".into()));
+        assert!(temp_reg(&env).contains("\"TMP\"=\"D:\\\\t\"\r\n"), "{}", temp_reg(&env));
     }
 
     #[test]

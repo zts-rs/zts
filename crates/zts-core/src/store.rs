@@ -30,7 +30,7 @@
 //! Only zts writes under `apps\`, and only while holding the store lock
 //! exclusively, which is impossible while any instance runs.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -42,7 +42,8 @@ use crate::private::PrivateCreate;
 use crate::error::{Result, ZtsError};
 use crate::hash::sha256_file;
 use crate::preflight::{Manifest, ManifestEntry, Verified};
-use crate::profile::{validate_import_path, validate_name, AppKind, ModEntry, Profile};
+use crate::programs;
+use crate::profile::{validate_import_path, validate_name, validate_relative_path, AppKind, ModEntry, Profile};
 
 #[derive(Debug, Clone)]
 enum Layout {
@@ -57,6 +58,44 @@ pub struct Store {
     /// access list (Windows, a store opened for modification); per store, so
     /// no other store in the process can change it.
     creator: Option<std::sync::Arc<dyn PrivateCreate>>,
+    /// Hears how far an add is ([`Store::with_progress`]).
+    progress: Option<Listener>,
+}
+
+/// What a long add is doing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Step {
+    Copying,
+    /// Reading every byte of the copy, for the hashes a launch compares.
+    Checking,
+}
+
+/// Is told the step, the bytes that are done and how many there are in all.
+#[derive(Clone)]
+struct Listener(std::sync::Arc<dyn Fn(Step, u64, u64) + Send + Sync>);
+
+impl std::fmt::Debug for Listener {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Listener")
+    }
+}
+
+/// How far one step of an add is.
+struct Progress<'a> {
+    listener: Option<&'a Listener>,
+    step: Step,
+    total: u64,
+    done: std::sync::atomic::AtomicU64,
+}
+
+impl Progress<'_> {
+    fn add(&self, bytes: u64) {
+        let done = self.done.fetch_add(bytes, std::sync::atomic::Ordering::Relaxed) + bytes;
+        if let Some(Listener(tell)) = self.listener {
+            // (A source that grows while it is copied is no more than whole.)
+            tell(self.step, done.min(self.total), self.total);
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -126,18 +165,28 @@ impl Store {
             .filter(|p| p.is_absolute())
             .map(|p| p.join("zts"))
             .unwrap_or_else(|| state.join("run"));
-        Ok(Store { layout: Layout::Split { data, state, runtime }, creator: None })
+        Ok(Store { layout: Layout::Split { data, state, runtime }, creator: None, progress: None })
     }
 
     /// Split layout with data, state and runtime under one directory.
     pub fn under(root: &Path) -> Store {
-        Store { layout: Layout::Split { data: root.join("data"), state: root.join("state"), runtime: root.join("run") }, creator: None }
+        Store { layout: Layout::Split { data: root.join("data"), state: root.join("state"), runtime: root.join("run") }, creator: None, progress: None }
     }
 
     /// Windows layout rooted at `root`. The caller (the Windows backend) is
     /// responsible for choosing and checking the root (ownership, volume, chain).
     pub fn windows(root: &Path) -> Store {
-        Store { layout: Layout::Windows { root: root.to_path_buf() }, creator: None }
+        Store { layout: Layout::Windows { root: root.to_path_buf() }, creator: None, progress: None }
+    }
+
+    /// This store with `tell` hearing how far an add is: the step, the bytes that are done, and how many there are.
+    pub fn with_progress(mut self, tell: impl Fn(Step, u64, u64) + Send + Sync + 'static) -> Store {
+        self.progress = Some(Listener(std::sync::Arc::new(tell)));
+        self
+    }
+
+    fn progress(&self, step: Step, total: u64) -> Progress<'_> {
+        Progress { listener: self.progress.as_ref(), step, total, done: Default::default() }
     }
 
     /// This store with `creator` making its new private files and folders.
@@ -315,6 +364,18 @@ impl Store {
     pub fn home_dir(&self, name: &str) -> Result<PathBuf> {
         Ok(self.app_dir(name)?.join("home"))
     }
+    /// Linux layout: where a title's changes to its own app folder are kept ([`crate::profile::AppChanges::Keep`]): its new
+    /// and changed files are in `files` below it. (On Windows the title's Sandboxie box keeps them.)
+    pub fn changes_dir(&self, name: &str) -> Result<PathBuf> {
+        Ok(self.app_dir(name)?.join("changes"))
+    }
+
+    /// Gives the stored files of a title the write right that an older zts took from them: a file without it could not be
+    /// changed in the title's own layer either. The contents stay as they are.
+    pub fn unlock_files(&self, name: &str) -> Result<()> {
+        set_read_only(&self.files_dir(name)?, false)
+    }
+
     pub fn profile_path(&self, name: &str) -> Result<PathBuf> {
         match &self.layout {
             Layout::Split { .. } => Ok(self.app_dir(name)?.join("profile.toml")),
@@ -615,7 +676,7 @@ impl Store {
     }
 
     fn verified_path(&self, name: &str) -> Result<PathBuf> {
-        Ok(self.title_state_dir(name)?.join("verified.json"))
+        Ok(self.title_state_dir(name)?.join(VERIFIED_FILE))
     }
 
     /// What the last passed check of the title's files saw, if it was kept.
@@ -656,13 +717,21 @@ impl Store {
     /// [`Store::add_app`] with the title's mode: `silent` is written into its profile in the same step that
     /// creates it (`zts add --silent`), so the title never exists in a half-set state.
     pub fn add_app_opts(&self, name: &str, source: &Path, executable: Option<&str>, kind: AppKind, silent: bool) -> Result<Profile> {
+        self.add_app_parts(name, source, &[], executable, kind, silent)
+    }
+
+    /// [`Store::add_app_opts`] for a single file that needs some of its neighbours: `parts` are the names of files next
+    /// to `source` that are copied with it (the archives of an installer that lies in a downloads folder).
+    pub fn add_app_parts(&self, name: &str, source: &Path, parts: &[String], executable: Option<&str>, kind: AppKind, silent: bool) -> Result<Profile> {
         validate_name(name).map_err(|e| ZtsError::Usage(format!("app name: {e}")))?;
+        let behind = behind_link(source)?;
+        let source = behind.as_deref().unwrap_or(source);
         let src_meta = fs::symlink_metadata(source)
             .map_err(|e| ZtsError::io(format!("reading {}", source.display()), e))?;
         let exe_rel = match (src_meta.is_dir(), executable) {
-            (true, Some(e)) => e.to_string(),
+            (true, Some(e)) => crate::programs::inside(e, kind),
             (true, None) => return Err(ZtsError::Usage("--exe <relative path> is required when adding a directory".into())),
-            (false, Some(e)) => e.to_string(),
+            (false, Some(e)) => crate::programs::inside(e, kind),
             (false, None) => source
                 .file_name()
                 .and_then(|n| n.to_str())
@@ -670,9 +739,27 @@ impl Store {
                 .to_string(),
         };
         // Judged before anything in the store is created or locked: the name is what the copy is joined with.
-        validate_import_path(&exe_rel).map_err(|e| ZtsError::Validation(vec![format!("--exe: {e}")]))?;
+        // (Only Linux itself reads the name of a Linux app's program.)
+        let judge = if cfg!(unix) && kind == AppKind::Linux { validate_relative_path } else { validate_import_path };
+        judge(&exe_rel).map_err(|e| ZtsError::Validation(vec![format!("--exe: {e}")]))?;
         if !src_meta.is_dir() && exe_rel.contains('/') {
             return Err(ZtsError::Validation(vec![format!("--exe: {exe_rel:?}: a single file is added under one file name, without folders")]));
+        }
+        if src_meta.is_dir() && !parts.is_empty() {
+            return Err(ZtsError::Usage("--with goes with a single file; a folder is added with everything in it".into()));
+        }
+        let mut names = vec![exe_rel.to_lowercase()];
+        for part in parts {
+            let refused = |why: String| ZtsError::Validation(vec![format!("--with: {part:?}: {why}")]);
+            validate_import_path(part).map_err(refused)?;
+            if part.contains('/') || names.contains(&part.to_lowercase()) {
+                return Err(refused("must be the name of another file next to the added one, given once".into()));
+            }
+            let there = source.with_file_name(part);
+            if !fs::symlink_metadata(&there).map_err(|e| ZtsError::io(format!("reading {}", there.display()), e))?.is_file() {
+                return Err(refused("is not a regular file".into()));
+            }
+            names.push(part.to_lowercase());
         }
         let _lock = self.lock_change(name)?;
         self.sweep_tombstones(name);
@@ -716,12 +803,32 @@ impl Store {
         };
         let result = (|| {
             create_private_dir_with(self.pc(), &meta_dir)?;
+            if let Layout::Windows { .. } = &self.layout {
+                // From here to the id below this is an add that can be cut off: `tidy` finds its files by this.
+                atomic_write_with(self.pc(), &meta_dir.join(ADDING_MARKER), tid_of(&app_dir).as_bytes())?;
+            }
             create_private_dir_with(self.pc(), &app_dir)?;
+            let mut need = size_of(source)?;
+            for part in parts {
+                need += size_of(&source.with_file_name(part))?;
+            }
+            if !crate::disk::copies_share_data(&app_dir) {
+                room_for(need, crate::disk::free_space(&app_dir))?;
+            }
+            let copied = self.progress(Step::Copying, need);
+            let mut made = HashMap::new();
             if src_meta.is_dir() {
-                copy_tree(source, &files)?;
+                #[cfg(unix)]
+                let made_now = copy_tree(source, &files, &copied)?;
+                #[cfg(not(unix))]
+                let made_now = copy_tree_following(source, &files, &copied)?;
+                made = made_now;
             } else if src_meta.is_file() {
                 create_private_dir_with(self.pc(), &files)?;
-                copy_file(source, &files.join(&exe_rel))?;
+                copy_file(source, &files.join(&exe_rel), &copied)?;
+                for part in parts {
+                    copy_file(&source.with_file_name(part), &files.join(part), &copied)?;
+                }
             } else {
                 return Err(ZtsError::Usage(format!("{} is not a regular file or directory", source.display())));
             }
@@ -733,8 +840,19 @@ impl Store {
             if kind == AppKind::Linux {
                 make_programs_runnable(&files, &exe)?;
             }
-            // One read of every file: the entry point's hash is the one in the manifest.
-            let manifest = Manifest::generate(&files)?;
+            // A file from a disc (or an older copy of zts's) is read-only at its source. (A copy that zts writes itself is
+            // not, and this look at every file costs seconds on Windows.)
+            if cfg!(unix) {
+                set_read_only(&files, false)?;
+            }
+            // One read of every file: the entry point's hash is the one in the manifest, and the first check of the new
+            // app knows what was read here.
+            if need > WORTH_A_PAUSE {
+                // Files that were written this moment would be read once more by that check.
+                std::thread::sleep(crate::preflight::SETTLED + std::time::Duration::from_millis(200));
+            }
+            let checked = self.progress(Step::Checking, need);
+            let (manifest, seen) = Manifest::generate_telling(&files, &made, &|bytes| checked.add(bytes))?;
             let sha = match manifest.files.get(&exe_rel) {
                 Some(ManifestEntry::File { sha256, .. }) => sha256.clone(),
                 _ => sha256_file(&exe).map_err(|e| ZtsError::io("hashing executable", e))?,
@@ -743,14 +861,14 @@ impl Store {
             profile.policy.silent = silent;
             profile.validate()?;
             manifest.save_with(self.pc(), &meta_dir.join("manifest.json"))?;
+            seen.save_with(self.pc(), &meta_dir.join(VERIFIED_FILE))?;
             atomic_write_with(self.pc(), &meta_dir.join("profile.toml"), profile.to_toml_string()?.as_bytes())?;
             create_private_dir_with(self.pc(), &home)?;
             create_private_dir_with(self.pc(), &mods)?;
-            make_read_only(&files)?;
             if let Layout::Windows { .. } = &self.layout {
                 // The tid file is the commit point: a title without it does not exist.
-                let tid = app_dir.file_name().and_then(|n| n.to_str()).expect("tid dir name");
-                atomic_write_with(self.pc(), &meta_dir.join("tid"), tid.as_bytes())?;
+                atomic_write_with(self.pc(), &meta_dir.join("tid"), tid_of(&app_dir).as_bytes())?;
+                let _ = fs::remove_file(meta_dir.join(ADDING_MARKER));
             }
             Ok(profile)
         })();
@@ -790,7 +908,7 @@ impl Store {
         let dir = self.mods_dir(app)?.join(mod_name);
         create_private_dir_with(self.pc(), &dir)?;
         let dest = dir.join(&fname);
-        copy_file(file, &dest)?;
+        copy_file(file, &dest, &self.progress(Step::Copying, meta.len()))?;
         let sha = sha256_file(&dest).map_err(|e| ZtsError::io("hashing mod", e))?;
         make_read_only(&dest)?;
         profile.mods.push(ModEntry { name: mod_name.to_string(), path: fname, sha256: sha });
@@ -805,6 +923,77 @@ impl Store {
     /// checked that the program is in the title's box; every launch checks it again.
     pub fn set_program(&self, app: &str, program: Option<&str>) -> Result<Profile> {
         self.change_profile(app, |p| p.app.program = program.map(str::to_string))
+    }
+
+    /// The added files whose place in zts's store is too long for most Windows programs (260 characters and more), relative
+    /// to the app folder. zts itself copies and checks them; a program that opens them by their whole path does not find
+    /// them. None in the Linux layout.
+    pub fn too_long_paths(&self, app: &str) -> Result<Vec<String>> {
+        const LONGEST: usize = 259;
+        if self.windows_root().is_none() {
+            return Ok(Vec::new());
+        }
+        let before = self.files_dir(app)?.to_string_lossy().encode_utf16().count() + 1;
+        let files = self.load_manifest(app)?.map(|m| m.files).unwrap_or_default();
+        Ok(files.into_iter().filter(|(path, entry)| matches!(entry, ManifestEntry::File { .. }) && before + path.encode_utf16().count() > LONGEST).map(|(path, _)| path).collect())
+    }
+
+    /// What the added files of this title hold that its system can start, relative to the app folder: the likeliest game
+    /// first, what only comes with games (uninstallers, runtimes, crash reporters) last.
+    pub fn added_programs(&self, app: &str) -> Result<Vec<String>> {
+        let kind = self.load_profile(app)?.app.kind;
+        let files = self.files_dir(app)?;
+        let manifest = self.load_manifest(app)?.ok_or_else(|| ZtsError::NotFound(format!("the manifest of {app:?}")))?;
+        let name_of = |path: &str| path.rsplit('/').next().unwrap_or_default().to_string();
+        let mut found: Vec<String> = manifest
+            .files
+            .iter()
+            .filter(|(path, entry)| {
+                matches!(entry, ManifestEntry::File { .. })
+                    && match kind {
+                        AppKind::Windows => programs::windows_file(&name_of(path)).is_some(),
+                        AppKind::Linux => programs::starts_on_linux(&files.join(path)),
+                    }
+            })
+            // (`best_first` reads whole paths, as an app sees them.)
+            .map(|(path, _)| match kind {
+                AppKind::Windows => format!("C:\\{}", path.replace('/', "\\")),
+                AppKind::Linux => format!("/{path}"),
+            })
+            .collect();
+        found = programs::best_first(found, app);
+        let mut found: Vec<String> = match kind {
+            AppKind::Windows => found.iter().map(|p| p[3..].replace('\\', "/")).collect(),
+            AppKind::Linux => found.iter().map(|p| p[1..].to_string()).collect(),
+        };
+        found.sort_by_key(|path| {
+            let name = name_of(path);
+            let game = match kind {
+                AppKind::Windows => programs::is_program_name(&name) || programs::windows_file(&name) == Some(programs::WindowsFile::Script) || programs::is_installer_name(&name),
+                AppKind::Linux => programs::is_linux_program_name(&name),
+            };
+            !game || path.split('/').any(programs::is_skipped_folder)
+        });
+        Ok(found)
+    }
+
+    /// Makes another program of the added files the one that a run starts. Its hash comes from the manifest, so the check
+    /// before each launch holds for it as it did for the first.
+    pub fn set_added_program(&self, app: &str, program: &str) -> Result<Profile> {
+        let program = crate::programs::inside(program, self.load_profile(app)?.app.kind);
+        if !self.added_programs(app)?.contains(&program) {
+            return Err(ZtsError::Usage(format!("{program:?} is not a program in the added files of {app:?} (see `zts programs {app}`)")));
+        }
+        let Some(ManifestEntry::File { sha256, .. }) = self.load_manifest(app)?.and_then(|m| m.files.get(&program).cloned()) else {
+            return Err(ZtsError::NotFound(format!("{program:?} in the manifest of {app:?}")));
+        };
+        self.change_profile(app, |p| {
+            p.app.program = None;
+            if p.app.executable != program {
+                (p.app.executable, p.app.sha256) = (program, sha256);
+                p.app.args.clear();
+            }
+        })
     }
 
     /// Changes the stored profile of a title. A result that is not a valid profile is refused and nothing is written.
@@ -872,7 +1061,7 @@ impl Store {
                 // stops halfway leaves the renamed folder, named in the error and swept by the next add/remove.
                 let tomb = data.join("apps").join(format!(".{name}.removed-{}", std::process::id()));
                 fs::rename(self.app_dir(name)?, &tomb).map_err(|e| ZtsError::io(format!("taking app {name:?} out of the store"), e))?;
-                remove_tree(&tomb).map_err(|e| {
+                remove_title_tree(&tomb).map_err(|e| {
                     ZtsError::Sandbox(format!("app {name:?} is removed from the store, but its old files could not all be deleted ({e}); they are in {}: delete that folder by hand", tomb.display()))
                 })
             }
@@ -921,6 +1110,76 @@ impl Store {
         }
     }
 
+    /// Takes away what an add left that was cut off (the computer went off, zts was ended): a copy that may fill the disk,
+    /// and on Windows a folder that belongs to no title, which refuses every launch. An add that still runs is left
+    /// alone: it holds the lock that is taken here. What may hold somebody's saves is left alone too. This is
+    /// housekeeping: whatever fails is tried again the next time.
+    pub fn tidy(&self) {
+        match &self.layout {
+            Layout::Split { .. } => self.tidy_staging(),
+            Layout::Windows { .. } => {
+                if !self.look_for_cut_off_adds() {
+                    return;
+                }
+                if let Ok(_lock) = self.lock_exclusive() {
+                    self.tidy_titles();
+                }
+            }
+        }
+    }
+
+    fn tidy_staging(&self) {
+        for e in fs::read_dir(self.apps_root()).into_iter().flatten().flatten() {
+            let folder = e.file_name().to_string_lossy().into_owned();
+            let Some((name, _)) = folder.strip_prefix('.').and_then(|n| n.split_once(".staging-")) else { continue };
+            if let Ok(_lock) = self.lock_change(name) {
+                let _ = remove_title_tree(&e.path());
+            }
+        }
+    }
+
+    /// Whether there may be something for [`Store::tidy_titles`], without a lock and without writing.
+    fn look_for_cut_off_adds(&self) -> bool {
+        self.orphan_app_dirs().is_ok_and(|o| !o.is_empty()) || !self.folders_without_id().is_empty()
+    }
+
+    /// Windows layout: the title folders that hold no id.
+    fn folders_without_id(&self) -> Vec<PathBuf> {
+        let titles = self.titles_dir().and_then(|t| fs::read_dir(t).ok());
+        titles.into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.is_dir() && !p.join("tid").exists()).collect()
+    }
+
+    /// Windows layout, with the store's exclusive lock held.
+    fn tidy_titles(&self) {
+        // Without a list of the titles nothing is known to belong to none.
+        let Ok(known) = self.title_map() else { return };
+        let apps = self.apps_root();
+        for folder in self.folders_without_id() {
+            let Ok(tid) = fs::read_to_string(folder.join(ADDING_MARKER)) else { continue };
+            let theirs = known.values().any(|t| *t == tid);
+            if is_title_id(&tid) && !theirs && remove_tree(&apps.join(&tid)).is_err() {
+                continue;
+            }
+            let _ = remove_tree(&folder);
+        }
+        // An older zts left no mark. The home is made after everything was copied, so a folder without one (or with an
+        // empty one) was never played.
+        for tid in self.orphan_app_dirs().unwrap_or_default() {
+            let played = fs::read_dir(apps.join(&tid).join("home")).is_ok_and(|mut home| home.next().is_some());
+            if is_title_id(&tid) && !played {
+                let _ = remove_tree(&apps.join(&tid));
+            }
+        }
+        if self.orphan_app_dirs().is_ok_and(|o| o.iter().all(|t| !is_title_id(t))) {
+            for folder in self.folders_without_id() {
+                let only_from_an_add = fs::read_dir(&folder).is_ok_and(|mut d| d.all(|e| e.is_ok_and(|e| ["manifest.json", "profile.toml", VERIFIED_FILE].iter().any(|f| e.file_name() == *f))));
+                if only_from_an_add {
+                    let _ = remove_tree(&folder);
+                }
+            }
+        }
+    }
+
     /// Linux layout: delete what an earlier remove of `name` renamed out of the store and could not finish deleting.
     fn sweep_tombstones(&self, name: &str) {
         let Layout::Split { data, .. } = &self.layout else { return };
@@ -928,7 +1187,7 @@ impl Store {
         let Ok(rd) = fs::read_dir(data.join("apps")) else { return };
         for e in rd.filter_map(|e| e.ok()) {
             if e.file_name().to_string_lossy().starts_with(&prefix) {
-                let _ = remove_tree(&e.path());
+                let _ = remove_title_tree(&e.path());
             }
         }
     }
@@ -1080,10 +1339,39 @@ pub(crate) fn atomic_write_with(creator: Option<&dyn PrivateCreate>, path: &Path
     fs::rename(&tmp, path).map_err(|e| ZtsError::io(format!("replacing {}", path.display()), e))
 }
 
+/// What copying `path` (a file, or a folder with everything below it) takes, in bytes.
+fn size_of(path: &Path) -> Result<u64> {
+    let what = |e| ZtsError::io(format!("reading {}", path.display()), e);
+    let meta = fs::symlink_metadata(path).map_err(what)?;
+    if !meta.is_dir() {
+        return Ok(if meta.is_file() { meta.len() } else { 0 });
+    }
+    let mut sum = 0;
+    for entry in fs::read_dir(path).map_err(what)? {
+        // (What the folder says of its entries is enough here, and on Windows it opens no file.)
+        let entry = entry.map_err(what)?;
+        let meta = entry.metadata().map_err(what)?;
+        sum += if meta.is_dir() { size_of(&entry.path())? } else if meta.is_file() { meta.len() } else { 0 };
+    }
+    Ok(sum)
+}
+
+/// Refuses an app of `need` bytes for a drive with `free` bytes: what is left must still hold saves and settings.
+fn room_for(need: u64, free: Option<u64>) -> Result<()> {
+    const LEFT_OVER: u64 = 200_000_000;
+    match free {
+        Some(free) if need.saturating_add(LEFT_OVER) > free => {
+            let full = io::Error::from_raw_os_error(if cfg!(windows) { 112 } else { 28 });
+            Err(ZtsError::io(format!("zts's copy of this app needs {}, and {} are free on its drive", crate::disk::readable_size(need), crate::disk::readable_size(free)), full))
+        }
+        _ => Ok(()),
+    }
+}
+
 /// Copy one file to a NEW name: the destination is created exclusively (`create_new`), so whatever is already at
 /// `dst` (a file, or a link to somewhere else) refuses the copy instead of being written through. The source's
 /// permission bits are kept on unix (a Linux program stays executable).
-fn copy_file(src: &Path, dst: &Path) -> Result<()> {
+fn copy_file(src: &Path, dst: &Path, copied: &Progress<'_>) -> Result<()> {
     if let Some(p) = dst.parent() {
         create_private_dir(p)?;
     }
@@ -1097,21 +1385,162 @@ fn copy_file(src: &Path, dst: &Path) -> Result<()> {
         opts.mode(from.metadata().map_err(what)?.permissions().mode() & 0o777);
     }
     let mut to = opts.open(dst).map_err(what)?;
-    // On Unix the kernel copies (or shares) the file; elsewhere a big buffer keeps a big installer quick.
-    #[cfg(unix)]
-    io::copy(&mut from, &mut to).map_err(what)?;
-    #[cfg(not(unix))]
-    {
-        use io::Write;
-        let mut to = io::BufWriter::with_capacity(1 << 20, &mut to);
-        io::copy(&mut from, &mut to).map_err(what)?;
-        to.flush().map_err(what)?;
-    }
+    copy_bytes(&mut from, &mut to, copied).map_err(what)?;
+    keep_date(&from, &to);
     to.sync_all().map_err(what)
 }
 
-/// Copy a directory tree without following symlinks; special files are refused.
-fn copy_tree(src: &Path, dst: &Path) -> Result<()> {
+/// Gives the copy `to` the date of the last change of `from`: some games load their files in that order. One to come, or
+/// from before 1970, is left out (a check would read such a file each time), and so is one that the drive refuses.
+fn keep_date(from: &fs::File, to: &fs::File) {
+    if let Some(date) = from.metadata().and_then(|m| m.modified()).ok().filter(|d| (std::time::UNIX_EPOCH..std::time::SystemTime::now()).contains(d)) {
+        let _ = to.set_modified(date);
+    }
+}
+
+/// [`copy_file`] that hashes what it writes, so that nothing has to read the copy: Windows' virus scanner looks at a new
+/// file each time it is opened. The mark of a download, which keeps .NET from loading a library, stays behind.
+#[cfg_attr(unix, allow(dead_code))]
+fn copy_hashing(src: &Path, dst: &Path, copied: &Progress<'_>) -> Result<String> {
+    struct Tee<'a>(&'a fs::File, &'a fs::File);
+    impl io::Read for Tee<'_> {
+        fn read(&mut self, piece: &mut [u8]) -> io::Result<usize> {
+            let n = self.0.read(piece)?;
+            io::Write::write_all(&mut self.1, &piece[..n])?;
+            Ok(n)
+        }
+    }
+    let what = |e| ZtsError::io(format!("copying {} to {}", src.display(), dst.display()), e);
+    let from = fs::File::open(src).map_err(what)?;
+    let to = fs::File::create_new(dst).map_err(what)?;
+    let hash = crate::hash::sha256_telling(Tee(&from, &to), &|bytes| copied.add(bytes)).map_err(what)?;
+    keep_date(&from, &to);
+    if to.metadata().map_err(what)?.len() > COPIED_AT_ONCE {
+        to.sync_all().map_err(what)?;
+    }
+    Ok(hash)
+}
+
+/// Copies what is left of `from`, a piece at a time.
+fn copy_bytes(from: &mut fs::File, to: &mut fs::File, copied: &Progress<'_>) -> io::Result<()> {
+    // On Unix the kernel copies (or shares) each piece; elsewhere a big buffer keeps a big file quick.
+    #[cfg(unix)]
+    const PIECE: u64 = 64 << 20;
+    #[cfg(not(unix))]
+    const PIECE: u64 = 8 << 20;
+    #[cfg(unix)]
+    let mut to = to;
+    #[cfg(not(unix))]
+    let mut to = io::BufWriter::with_capacity(1 << 20, to);
+    loop {
+        let n = io::copy(&mut io::Read::take(&mut *from, PIECE), &mut to)?;
+        if n == 0 {
+            #[cfg(not(unix))]
+            io::Write::flush(&mut to)?;
+            return Ok(());
+        }
+        copied.add(n);
+    }
+}
+
+/// Files up to this size are copied by the system in one step; a larger one would look as if nothing happened.
+const COPIED_AT_ONCE: u64 = 64 << 20;
+
+/// One file of a folder: a small one as the system copies files, a big one so that it can be told how far it is. Answers
+/// its hash if that was at hand.
+fn copy_plain(src: &Path, dst: &Path, big: bool, copied: &Progress<'_>) -> Result<Option<String>> {
+    if cfg!(windows) {
+        return copy_hashing(src, dst, copied).map(Some);
+    }
+    if big {
+        return copy_file(src, dst, copied).map(|()| None);
+    }
+    let what = |e| ZtsError::io(format!("copying {}", src.display()), e);
+    copied.add(fs::copy(src, dst).map_err(what)?);
+    // (The owner may change the dates of a file that is open for reading only, as one from a disc is.)
+    if let (Ok(from), Ok(to)) = (fs::File::open(src), fs::File::open(dst)) {
+        keep_date(&from, &to);
+    }
+    Ok(None)
+}
+
+/// Files to copy: from where, to where.
+type Copies = Vec<(PathBuf, PathBuf)>;
+
+/// Copies `files`, a few at a time but only one big one (a hard disk would only move back and forth between two), and
+/// answers the hashes that were at hand.
+fn copy_all(files: &Copies, copied: &Progress<'_>) -> Result<HashMap<PathBuf, String>> {
+    let one_big = std::sync::Mutex::new(());
+    let made = crate::preflight::each(files, |(src, dst)| {
+        let size = fs::symlink_metadata(src).map_err(|e| ZtsError::io(format!("copying {}", src.display()), e))?.len();
+        let _turn = (size > COPIED_AT_ONCE).then(|| one_big.lock().expect("no worker panics"));
+        copy_plain(src, dst, size > COPIED_AT_ONCE, copied)
+    })?;
+    Ok(files.iter().zip(made).filter_map(|((_, dst), hash)| Some((dst.clone(), hash?))).collect())
+}
+
+/// Copy a directory tree; special files are refused. A link stays the link it is. (On Windows links are followed, see
+/// [`copy_tree_following`].)
+#[cfg(unix)]
+fn copy_tree(src: &Path, dst: &Path, copied: &Progress<'_>) -> Result<HashMap<PathBuf, String>> {
+    let mut files = Vec::new();
+    copy_folders(src, dst, &mut files, None)?;
+    copy_all(&files, copied)
+}
+
+/// Where `path` leads when it is a link itself (a symbolic link, or a junction of Windows); `None` when it is not one.
+/// For a path the user chose: many keep their games on another drive and a link where they were.
+pub fn behind_link(path: &Path) -> Result<Option<PathBuf>> {
+    let reading = |p: &Path| fs::symlink_metadata(p).map_err(|e| ZtsError::io(format!("reading {}", p.display()), e));
+    if !reading(path)?.is_symlink() {
+        return Ok(None);
+    }
+    let link_to = |to: &Path, why: &str| format!("{} is a link to {}, {why}", path.display(), to.display());
+    let mut at = path.to_path_buf();
+    for _ in 0..16 {
+        let to = fs::read_link(&at).map_err(|e| ZtsError::io(format!("reading {}", at.display()), e))?;
+        // (Looking at a network path is already a request to that computer.)
+        let to = if cfg!(windows) { on_a_drive(&to).ok_or_else(|| ZtsError::Unsupported(link_to(&to, "which is not on a drive of this PC. Add the app from there itself")))? } else { to };
+        at = at.parent().map(|folder| folder.join(&to)).unwrap_or(to);
+        match fs::symlink_metadata(&at) {
+            Ok(meta) if meta.is_symlink() => {}
+            Ok(_) => return Ok(Some(at)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err(ZtsError::NotFound(link_to(&at, "which is not there. If it is on another drive, connect that first")));
+            }
+            Err(e) => return Err(ZtsError::io(format!("reading {}", at.display()), e)),
+        }
+    }
+    Err(ZtsError::Unsupported(link_to(&at, "and that to another link, without an end")))
+}
+
+/// The target of a Windows link without the prefix `\\\\?\\`; `None` for one on another computer or a device.
+fn on_a_drive(target: &Path) -> Option<PathBuf> {
+    let text = target.to_str()?;
+    let text = text.strip_prefix(r"\\?\").filter(|rest| rest.as_bytes().get(1) == Some(&b':')).unwrap_or(text);
+    (!text.starts_with(r"\\")).then(|| PathBuf::from(text))
+}
+
+/// [`copy_tree`] that puts what a link points to in its place. Only administrators make symbolic links on Windows, and
+/// the box would not follow a junction to where the files were. A link out of the folder is refused: it could pull
+/// anything of the user's into the sandbox.
+#[cfg_attr(unix, allow(dead_code))]
+fn copy_tree_following(src: &Path, dst: &Path, copied: &Progress<'_>) -> Result<HashMap<PathBuf, String>> {
+    let mut files = Vec::new();
+    copy_folders(src, dst, &mut files, Some(&mut Links { root: src, left: Vec::new() }))?;
+    copy_all(&files, copied)
+}
+
+/// What following links needs to know.
+struct Links<'a> {
+    /// The added folder.
+    root: &'a Path,
+    /// The folders that hold the links which led to where the copy is now, so that it never comes back to one of them.
+    left: Vec<PathBuf>,
+}
+
+/// Makes the folders and the links of the copy, and puts the files in `files`.
+fn copy_folders(src: &Path, dst: &Path, files: &mut Copies, mut links: Option<&mut Links<'_>>) -> Result<()> {
     create_private_dir(dst)?;
     let rd = fs::read_dir(src).map_err(|e| ZtsError::io(format!("reading {}", src.display()), e))?;
     for entry in rd {
@@ -1120,20 +1549,58 @@ fn copy_tree(src: &Path, dst: &Path) -> Result<()> {
         let to = dst.join(entry.file_name());
         let ft = entry.file_type().map_err(|e| ZtsError::io("stat", e))?;
         if ft.is_symlink() {
-            let target = fs::read_link(&from).map_err(|e| ZtsError::io("readlink", e))?;
-            #[cfg(unix)]
-            std::os::unix::fs::symlink(&target, &to).map_err(|e| ZtsError::io("creating symlink", e))?;
-            #[cfg(not(unix))]
-            return Err(ZtsError::Unsupported(format!("symlink {}", target.display())));
+            match links.as_deref_mut() {
+                Some(links) => copy_link(&from, &to, files, links)?,
+                None => copy_as_link(&from, &to)?,
+            }
         } else if ft.is_dir() {
-            copy_tree(&from, &to)?;
+            copy_folders(&from, &to, files, links.as_deref_mut())?;
         } else if ft.is_file() {
-            fs::copy(&from, &to).map_err(|e| ZtsError::io(format!("copying {}", from.display()), e))?;
+            files.push((from, to));
         } else {
             return Err(ZtsError::Usage(format!("refusing special file {}", from.display())));
         }
     }
     Ok(())
+}
+
+#[cfg(unix)]
+fn copy_as_link(from: &Path, to: &Path) -> Result<()> {
+    let target = fs::read_link(from).map_err(|e| ZtsError::io("readlink", e))?;
+    std::os::unix::fs::symlink(&target, to).map_err(|e| ZtsError::io("creating symlink", e))
+}
+
+#[cfg(not(unix))]
+fn copy_as_link(from: &Path, _: &Path) -> Result<()> {
+    Err(ZtsError::Unsupported(format!("{} is a link", from.display())))
+}
+
+/// What the link `from` points to, copied to `to`.
+fn copy_link(from: &Path, to: &Path, files: &mut Copies, links: &mut Links<'_>) -> Result<()> {
+    let what = |e| ZtsError::io(format!("following the link {}", from.display()), e);
+    let refused = |why: &str| {
+        let target = fs::read_link(from).map(|t| t.display().to_string()).unwrap_or_default();
+        ZtsError::Usage(format!("{} is a link to {target}, which {why}. Put the real file or folder in its place, or delete the link, and add the app again", from.display()))
+    };
+    let real = match fs::canonicalize(from) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(refused("does not exist")),
+        real => real.map_err(what)?,
+    };
+    if !real.starts_with(fs::canonicalize(links.root).map_err(what)?) {
+        return Err(refused("is outside the added folder"));
+    }
+    let here = fs::canonicalize(from.parent().unwrap_or(links.root)).map_err(what)?;
+    if links.left.iter().chain([&here]).any(|folder| folder.starts_with(&real)) {
+        return Err(refused("is a folder it is in"));
+    }
+    if !real.is_dir() {
+        files.push((real, to.to_path_buf()));
+        return Ok(());
+    }
+    links.left.push(here);
+    let done = copy_folders(&real, to, files, Some(links));
+    links.left.pop();
+    done
 }
 
 /// Give the right to run to the copied programs that lack it: `exe`, and every file that starts like a Linux program or
@@ -1159,17 +1626,38 @@ fn make_programs_runnable(path: &Path, exe: &Path) -> Result<()> {
 
 /// Clear write bits on regular files (dirs stay writable so `remove` works).
 fn make_read_only(path: &Path) -> Result<()> {
-    let meta = fs::symlink_metadata(path).map_err(|e| ZtsError::io("stat", e))?;
+    set_read_only(path, true)
+}
+
+/// Take the write right from every regular file at or below `path`, or give it (to the owner) where it is missing.
+fn set_read_only(path: &Path, on: bool) -> Result<()> {
+    let what = |e| ZtsError::io(format!("changing the rights of {}", path.display()), e);
+    let meta = fs::symlink_metadata(path).map_err(what)?;
     if meta.is_dir() {
-        for e in fs::read_dir(path).map_err(|e| ZtsError::io("reading dir", e))? {
-            make_read_only(&e.map_err(|e| ZtsError::io("dir entry", e))?.path())?;
+        for e in fs::read_dir(path).map_err(what)? {
+            set_read_only(&e.map_err(what)?.path(), on)?;
         }
     } else if meta.is_file() {
         let mut perm = meta.permissions();
-        perm.set_readonly(true);
-        fs::set_permissions(path, perm).map_err(|e| ZtsError::io("chmod", e))?;
+        #[cfg(unix)]
+        let locked = std::os::unix::fs::PermissionsExt::mode(&perm) & 0o200 == 0;
+        #[cfg(not(unix))]
+        let locked = perm.readonly();
+        if locked == on {
+            return Ok(());
+        }
+        #[cfg(unix)]
+        std::os::unix::fs::PermissionsExt::set_mode(&mut perm, if on { meta_mode(&meta) & !0o222 } else { meta_mode(&meta) | 0o200 });
+        #[cfg(not(unix))]
+        perm.set_readonly(on);
+        fs::set_permissions(path, perm).map_err(what)?;
     }
     Ok(())
+}
+
+#[cfg(unix)]
+fn meta_mode(meta: &fs::Metadata) -> u32 {
+    std::os::unix::fs::PermissionsExt::mode(&meta.permissions()) & 0o777
 }
 
 /// Delete a folder and everything in it. A folder that is already gone is not a failure: a retried remove must
@@ -1180,6 +1668,41 @@ fn remove_tree(path: &Path) -> Result<()> {
         other => other.map_err(|e| ZtsError::io(format!("removing {}", path.display()), e)),
     }
 }
+
+/// [`remove_tree`] for a Linux title: a sandboxed app can take its owner's rights from a folder it made, and overlayfs does
+/// that to its work folder. They go back first.
+fn remove_title_tree(path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    open_folders(path);
+    remove_tree(path)
+}
+
+/// Give the owner all rights to `dir` and every folder below it. Links are not followed; what fails shows in the delete.
+#[cfg(unix)]
+fn open_folders(dir: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    if !fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir()) {
+        return;
+    }
+    let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+    for e in fs::read_dir(dir).into_iter().flatten().flatten() {
+        open_folders(&e.path());
+    }
+}
+
+/// Reading an app of this size takes longer than letting its files settle.
+const WORTH_A_PAUSE: u64 = 4_000_000_000;
+
+/// The id of a Windows title from its folder under `apps\`.
+fn tid_of(app_dir: &Path) -> &str {
+    app_dir.file_name().and_then(|n| n.to_str()).expect("tid dir name")
+}
+
+/// What the last passed check of a title's files saw ([`Verified`]).
+const VERIFIED_FILE: &str = "verified.json";
+
+/// In a Windows title's folder while `zts add` is still copying: the id its files are under.
+const ADDING_MARKER: &str = "adding";
 
 /// Written into a Windows title's folder once `zts remove` has started taking it apart.
 const REMOVING_MARKER: &str = "removing";
@@ -1230,17 +1753,88 @@ mod tests {
     #[test]
     fn an_entry_point_windows_would_read_as_another_place_is_refused_before_anything_is_created() {
         // On Windows `Path::join` replaces the base for a drive-relative name (`C:x`), `name:stream` names an
-        // alternate data stream and `CON` is a device. The same rules hold on every OS, before any file is made.
+        // alternate data stream and `CON` is a device. The same rules hold for a Windows app on every OS, before any
+        // file is made.
         let root = std::env::temp_dir().join(format!("zts-store-winrel-{}", random_token()));
         let src = root.join("src");
         fs::create_dir_all(&src).unwrap();
         fs::write(src.join("game.sh"), b"x").unwrap();
         let store = Store::under(&root.join("zts"));
         for bad in ["C:game.exe", "c:sub/game.exe", "game.exe:evil", "sub/x:y/game.exe", "CON", "data/nul.txt", "Game.exe.", "Game.exe ", "a<b.exe", "a|b", "a\"b"] {
-            let r = store.add_app("t", &src, Some(bad), AppKind::Linux);
-            assert!(matches!(r, Err(ZtsError::Validation(_))), "{bad:?}: {r:?}");
+            for kind in if cfg!(windows) { vec![AppKind::Windows, AppKind::Linux] } else { vec![AppKind::Windows] } {
+                let r = store.add_app("t", &src, Some(bad), kind);
+                assert!(matches!(r, Err(ZtsError::Validation(_))), "{bad:?}: {r:?}");
+            }
         }
         assert!(!root.join("zts").exists(), "a refused add touches nothing in the store");
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A game's program is often called like the game, and Linux has no rules of Windows for that.
+    #[cfg(unix)]
+    #[test]
+    fn a_linux_program_may_have_any_name_linux_allows() {
+        let root = std::env::temp_dir().join(format!("zts-store-names-{}", random_token()));
+        let src = root.join("src");
+        let store = Store::under(&root.join("zts"));
+        for (n, exe) in ["Space Game: Part 2.x86_64", "Act 1: \"Home\"/play <now>.sh", "aux", "Wait."].into_iter().enumerate() {
+            fs::create_dir_all(src.join(exe).parent().unwrap()).unwrap();
+            fs::write(src.join(exe), b"#!/bin/sh\n").unwrap();
+            let name = format!("g{n}");
+            store.add_app(&name, &src, Some(exe), AppKind::Linux).unwrap();
+            assert_eq!(store.load_profile(&name).unwrap().app.executable, exe);
+            store.add_app(&format!("f{n}"), &src.join(exe), None, AppKind::Linux).unwrap();
+        }
+        assert!(store.add_app("out", &src, Some("../src/aux"), AppKind::Linux).is_err());
+        assert!(store.add_app("abs", &src, Some("/bin/sh"), AppKind::Linux).is_err());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// The sandbox decides what an app may change, not the mode of the stored copy: a file without the write right could not
+    /// be changed in the app's own layer either. A store of an older zts holds files without it.
+    #[test]
+    fn the_stored_files_can_be_changed_in_the_apps_own_layer() {
+        let root = std::env::temp_dir().join(format!("zts-store-writable-{}", random_token()));
+        let src = root.join("game");
+        fs::create_dir_all(src.join("data")).unwrap();
+        for f in ["game.sh", "data/settings.ini"] {
+            fs::write(src.join(f), b"#!/bin/sh\n").unwrap();
+            let mut perm = fs::metadata(src.join(f)).unwrap().permissions();
+            perm.set_readonly(true);
+            fs::set_permissions(src.join(f), perm).unwrap();
+        }
+        let store = Store::under(&root.join("zts"));
+        store.add_app("g", &src, Some("game.sh"), AppKind::Linux).unwrap();
+        let files = store.files_dir("g").unwrap();
+        let locked = |f: &str| fs::metadata(files.join(f)).unwrap().permissions().readonly();
+        assert!(!locked("game.sh") && !locked("data/settings.ini"), "a file from a disc is read-only at its source");
+
+        make_read_only(&files).unwrap();
+        assert!(locked("data/settings.ini"));
+        store.unlock_files("g").unwrap();
+        assert!(!locked("game.sh") && !locked("data/settings.ini"));
+        store.remove_app("g").unwrap();
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// An app can take its own rights away from a folder it made (the file system of its layer does that too).
+    #[cfg(unix)]
+    #[test]
+    fn remove_deletes_folders_that_cannot_be_read() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("zts-store-unreadable-{}", random_token()));
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("game.sh"), b"#!/bin/sh\n").unwrap();
+        let store = Store::under(&root.join("zts"));
+        store.add_app("g", &root.join("game.sh"), None, AppKind::Linux).unwrap();
+        let changes = store.changes_dir("g").unwrap();
+        fs::create_dir_all(changes.join("work/work/deep")).unwrap();
+        fs::write(changes.join("work/work/deep/f"), b"x").unwrap();
+        for d in ["work/work/deep", "work/work"] {
+            fs::set_permissions(changes.join(d), fs::Permissions::from_mode(0o0)).unwrap();
+        }
+        store.remove_app("g").unwrap();
+        assert!(!changes.exists());
         fs::remove_dir_all(&root).unwrap();
     }
 
@@ -1281,8 +1875,9 @@ mod tests {
             fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
         }
         let store = Store::under(&root.join("zts"));
-        for bad in ["sub/game.sh", "C:game.sh", "game.sh:s"] {
-            let r = store.add_app("t", &exe, Some(bad), AppKind::Linux);
+        // (The last two would be plain names on Linux, for a Linux app.)
+        for (bad, kind) in [("sub/game.sh", AppKind::Linux), ("sub/game.exe", AppKind::Windows), ("C:game.exe", AppKind::Windows), ("game.exe:s", AppKind::Windows)] {
+            let r = store.add_app("t", &exe, Some(bad), kind);
             assert!(matches!(r, Err(ZtsError::Validation(_))), "{bad:?}: {r:?}");
         }
         store.add_app("t", &exe, Some("renamed.sh"), AppKind::Linux).unwrap();
@@ -1297,15 +1892,162 @@ mod tests {
         fs::remove_dir_all(&root).unwrap();
     }
 
+    /// An installer from a folder that holds other things too: only its own data files come along, next to it. Without
+    /// them it starts and then fails to unpack.
+    #[test]
+    fn an_installer_is_added_with_its_data_files_and_nothing_else() {
+        let root = std::env::temp_dir().join(format!("zts-store-parts-{}", random_token()));
+        fs::create_dir_all(root.join("folder.bin")).unwrap();
+        for (f, body) in [("setup.exe", "MZ"), ("fg-01.bin", "one"), ("fg-02.bin", "two"), ("private notes.txt", "mine")] {
+            fs::write(root.join(f), body).unwrap();
+        }
+        let exe = root.join("setup.exe");
+        let store = Store::under(&root.join("zts"));
+        let add = |name: &str, parts: &[&str]| store.add_app_parts(name, &exe, &parts.iter().map(|p| p.to_string()).collect::<Vec<_>>(), None, AppKind::Windows, false);
+
+        add("game", &["fg-01.bin", "fg-02.bin"]).unwrap();
+        let files = store.files_dir("game").unwrap();
+        let mut copied: Vec<String> = fs::read_dir(&files).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+        copied.sort();
+        assert_eq!(copied, ["fg-01.bin", "fg-02.bin", "setup.exe"]);
+        assert_eq!(fs::read(files.join("fg-02.bin")).unwrap(), b"two");
+        assert_eq!(store.load_profile("game").unwrap().app.executable, "setup.exe");
+        assert_eq!(store.load_manifest("game").unwrap().unwrap().files.len(), 3, "the data files are checked before each launch too");
+
+        // Only plain files that lie next to it, named once.
+        for bad in [&["../secret"][..], &["sub/a.bin"], &["missing.bin"], &["folder.bin"], &["SETUP.EXE"], &["fg-01.bin", "FG-01.bin"], &[""]] {
+            assert!(add("bad", bad).is_err(), "{bad:?}");
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("/etc/hostname", root.join("fg-03.bin")).unwrap();
+            assert!(add("bad", &["fg-03.bin"]).is_err(), "a link");
+        }
+        let parts = ["fg-01.bin".to_string()];
+        assert!(store.add_app_parts("bad", &root, &parts, Some("setup.exe"), AppKind::Windows, false).is_err(), "a folder brings its own files");
+        assert_eq!(store.list_apps().unwrap(), ["game"], "a refused add leaves nothing behind");
+        store.remove_app("game").unwrap();
+        fs::remove_dir_all(&root).unwrap();
+    }
+
     #[cfg(unix)]
+    /// Windows writes paths with `\\`, and its shells complete a typed one to `.\\bin\\Game.exe`.
+    #[test]
+    fn a_program_is_named_the_way_windows_writes_paths() {
+        let dir = std::env::temp_dir().join(format!("zts-inside-{}", random_token()));
+        let src = dir.join("src");
+        fs::create_dir_all(src.join("bin")).unwrap();
+        fs::write(src.join("bin/Game.exe"), b"MZ").unwrap();
+        fs::write(src.join("bin/Other.exe"), b"MZ").unwrap();
+        fs::write(src.join("run"), b"\x7fELF").unwrap();
+        for store in [Store::under(&dir.join("split")), Store::windows(&dir.join("win"))] {
+            let profile = store.add_app("demo", &src, Some(".\\bin\\Game.exe"), AppKind::Windows).unwrap();
+            assert_eq!(profile.app.executable, "bin/Game.exe");
+            assert_eq!(store.set_added_program("demo", "bin\\Other.exe").unwrap().app.executable, "bin/Other.exe");
+            for bad in ["..\\src\\run", "\\bin\\Game.exe", "bin\\\\Game.exe", ".\\"] {
+                assert!(store.add_app("bad", &src, Some(bad), AppKind::Windows).is_err(), "{bad}");
+            }
+        }
+        let store = Store::under(&dir.join("split"));
+        assert_eq!(store.add_app("lin", &src, Some("./run"), AppKind::Linux).unwrap().app.executable, "run");
+        assert!(store.add_app("lin2", &src, Some("bin\\Game.exe"), AppKind::Linux).is_err(), "a letter like any other there");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A game of 100 GB is not copied for ten minutes to say then that the drive is full.
+    #[test]
+    fn an_app_that_does_not_fit_is_refused_before_anything_is_copied() {
+        let full = |need, free| room_for(need, free).err().map(|e| e.to_string()).unwrap_or_default();
+        assert_eq!(full(5_000_000_000, Some(9_000_000_000)), "");
+        assert_eq!(full(5_000_000_000, None), "", "a drive that does not say how much room it has is tried");
+        let e = full(45_200_000_000, Some(12_000_000_000));
+        assert!(e.contains("45.2 GB") && e.contains("12.0 GB"), "{e}");
+        assert!(e.contains(if cfg!(windows) { "(os error 112)" } else { "(os error 28)" }), "the launcher knows a full disk by it: {e}");
+        // A drive with no room to spare is no good either: the app still writes its saves.
+        assert!(!full(5_000_000_000, Some(5_000_000_001)).is_empty());
+
+        let src = std::env::temp_dir().join(format!("zts-store-size-{}", random_token()));
+        fs::create_dir_all(src.join("data/deep")).unwrap();
+        fs::write(src.join("Game.exe"), vec![0; 1000]).unwrap();
+        fs::write(src.join("data/deep/a.pak"), vec![0; 2345]).unwrap();
+        assert_eq!(size_of(&src).unwrap(), 3345);
+        assert_eq!(size_of(&src.join("Game.exe")).unwrap(), 1000);
+        let _ = fs::remove_dir_all(&src);
+    }
+
+    /// Bethesda's games load their add-ons in the order of the files' dates.
+    #[test]
+    fn a_copied_file_keeps_the_date_it_was_last_changed() {
+        let root = std::env::temp_dir().join(format!("zts-store-dates-{}", random_token()));
+        let src = root.join("src");
+        fs::create_dir_all(src.join("Data")).unwrap();
+        let old = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_300_000_000);
+        for file in ["game.sh", "Data/Master.esm"] {
+            fs::write(src.join(file), b"#!/bin/sh\n").unwrap();
+            fs::File::options().write(true).open(src.join(file)).unwrap().set_modified(old).unwrap();
+        }
+        let store = Store::under(&root.join("zts"));
+        store.add_app("folder", &src, Some("game.sh"), AppKind::Linux).unwrap();
+        store.add_app("file", &src.join("game.sh"), None, AppKind::Linux).unwrap();
+        for (app, file) in [("folder", "game.sh"), ("folder", "Data/Master.esm"), ("file", "game.sh")] {
+            let copy = store.files_dir(app).unwrap().join(file);
+            assert_eq!(fs::metadata(&copy).unwrap().modified().unwrap(), old, "{app}: {file}");
+        }
+        // A date to come would make every later check read the file again.
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(900_000);
+        fs::File::options().write(true).open(src.join("game.sh")).unwrap().set_modified(later).unwrap();
+        store.add_app("later", &src, Some("game.sh"), AppKind::Linux).unwrap();
+        assert!(fs::metadata(store.files_dir("later").unwrap().join("game.sh")).unwrap().modified().unwrap() < later);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Windows' virus scanner looks at a new file each time it is opened: a folder of 30,000 files took three minutes.
+    #[test]
+    fn a_copy_that_was_hashed_as_it_was_made_is_not_read_again() {
+        let root = std::env::temp_dir().join(format!("zts-store-hashed-{}", random_token()));
+        fs::create_dir_all(root.join("app")).unwrap();
+        let big: Vec<u8> = (0..3_000_000u32).map(|i| ((i * 7) >> 3) as u8).collect();
+        fs::write(root.join("big"), &big).unwrap();
+        fs::write(root.join("empty"), b"").unwrap();
+        let progress = Progress { listener: None, step: Step::Copying, total: 0, done: 0.into() };
+        let mut made = std::collections::HashMap::new();
+        for file in ["big", "empty"] {
+            let to = root.join("app").join(file);
+            let hash = copy_hashing(&root.join(file), &to, &progress).unwrap();
+            assert_eq!(hash, sha256_file(&to).unwrap());
+            assert!(copy_hashing(&root.join(file), &to, &progress).is_err(), "never over something that is there");
+            made.insert(to, hash);
+        }
+        assert_eq!(fs::read(root.join("app/big")).unwrap(), big);
+        assert_eq!(progress.done.into_inner(), 3_000_000);
+        let read = std::sync::atomic::AtomicU64::new(0);
+        let count = |n| {
+            read.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+        };
+        let (with, _) = Manifest::generate_telling(&root.join("app"), &made, &count).unwrap();
+        assert_eq!(read.load(std::sync::atomic::Ordering::Relaxed), 3_000_000, "the listener still hears of every byte");
+        assert_eq!(with, Manifest::generate(&root.join("app")).unwrap());
+        // (Shown by a hash that is not the file's.)
+        made.insert(root.join("app/big"), "known".into());
+        let (with, _) = Manifest::generate_telling(&root.join("app"), &made, &count).unwrap();
+        assert!(matches!(&with.files["big"], ManifestEntry::File { sha256, .. } if sha256 == "known"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn a_copied_file_never_goes_through_something_already_at_its_destination() {
         let root = std::env::temp_dir().join(format!("zts-store-copynew-{}", random_token()));
         fs::create_dir_all(root.join("dest")).unwrap();
         fs::write(root.join("src.bin"), b"new").unwrap();
         fs::write(root.join("outside"), b"keep").unwrap();
-        std::os::unix::fs::symlink(root.join("outside"), root.join("dest").join("game.bin")).unwrap();
-        assert!(copy_file(&root.join("src.bin"), &root.join("dest").join("game.bin")).is_err());
+        let link = |to: &Path, at: &Path| {
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(to, at).unwrap();
+            #[cfg(windows)] // a symbolic link needs rights that a normal account does not have
+            fs::hard_link(to, at).unwrap();
+        };
+        link(&root.join("outside"), &root.join("dest").join("game.bin"));
+        assert!(copy_file(&root.join("src.bin"), &root.join("dest").join("game.bin"), &Store::under(&root).progress(Step::Copying, 0)).is_err());
         assert_eq!(fs::read(root.join("outside")).unwrap(), b"keep", "the link's target is untouched");
         fs::remove_dir_all(&root).unwrap();
     }
@@ -1507,6 +2249,99 @@ mod tests {
         assert_eq!(*calls.borrow(), ["asked"]);
         assert!(store.list_apps().unwrap().is_empty());
         assert!(!root.join("zts").join("apps").join(&tid).exists());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// The computer went off (or zts was ended) in the middle of `zts add`: what it had copied is taken away, on Linux by
+    /// whoever gets the lock that the add held, so one that still runs is left alone.
+    #[test]
+    #[cfg(unix)]
+    fn what_a_cut_off_add_left_is_taken_away_and_a_running_one_is_not() {
+        let (root, src, _) = win_store();
+        fs::write(src.join("game.sh"), b"#!/bin/sh\n").unwrap();
+        let store = Store::under(&root.join("linux"));
+        store.add_app("kept", &src, Some("game.sh"), AppKind::Linux).unwrap();
+        let apps = store.apps_root();
+        for half in [".demo.staging-1", ".busy.staging-2", ".not a name.staging-3"] {
+            fs::create_dir_all(apps.join(half).join("files")).unwrap();
+            fs::write(apps.join(half).join("files/data.pak"), b"half").unwrap();
+        }
+        let busy = store.lock_change("busy").unwrap();
+        store.tidy();
+        assert!(!apps.join(".demo.staging-1").exists());
+        assert!(apps.join(".busy.staging-2").exists() && apps.join(".not a name.staging-3").exists());
+        drop(busy);
+        store.tidy();
+        assert!(!apps.join(".busy.staging-2").exists());
+        assert_eq!(store.list_apps().unwrap(), ["kept"]);
+        assert!(store.files_dir("kept").unwrap().join("game.sh").exists());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// On Windows a cut-off add used to refuse every launch (an app folder that belongs to no title) and its own name.
+    #[test]
+    fn a_cut_off_add_blocks_neither_its_name_nor_the_other_titles() {
+        let (root, src, store) = win_store();
+        store.add_app("kept", &src, Some("Game.exe"), AppKind::Windows).unwrap();
+        let (apps, titles) = (store.apps_root(), store.titles_dir().unwrap());
+        let half = apps.join("0123456789abcdef");
+        let cut_off = |marked: bool| {
+            fs::create_dir_all(half.join("app/files")).unwrap();
+            fs::write(half.join("app/files/data.pak"), b"half").unwrap();
+            fs::create_dir_all(titles.join("demo")).unwrap();
+            fs::write(titles.join("demo/manifest.json"), b"{}").unwrap();
+            if marked {
+                fs::write(titles.join("demo/adding"), b"0123456789abcdef").unwrap();
+            }
+        };
+        cut_off(true);
+        let run = store.lock_for_run().unwrap();
+        store.tidy();
+        assert!(half.exists(), "not while the store is in use");
+        drop(run);
+        store.tidy();
+        assert!(!half.exists() && !titles.join("demo").exists());
+
+        // zts 0.1.2 left no mark: a folder without saves that belongs to no title is an unfinished copy.
+        cut_off(false);
+        store.tidy();
+        assert!(!half.exists() && !titles.join("demo").exists());
+
+        // Somebody's saves, a title that lost its id, and something that is not zts's are left for the user to judge.
+        let saves = apps.join("fedcba9876543210");
+        fs::create_dir_all(saves.join("home")).unwrap();
+        fs::write(saves.join("home/save"), b"level 9").unwrap();
+        fs::create_dir_all(apps.join("notes")).unwrap();
+        cut_off(false);
+        store.tidy();
+        assert!(!half.exists() && titles.join("demo").exists());
+        assert!(saves.join("home/save").exists() && apps.join("notes").exists() && store.app_dir("kept").unwrap().exists());
+        // A mark cannot name a folder that is a title's.
+        fs::write(titles.join("demo/adding"), store.title_id("kept").unwrap()).unwrap();
+        store.tidy();
+        assert!(store.app_dir("kept").unwrap().exists() && !titles.join("demo").exists());
+        store.add_app("demo", &src, Some("Game.exe"), AppKind::Windows).unwrap();
+        assert_eq!(store.list_apps().unwrap(), ["demo", "kept"]);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A game of 80 GB is copied for minutes: how far it is can be shown.
+    #[test]
+    fn an_add_tells_how_far_it_is() {
+        let (root, src, store) = win_store();
+        fs::write(src.join("data.pak"), vec![7u8; 5_000_000]).unwrap();
+        let told = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let heard = told.clone();
+        let store = store.with_progress(move |step, done, total| heard.lock().unwrap().push((step, done, total)));
+        store.add_app("demo", &src, Some("Game.exe"), AppKind::Windows).unwrap();
+        let told = told.lock().unwrap();
+        let size = size_of(&src).unwrap();
+        for step in [Step::Copying, Step::Checking] {
+            let of: Vec<_> = told.iter().filter(|(s, _, _)| *s == step).collect();
+            assert!(of.iter().all(|(_, done, total)| done <= total && *total == size), "{of:?}");
+            assert_eq!(of.last().unwrap().1, size, "{step:?}");
+        }
+        drop(told);
         fs::remove_dir_all(&root).unwrap();
     }
 
@@ -1796,7 +2631,7 @@ mod tests {
         fs::create_dir_all(&src).unwrap();
         fs::write(src.join("game.sh"), b"#!/bin/sh\n").unwrap();
         let data = root.join("data");
-        let with_runtime = |runtime: &str| Store { layout: Layout::Split { data: data.clone(), state: root.join("state"), runtime: root.join(runtime) }, creator: None };
+        let with_runtime = |runtime: &str| Store { layout: Layout::Split { data: data.clone(), state: root.join("state"), runtime: root.join(runtime) }, creator: None, progress: None };
         let (shell_a, shell_b) = (with_runtime("run-a"), with_runtime("run-b"));
         shell_a.add_app("a", &src, Some("game.sh"), AppKind::Linux).unwrap();
 
@@ -2045,6 +2880,170 @@ mod tests {
         assert_eq!(store.load_profile("demo").unwrap().app.program.as_deref(), Some(program), "a refused choice changes nothing");
         store.set_program("demo", None).unwrap();
         assert_eq!(store.load_profile("demo").unwrap().app.program, None);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// The wrong program picked at Add (a settings tool, a server) is changed without adding gigabytes again. What can be
+    /// picked comes from the files as they were added, and the picked one is pinned by its hash like the first one was.
+    #[test]
+    fn another_program_of_the_added_folder_can_be_the_one_that_starts() {
+        let root = std::env::temp_dir().join(format!("zts-store-{}", random_token()));
+        let src = root.join("src");
+        fs::create_dir_all(src.join("bin")).unwrap();
+        fs::create_dir_all(src.join("_CommonRedist")).unwrap();
+        for (file, body) in [("config.exe", "MZ config"), ("bin/Demo.exe", "MZ game"), ("_CommonRedist/vcredist_x64.exe", "MZ redist"), ("readme.txt", "text"), ("run.sh", "#!/bin/sh")] {
+            fs::write(src.join(file), body).unwrap();
+        }
+        let store = Store::under(&root.join("zts"));
+        store.add_app("demo", &src, Some("config.exe"), AppKind::Windows).unwrap();
+        store.change_profile("demo", |p| p.app.args = vec!["--of-the-first".into()]).unwrap();
+        store.set_program("demo", Some("C:\\Games\\game.exe")).unwrap();
+        assert_eq!(store.added_programs("demo").unwrap(), ["bin/Demo.exe", "config.exe", "_CommonRedist/vcredist_x64.exe"], "the game first, what only comes with it last");
+        store.set_added_program("demo", "bin/Demo.exe").unwrap();
+        let p = store.load_profile("demo").unwrap();
+        assert_eq!((p.app.executable.as_str(), p.app.program, p.app.args), ("bin/Demo.exe", None, vec![]));
+        assert_eq!(p.app.sha256, crate::hash::sha256_bytes(b"MZ game"));
+        for bad in ["readme.txt", "run.sh", "nothing.exe", "../demo/config.exe", "BIN/demo.exe"] {
+            assert!(store.set_added_program("demo", bad).is_err(), "{bad}");
+        }
+        assert_eq!(store.load_profile("demo").unwrap().app.executable, "bin/Demo.exe", "a refused choice changes nothing");
+        // the one that is set already is no change: its arguments stay
+        store.change_profile("demo", |p| p.app.args = vec!["--mine".into()]).unwrap();
+        store.set_added_program("demo", "bin/Demo.exe").unwrap();
+        assert_eq!(store.load_profile("demo").unwrap().app.args, ["--mine"]);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_linux_folder_offers_what_linux_can_start() {
+        let root = std::env::temp_dir().join(format!("zts-store-{}", random_token()));
+        let src = root.join("src");
+        fs::create_dir_all(src.join("lib")).unwrap();
+        for (file, body) in [("demo.x86_64", &b"\x7fELF...."[..]), ("server", b"\x7fELF...."), ("lib/libfoo.so.1", b"\x7fELF...."), ("play.sh", b"#!/bin/sh\n"), ("notes", b"just text"), ("game.exe", b"MZ")] {
+            fs::write(src.join(file), body).unwrap();
+        }
+        let store = Store::under(&root.join("zts"));
+        store.add_app("demo", &src, Some("server"), AppKind::Linux).unwrap();
+        assert_eq!(store.added_programs("demo").unwrap(), ["play.sh", "demo.x86_64", "server"]);
+        store.set_added_program("demo", "demo.x86_64").unwrap();
+        let file = store.files_dir("demo").unwrap().join("demo.x86_64");
+        assert_eq!(std::os::unix::fs::PermissionsExt::mode(&fs::metadata(file).unwrap().permissions()) & 0o100, 0o100, "it can be started");
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_windows_link_leads_to_a_drive_of_this_pc_or_nowhere() {
+        let to = |text: &str| on_a_drive(Path::new(text)).map(|p| p.to_str().unwrap().to_string());
+        for (target, is) in [(r"D:\Games\One", r"D:\Games\One"), (r"\\?\D:\Games\One", r"D:\Games\One"), (r"..\One", r"..\One")] {
+            assert_eq!(to(target).as_deref(), Some(is));
+        }
+        for target in [r"\\server\games", r"\\?\UNC\server\games", r"\\?\Volume{0}\", r"\\.\pipe\x"] {
+            assert_eq!(to(target), None, "{target}");
+        }
+    }
+
+    /// People keep their games on another drive and leave a link where they were: the added path is a link itself. What
+    /// it leads to is added, and the caller can tell which place that is.
+    #[test]
+    fn a_link_that_was_chosen_itself_is_added_as_what_it_leads_to() {
+        let root = std::env::temp_dir().join(format!("zts-store-{}", random_token()));
+        let store = Store::under(&root.join("zts"));
+        let real = root.join("other drive/Game");
+        fs::create_dir_all(&real).unwrap();
+        fs::write(real.join("game.exe"), b"MZ game").unwrap();
+        let link = root.join("Game");
+        #[cfg(unix)]
+        let link_to = |to: &Path, at: &Path| std::os::unix::fs::symlink(to, at).unwrap();
+        #[cfg(windows)] // a junction: a symbolic link needs rights that a normal account does not have
+        let link_to = |to: &Path, at: &Path| {
+            let made = std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(at).arg(to).output().unwrap();
+            assert!(made.status.success(), "{made:?}");
+        };
+        link_to(&real, &link);
+        assert_eq!(behind_link(&real).unwrap(), None);
+        assert_eq!(behind_link(&real.join("game.exe")).unwrap(), None);
+        assert_eq!(behind_link(&link).unwrap().unwrap(), real);
+        link_to(&link, &root.join("again"));
+        assert_eq!(behind_link(&root.join("again")).unwrap().unwrap(), real, "a link to a link");
+
+        store.add_app("game", &link, Some("game.exe"), AppKind::Windows).unwrap();
+        let files = store.files_dir("game").unwrap();
+        assert!(!fs::symlink_metadata(&files).unwrap().is_symlink());
+        assert_eq!(fs::read(files.join("game.exe")).unwrap(), b"MZ game");
+        #[cfg(unix)]
+        {
+            link_to(Path::new("other drive/Game/game.exe"), &root.join("start-game"));
+            store.add_app("single", &root.join("start-game"), None, AppKind::Windows).unwrap();
+            assert_eq!(store.load_profile("single").unwrap().app.executable, "game.exe", "the name of the real file");
+            link_to(&root.join("round"), &root.join("round"));
+            let e = behind_link(&root.join("round")).unwrap_err().to_string();
+            assert!(e.contains("link") && e.contains("round"), "{e}");
+        }
+
+        fs::rename(&real, root.join("moved")).unwrap();
+        let e = store.add_app("gone", &link, Some("game.exe"), AppKind::Windows).unwrap_err().to_string();
+        assert!(e.contains("is a link to") && e.contains("not there"), "{e}");
+        assert!(!store.list_apps().unwrap().contains(&"gone".to_string()));
+        fs::remove_dir_all(&root).ok();
+    }
+
+    /// A link inside a game folder: a copy without links (Windows makes them only for administrators) has what it points
+    /// to in its place. One that leads out of the folder could pull anything of the user's into the sandbox, and one that
+    /// leads back to a folder it lies in has no end: both are refused by name.
+    #[cfg(unix)]
+    #[test]
+    fn links_in_an_added_folder_are_followed_only_inside_it() {
+        use std::os::unix::fs::symlink;
+        let root = std::env::temp_dir().join(format!("zts-store-{}", random_token()));
+        let src = root.join("src");
+        fs::create_dir_all(src.join("data/maps")).unwrap();
+        fs::create_dir_all(root.join("private")).unwrap();
+        fs::write(src.join("data/maps/one.map"), b"map").unwrap();
+        fs::write(root.join("private/secret"), b"secret").unwrap();
+        symlink("data/maps", src.join("maps")).unwrap();
+        symlink(src.join("data/maps/one.map"), src.join("first.map")).unwrap();
+        let copy = |to: &str| copy_tree_following(&src, &root.join(to), &Progress { listener: None, step: Step::Copying, total: 0, done: 0.into() });
+        copy("a").unwrap();
+        for file in ["maps/one.map", "first.map", "data/maps/one.map"] {
+            assert_eq!(fs::read(root.join("a").join(file)).unwrap(), b"map", "{file}");
+            assert!(!fs::symlink_metadata(root.join("a").join(file)).unwrap().is_symlink());
+        }
+        assert!(!fs::symlink_metadata(root.join("a/maps")).unwrap().is_symlink());
+        for (n, target, says) in [(1, "../../private", "outside the added folder"), (2, "/etc/passwd", "outside the added folder"), (3, "..", "outside the added folder"), (4, "data", "a folder it is in"), (5, "nothing", "does not exist")] {
+            let link = src.join("data/link");
+            symlink(if n == 4 { src.join("data") } else { PathBuf::from(if n == 3 { "../.." } else { target }) }, &link).unwrap();
+            let e = copy(&format!("b{n}")).unwrap_err().to_string();
+            assert!(e.contains(says) && e.contains("link"), "{target}: {e}");
+            fs::remove_file(&link).unwrap();
+        }
+        // two links that lead to each other's folder
+        fs::create_dir_all(src.join("x")).unwrap();
+        fs::create_dir_all(src.join("y")).unwrap();
+        symlink("../y", src.join("x/to-y")).unwrap();
+        symlink("../x", src.join("y/to-x")).unwrap();
+        assert!(copy("c").unwrap_err().to_string().contains("a folder it is in"));
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Most Windows programs open no path of 260 characters or more, and zts's copy lies deeper than the original did.
+    #[test]
+    fn a_path_that_became_too_long_for_windows_programs_is_found() {
+        let (root, src, store) = win_store();
+        store.add_app("fine", &src, Some("Game.exe"), AppKind::Windows).unwrap();
+        assert_eq!(store.too_long_paths("fine").unwrap(), Vec::<String>::new());
+        let files = store.files_dir("fine").unwrap();
+        let room = 259 - files.as_os_str().len() - 1;
+        let deep = |len: usize| format!("{}/{}", "d".repeat(100), "f".repeat(len - 101));
+        fs::create_dir_all(src.join("d".repeat(100))).unwrap();
+        fs::write(src.join(deep(room)), b"x").unwrap();
+        fs::write(src.join(deep(room + 1)), b"x").unwrap();
+        store.add_app("deep", &src, Some("Game.exe"), AppKind::Windows).unwrap();
+        assert_eq!(store.too_long_paths("deep").unwrap(), [deep(room + 1)]);
+        // Linux has no such limit
+        let split = Store::under(&root.join("linux"));
+        split.add_app("deep", &src, Some("Game.exe"), AppKind::Windows).unwrap();
+        assert_eq!(split.too_long_paths("deep").unwrap(), Vec::<String>::new());
         fs::remove_dir_all(&root).unwrap();
     }
 }

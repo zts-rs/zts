@@ -166,6 +166,8 @@ pub trait Platform: Send + Sync {
     /// `None` while the process runs.
     fn exit_code(&self, p: ProcId) -> io::Result<Option<i32>>;
     fn current_process(&self) -> ProcId;
+    /// Give this process the processor before ordinary programs. What it starts does not inherit that.
+    fn go_first(&self) -> io::Result<()>;
     /// Start the watchdog of instance `instance_id`: this program again as `__watchdog <id>`, in no job (zts's
     /// is kill-on-close), with none of zts's handles and with zts's environment (`ZTS_HOME`).
     fn spawn_watchdog(&self, instance_id: &str) -> io::Result<Box<dyn Watchdog>>;
@@ -215,6 +217,8 @@ pub trait Platform: Send + Sync {
     fn run_probe(&self, box_name: &str, job: &dyn JobCtl, plan_file: &str, plan_sha: &str, nonce: &str, report: &dyn ReportServer) -> io::Result<Vec<u8>>;
     /// Desktop apps have no microphone access (`CapabilityAccessManager`).
     fn desktop_microphone_blocked(&self) -> bool;
+    /// Who made the drivers of the display adapters (`Microsoft` for the ones that every Windows has).
+    fn display_drivers(&self) -> Vec<String>;
 
     /// Whether the ETW session of title `tid` (`monitors::session_name`) is running.
     fn trace_session_running(&self, tid: &str) -> io::Result<bool>;

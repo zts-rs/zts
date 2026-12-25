@@ -2,7 +2,7 @@
 //! SHA-256 of the entry point, the file manifest of the whole app tree, mod
 //! hashes, and static PE inspection with `goblin`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -13,9 +13,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Result, ZtsError};
-use crate::hash::sha256_file;
+use crate::hash::{sha256_file, sha256_file_telling};
 use crate::policy::Severity;
 use crate::profile::{AppKind, Profile};
+use crate::programs::{windows_file, WindowsFile};
 
 pub const MANIFEST_VERSION: u32 = 1;
 /// The most of a PE file that is read to parse it (goblin needs the bytes in memory). An installer's payload does not
@@ -40,15 +41,31 @@ pub struct Manifest {
 impl Manifest {
     /// Walk `root` without following symlinks and hash every regular file.
     pub fn generate(root: &Path) -> Result<Manifest> {
-        Ok(Self::generate_knowing(root, None)?.0)
+        Ok(Self::generate_knowing(root, None, &|_| {})?.0)
+    }
+
+    /// The manifest of a copy that was made this moment. `made`: the files that were hashed as they were written, which
+    /// are not read again. Says how many more bytes are done (from several threads), and answers what it saw for the
+    /// first check of these files.
+    pub(crate) fn generate_telling(root: &Path, made: &HashMap<PathBuf, String>, read: &(dyn Fn(u64) + Sync)) -> Result<(Manifest, Verified)> {
+        Self::generate_from(root, None, made, read)
     }
 
     /// [`Manifest::generate`] that takes the hash of a file from `known` when the file still has the stamp it had when
     /// it was hashed. Also answers the stamps of what this look saw.
-    fn generate_knowing(root: &Path, known: Option<&Verified>) -> Result<(Manifest, Verified)> {
+    fn generate_knowing(root: &Path, known: Option<&Verified>, read: &(dyn Fn(u64) + Sync)) -> Result<(Manifest, Verified)> {
+        Self::generate_from(root, known, &HashMap::new(), read)
+    }
+
+    fn generate_from(root: &Path, known: Option<&Verified>, made: &HashMap<PathBuf, String>, read: &(dyn Fn(u64) + Sync)) -> Result<(Manifest, Verified)> {
         let mut files = BTreeMap::new();
-        let mut to_hash = Vec::new();
-        walk(root, root, &mut files, &mut to_hash)?;
+        let mut found = Vec::new();
+        walk(root, root, &mut files, &mut found)?;
+        let mut to_hash: Vec<ToHash> = each(&found, |(rel, path)| match fs::symlink_metadata(path) {
+            Ok(meta) if meta.is_file() => Ok((rel.clone(), path.clone(), meta)),
+            Ok(_) => Err(ZtsError::Preflight(vec![format!("{rel} changed while it was looked at")])),
+            Err(e) => Err(ZtsError::io(format!("stat {}", path.display()), e)),
+        })?;
         let mut stamps = Verified { version: VERIFIED_VERSION, files: BTreeMap::new() };
         let now = SystemTime::now();
         to_hash.retain(|(rel, _, meta)| {
@@ -58,7 +75,7 @@ impl Manifest {
             stamps.files.insert(rel.clone(), (seen, sha256));
             false
         });
-        for ((rel, _, meta), sha256) in to_hash.iter().zip(hash_all(&to_hash)?) {
+        for ((rel, _, meta), sha256) in to_hash.iter().zip(each(&to_hash, |(_, path, meta)| hash_of(path, meta, made, read))?) {
             if let Some(seen) = Stamp::of(meta, now) {
                 stamps.files.insert(rel.clone(), (seen, sha256.clone()));
             }
@@ -143,11 +160,13 @@ impl Verified {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Stamp(u64, u64, u64);
 
+/// How long ago a file must have changed for its times to say that it is still the same.
+pub(crate) const SETTLED: Duration = Duration::from_secs(3);
+
 impl Stamp {
     /// `None` when the times cannot be read, or are so close to `now` that a write right after this look could leave
     /// them as they are.
     fn of(meta: &fs::Metadata, now: SystemTime) -> Option<Stamp> {
-        const SETTLED: Duration = Duration::from_secs(3);
         #[cfg(unix)]
         let changed = {
             use std::os::unix::fs::MetadataExt;
@@ -165,36 +184,49 @@ impl Stamp {
 
 type ToHash = (String, PathBuf, fs::Metadata);
 
-/// The hashes of `files`, in their order. A few files are read at once: more than that gains nothing on an SSD and
-/// slows a hard disk down.
-fn hash_all(files: &[ToHash]) -> Result<Vec<String>> {
-    let readers = std::thread::available_parallelism().map_or(1, |n| n.get()).min(4).min(files.len());
-    let next = AtomicUsize::new(0);
-    let hashes = Mutex::new(vec![String::new(); files.len()]);
-    let failed: Mutex<Option<ZtsError>> = Mutex::new(None);
-    std::thread::scope(|s| {
-        for _ in 0..readers {
-            s.spawn(|| loop {
-                let i = next.fetch_add(1, Ordering::Relaxed);
-                let Some((_, path, _)) = files.get(i) else { return };
-                match sha256_file(path) {
-                    Ok(h) => hashes.lock().expect("no reader panics")[i] = h,
-                    Err(e) => {
-                        *failed.lock().expect("no reader panics") = Some(ZtsError::io(format!("hashing {}", path.display()), e));
-                        next.store(files.len(), Ordering::Relaxed);
-                        return;
-                    }
-                }
-            });
-        }
-    });
-    match failed.into_inner().expect("no reader panics") {
-        Some(e) => Err(e),
-        None => Ok(hashes.into_inner().expect("no reader panics")),
+/// The hash of one file: the one from `made`, or what reading it says.
+fn hash_of(path: &Path, meta: &fs::Metadata, made: &HashMap<PathBuf, String>, read: &(dyn Fn(u64) + Sync)) -> Result<String> {
+    if let Some(hash) = made.get(path) {
+        read(meta.len());
+        return Ok(hash.clone());
     }
+    sha256_file_telling(path, read).map_err(|e| ZtsError::io(format!("hashing {}", path.display()), e))
 }
 
-fn walk(root: &Path, dir: &Path, out: &mut BTreeMap<String, ManifestEntry>, files: &mut Vec<ToHash>) -> Result<()> {
+/// What `one` says about each of `files`, in their order; the first failure ends it. A few files are worked on at once:
+/// more than that gains nothing on an SSD and slows a hard disk down.
+pub(crate) fn each<T: Sync, R: Send>(files: &[T], one: impl Fn(&T) -> Result<R> + Sync) -> Result<Vec<R>> {
+    let workers = std::thread::available_parallelism().map_or(1, |n| n.get()).min(4).min(files.len());
+    let next = AtomicUsize::new(0);
+    let failed: Mutex<Option<ZtsError>> = Mutex::new(None);
+    let work = || {
+        let mut done = Vec::new();
+        loop {
+            let i = next.fetch_add(1, Ordering::Relaxed);
+            let Some(file) = files.get(i) else { return done };
+            match one(file) {
+                Ok(answer) => done.push((i, answer)),
+                Err(e) => {
+                    failed.lock().expect("no worker panics").get_or_insert(e);
+                    next.store(files.len(), Ordering::Relaxed);
+                    return done;
+                }
+            }
+        }
+    };
+    let mut done: Vec<(usize, R)> = std::thread::scope(|s| {
+        let workers: Vec<_> = (0..workers).map(|_| s.spawn(work)).collect();
+        workers.into_iter().flat_map(|w| w.join().expect("no worker panics")).collect()
+    });
+    if let Some(e) = failed.into_inner().expect("no worker panics") {
+        return Err(e);
+    }
+    done.sort_by_key(|(i, _)| *i);
+    Ok(done.into_iter().map(|(_, answer)| answer).collect())
+}
+
+/// What lies below `dir`: links and folders go to `out`, files (their path below `root`, and their path) to `files`.
+fn walk(root: &Path, dir: &Path, out: &mut BTreeMap<String, ManifestEntry>, files: &mut Vec<(String, PathBuf)>) -> Result<()> {
     let rd = fs::read_dir(dir).map_err(|e| ZtsError::io(format!("reading {}", dir.display()), e))?;
     let mut entries: Vec<_> = rd
         .collect::<std::io::Result<Vec<_>>>()
@@ -202,23 +234,18 @@ fn walk(root: &Path, dir: &Path, out: &mut BTreeMap<String, ManifestEntry>, file
     entries.sort_by_key(|e| e.file_name());
     for entry in entries {
         let path = entry.path();
-        let rel = rel_string(root, &path)?;
-        let meta = fs::symlink_metadata(&path)
-            .map_err(|e| ZtsError::io(format!("stat {}", path.display()), e))?;
-        let ft = meta.file_type();
+        let rel = rel_string(root, &path);
+        let ft = entry.file_type().map_err(|e| ZtsError::io(format!("stat {}", path.display()), e))?;
         if ft.is_symlink() {
             let target = fs::read_link(&path)
                 .map_err(|e| ZtsError::io(format!("readlink {}", path.display()), e))?;
-            let target = target
-                .to_str()
-                .ok_or_else(|| ZtsError::Preflight(vec![format!("non-UTF-8 symlink target: {rel}")]))?
-                .to_string();
+            let target = target.to_str().map_or_else(|| format!("\0{}", escaped(target.as_os_str())), str::to_string);
             out.insert(rel, ManifestEntry::Symlink { target });
         } else if ft.is_dir() {
             out.insert(rel, ManifestEntry::Dir);
             walk(root, &path, out, files)?;
         } else if ft.is_file() {
-            files.push((rel, path, meta));
+            files.push((rel, path));
         } else {
             return Err(ZtsError::Preflight(vec![format!(
                 "special file (device/fifo/socket) not allowed in app tree: {rel}"
@@ -228,12 +255,22 @@ fn walk(root: &Path, dir: &Path, out: &mut BTreeMap<String, ManifestEntry>, file
     Ok(())
 }
 
-fn rel_string(root: &Path, path: &Path) -> Result<String> {
+/// `path` below `root`, with `/` between the names. A name that is no Unicode (an old archive in another alphabet's
+/// encoding) follows a second `/`, escaped: no real path has an empty name in it, so the two never meet.
+fn rel_string(root: &Path, path: &Path) -> String {
     let rel = path.strip_prefix(root).expect("walk stays under root");
-    let parts: Option<Vec<&str>> = rel.components().map(|c| c.as_os_str().to_str()).collect();
-    parts
-        .map(|p| p.join("/"))
-        .ok_or_else(|| ZtsError::Preflight(vec![format!("non-UTF-8 file name: {}", rel.display())]))
+    let names: Vec<String> = rel.components().map(|c| c.as_os_str()).map(|name| name.to_str().map_or_else(|| format!("/{}", escaped(name)), str::to_string)).collect();
+    names.join("/")
+}
+
+/// The bytes of `name` as text: what is no Unicode as `\x94`, and a backslash doubled.
+fn escaped(name: &std::ffi::OsStr) -> String {
+    let mut text = String::new();
+    for chunk in name.as_encoded_bytes().utf8_chunks() {
+        text.push_str(&chunk.valid().replace('\\', "\\\\"));
+        chunk.invalid().iter().for_each(|byte| text.push_str(&format!("\\x{byte:02x}")));
+    }
+    text
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -304,7 +341,7 @@ fn shannon_entropy(data: &[u8]) -> f64 {
 
 /// The image part of the PE file at `path`: from its start to the end of its last section. What an installer appends
 /// behind it (often gigabytes) is data to Windows' loader too. `None` when the headers do not say where the image ends.
-fn read_pe_image(path: &Path, len: u64) -> std::io::Result<Option<Vec<u8>>> {
+pub(crate) fn read_pe_image(path: &Path, len: u64) -> std::io::Result<Option<Vec<u8>>> {
     use std::io::Read;
     let mut file = fs::File::open(path)?;
     let mut bytes = Vec::new();
@@ -327,12 +364,12 @@ fn read_pe_image(path: &Path, len: u64) -> std::io::Result<Option<Vec<u8>>> {
     Ok(Some(bytes))
 }
 
-/// [`inspect_pe`] of a file, without reading what lies behind the image. A file whose image alone does not parse (an old
-/// linker may put its debug data behind the image) is judged as a whole when it is small enough.
+/// [`inspect_pe`] of a file, without reading what lies behind the image. A file whose image alone cannot be read in full (an
+/// old linker may put its debug data behind the image) is judged as a whole when it is small enough.
 fn inspect_pe_file(path: &Path, len: u64) -> std::io::Result<PeReport> {
     if let Some(image) = read_pe_image(path, len)? {
         let report = inspect_pe(&image);
-        if image.len() as u64 == len || !report.findings.iter().any(|f| f.code == "pe.invalid") {
+        if image.len() as u64 == len || !report.findings.iter().any(|f| f.code == "pe.invalid" || f.code == "pe.unusual") {
             return Ok(report);
         }
     }
@@ -347,25 +384,79 @@ fn inspect_pe_file(path: &Path, len: u64) -> std::io::Result<PeReport> {
     })
 }
 
-/// Static inspection of a PE image. A parse failure is reported as a
-/// critical finding rather than an error so callers see one uniform report.
-pub fn inspect_pe(bytes: &[u8]) -> PeReport {
-    // The signature lies behind the image and is not verified here, only reported as present (from the header).
-    let mut opts = goblin::pe::options::ParseOptions::default();
-    opts.parse_attribute_certificates = false;
-    let pe = match goblin::pe::PE::parse_with_opts(bytes, &opts) {
-        Ok(pe) => pe,
-        Err(e) => {
-            return PeReport {
-                machine: 0,
-                is_64: false,
-                is_dll: false,
-                findings: vec![Finding::new(Severity::Critical, "pe.invalid", format!("not a valid PE image: {e}"))],
-            }
+/// The headers of a PE image, read by hand: only what Windows itself needs to start the program. The full parser is strict
+/// about tables that Windows ignores, and installers and copy-protected games are full of odd ones.
+struct PeHeaders {
+    machine: u16,
+    is_64: bool,
+    is_dll: bool,
+    entry: u32,
+    dotnet: bool,
+    signed: bool,
+    sections: Vec<PeSection>,
+}
+
+struct PeSection {
+    name: String,
+    start: u32,
+    size: u32,
+    raw_at: usize,
+    raw_len: usize,
+    flags: u32,
+}
+
+impl PeHeaders {
+    fn read(bytes: &[u8]) -> Option<Self> {
+        let u16_at = |at: usize| bytes.get(at..at + 2).map(|b| u16::from_le_bytes([b[0], b[1]]));
+        let u32_at = |at: usize| bytes.get(at..at + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+        let pe = u32_at(0x3c)? as usize;
+        if bytes.get(..2)? != b"MZ" || bytes.get(pe..pe.checked_add(4)?)? != b"PE\0\0" {
+            return None;
         }
+        let optional = pe + 24;
+        let is_64 = match u16_at(optional)? {
+            0x10b => false,
+            0x20b => true,
+            _ => return None,
+        };
+        let directories = optional + if is_64 { 112 } else { 96 };
+        let count = u32_at(directories - 4)? as usize;
+        let has = |n: usize| n < count && u32_at(directories + n * 8 + 4).is_some_and(|size| size > 0);
+        let table = optional + u16_at(pe + 20)? as usize;
+        let sections = (0..u16_at(pe + 6)? as usize).map(|i| {
+            let at = table + i * 40;
+            let name = bytes.get(at..at + 8)?;
+            let raw_len = u32_at(at + 16)?;
+            Some(PeSection {
+                name: String::from_utf8_lossy(name).trim_end_matches('\0').to_string(),
+                start: u32_at(at + 12)?,
+                size: u32_at(at + 8)?.max(raw_len),
+                raw_at: u32_at(at + 20)? as usize,
+                raw_len: raw_len as usize,
+                flags: u32_at(at + 36)?,
+            })
+        });
+        Some(Self {
+            machine: u16_at(pe + 4)?,
+            is_64,
+            is_dll: u16_at(pe + 22)? & 0x2000 != 0,
+            entry: u32_at(optional + 16)?,
+            dotnet: has(14),
+            signed: has(4),
+            sections: sections.collect::<Option<_>>()?,
+        })
+    }
+}
+
+/// Static inspection of a PE image. A file that is no PE image is a critical finding rather than an error, so callers see
+/// one uniform report.
+pub fn inspect_pe(bytes: &[u8]) -> PeReport {
+    let Some(pe) = PeHeaders::read(bytes) else {
+        let why = "this is not a Windows program, or the file is damaged or incomplete; download or copy it again";
+        return PeReport { machine: 0, is_64: false, is_dll: false, findings: vec![Finding::new(Severity::Critical, "pe.invalid", why)] };
     };
     let mut findings = Vec::new();
-    let machine = pe.header.coff_header.machine;
+    let machine = pe.machine;
     if machine != goblin::pe::header::COFF_MACHINE_X86 && machine != goblin::pe::header::COFF_MACHINE_X86_64 {
         findings.push(Finding::new(
             Severity::Warning,
@@ -373,20 +464,20 @@ pub fn inspect_pe(bytes: &[u8]) -> PeReport {
             format!("machine 0x{machine:04x} is not x86/x86-64; it will not run under Wine on this host"),
         ));
     }
-    if pe.is_lib {
+    if pe.is_dll {
         findings.push(Finding::new(Severity::Warning, "pe.dll", "entry point is a DLL, not an executable"));
     }
 
-    let entry = pe.entry as u32;
-    let mut entry_ok = entry == 0 && pe.is_lib;
+    let entry = pe.entry;
+    // A .NET program may have none: Windows starts the .NET runtime instead.
+    let mut entry_ok = entry == 0 && (pe.is_dll || pe.dotnet);
+    let mut entry_in_section = false;
     for s in &pe.sections {
-        let name = s.name().unwrap_or("?").to_string();
-        let ch = s.characteristics;
-        let start = s.virtual_address;
-        let size = s.virtual_size.max(s.size_of_raw_data);
+        let (name, ch) = (&s.name, s.flags);
         let executable = ch & IMAGE_SCN_MEM_EXECUTE != 0 || ch & IMAGE_SCN_CNT_CODE != 0;
-        if executable && entry >= start && entry < start.saturating_add(size) {
-            entry_ok = true;
+        if entry >= s.start && entry < s.start.saturating_add(s.size) {
+            entry_in_section = true;
+            entry_ok |= executable;
         }
         if ch & IMAGE_SCN_MEM_EXECUTE != 0 && ch & IMAGE_SCN_MEM_WRITE != 0 {
             findings.push(Finding::new(
@@ -399,9 +490,7 @@ pub fn inspect_pe(bytes: &[u8]) -> PeReport {
             findings.push(Finding::new(Severity::Warning, "pe.packer", format!("packer section name {name}")));
         }
         if executable {
-            let off = s.pointer_to_raw_data as usize;
-            let len = s.size_of_raw_data as usize;
-            if let Some(raw) = bytes.get(off..off.saturating_add(len)) {
+            if let Some(raw) = bytes.get(s.raw_at..s.raw_at.saturating_add(s.raw_len)) {
                 let h = shannon_entropy(raw);
                 if raw.len() >= 4096 && h > 7.2 {
                     findings.push(Finding::new(
@@ -414,44 +503,48 @@ pub fn inspect_pe(bytes: &[u8]) -> PeReport {
         }
     }
     if !entry_ok {
+        // Windows starts a 32-bit program whose entry point lies in a data section; old copy protection does that.
         findings.push(Finding::new(
-            Severity::Critical,
+            if entry_in_section { Severity::Warning } else { Severity::Critical },
             "pe.entry_outside_code",
             format!("entry point RVA 0x{entry:x} is not inside an executable section"),
         ));
     }
 
-    if pe.tls_data.as_ref().map(|t| !t.callbacks.is_empty()).unwrap_or(false) {
-        findings.push(Finding::new(Severity::Info, "pe.tls_callbacks", "TLS callbacks run code before the entry point"));
-    }
-
-    let mut seen = std::collections::BTreeSet::new();
-    for imp in &pe.imports {
-        if let Some((_, sev, why)) = SUSPICIOUS_IMPORTS.iter().find(|(n, _, _)| *n == imp.name) {
-            if seen.insert(imp.name.to_string()) {
-                findings.push(Finding::new(*sev, "pe.import", format!("imports {}!{} ({why})", imp.dll, imp.name)));
+    // What it imports is only information, so a table the parser cannot read is too. The signature lies behind the image
+    // and is not verified here, only reported as present (from the header).
+    let mut opts = goblin::pe::options::ParseOptions::default().with_parse_resources(false);
+    opts.parse_attribute_certificates = false;
+    let parsed = goblin::pe::PE::parse_with_opts(bytes, &opts).or_else(|_| goblin::pe::PE::parse_with_opts(bytes, &opts.with_parse_mode(goblin::options::ParseMode::Permissive)));
+    match parsed {
+        Err(e) => findings.push(Finding::new(Severity::Warning, "pe.unusual", format!("its tables could not be read, so what it imports is not known: {e}"))),
+        Ok(parsed) => {
+            if parsed.tls_data.as_ref().is_some_and(|t| !t.callbacks.is_empty()) {
+                findings.push(Finding::new(Severity::Info, "pe.tls_callbacks", "TLS callbacks run code before the entry point"));
+            }
+            let mut seen = std::collections::BTreeSet::new();
+            for imp in &parsed.imports {
+                if let Some((_, sev, why)) = SUSPICIOUS_IMPORTS.iter().find(|(n, _, _)| *n == imp.name) {
+                    if seen.insert(imp.name.to_string()) {
+                        findings.push(Finding::new(*sev, "pe.import", format!("imports {}!{} ({why})", imp.dll, imp.name)));
+                    }
+                }
+            }
+            if parsed.imports.is_empty() && !pe.is_dll && !pe.dotnet {
+                findings.push(Finding::new(
+                    Severity::Warning,
+                    "pe.no_imports",
+                    "no import table (typical of packed or hand-crafted binaries)",
+                ));
             }
         }
     }
-    if pe.imports.is_empty() && !pe.is_lib {
-        findings.push(Finding::new(
-            Severity::Warning,
-            "pe.no_imports",
-            "no import table (typical of packed or hand-crafted binaries)",
-        ));
-    }
 
-    let has_cert = pe
-        .header
-        .optional_header
-        .and_then(|oh| oh.data_directories.get_certificate_table().copied())
-        .map(|d| d.size > 0)
-        .unwrap_or(false);
-    if has_cert {
+    if pe.signed {
         findings.push(Finding::new(Severity::Info, "pe.signed", "Authenticode signature present (signature not verified)"));
     }
 
-    PeReport { machine, is_64: pe.is_64, is_dll: pe.is_lib, findings }
+    PeReport { machine, is_64: pe.is_64, is_dll: pe.is_dll, findings }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -522,7 +615,7 @@ impl PreflightChecker<'_> {
         // Every file is read once: the entry point's hash is the one the manifest check finds.
         let (current, stamps) = match self.manifest {
             Some(_) => {
-                let (m, s) = Manifest::generate_knowing(self.app_root, self.verified)?;
+                let (m, s) = Manifest::generate_knowing(self.app_root, self.verified, &|_| {})?;
                 (Some(m), s)
             }
             None => (None, Verified::default()),
@@ -546,7 +639,10 @@ impl PreflightChecker<'_> {
                 }
                 exe_sha256 = Some(h);
                 if self.profile.app.kind == AppKind::Windows {
-                    pe = Some(inspect_pe_file(&exe, m.len()).map_err(|e| ZtsError::io(format!("reading {}", exe.display()), e))?);
+                    // (An .msi or a script is no program image.)
+                    if windows_file(&self.profile.app.executable) == Some(WindowsFile::Program) {
+                        pe = Some(inspect_pe_file(&exe, m.len()).map_err(|e| ZtsError::io(format!("reading {}", exe.display()), e))?);
+                    }
                 } else if exe.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
                     && starts_like_windows(&exe).map_err(|e| ZtsError::io(format!("reading {}", exe.display()), e))?
                 {
@@ -673,6 +769,47 @@ mod tests {
         assert!(garbage.findings.iter().any(|f| f.code == "pe.invalid"));
     }
 
+    /// The inspection informs; what Windows starts must not be refused because of it. Each of these is a real program that
+    /// was: 64-bit .NET (no entry point at all), OpenRA's installer (its relocations are not in the file, an NSIS
+    /// habit), and old copy-protected games (the entry point is in a section that is not marked as code).
+    #[test]
+    fn programs_that_windows_starts_are_not_refused() {
+        let opt = 0x80 + 4 + 20;
+        let dir = |b: &mut Vec<u8>, n: usize, rva: u32, size: u32| {
+            b[opt + 112 + n * 8..][..4].copy_from_slice(&rva.to_le_bytes());
+            b[opt + 116 + n * 8..][..4].copy_from_slice(&size.to_le_bytes());
+        };
+        let critical = |b: &[u8]| inspect_pe(b).findings.into_iter().filter(|f| f.severity == Severity::Critical).map(|f| f.message).collect::<Vec<_>>();
+
+        let mut dotnet = tiny_pe(true, false);
+        dotnet[opt + 16..opt + 20].copy_from_slice(&0u32.to_le_bytes());
+        assert!(!critical(&dotnet).is_empty(), "no entry point and no .NET either");
+        dir(&mut dotnet, 14, 0x1000, 72);
+        assert_eq!(critical(&dotnet), [""; 0]);
+
+        let mut nsis = tiny_pe(true, false);
+        dir(&mut nsis, 5, 0x3a000, 0x1000);
+        assert_eq!(critical(&nsis), [""; 0]);
+        assert_eq!(inspect_pe(&nsis).machine, 0x8664);
+
+        let mut protected = tiny_pe(true, false);
+        protected[opt + 240 + 36..opt + 240 + 40].copy_from_slice(&0xC000_0040u32.to_le_bytes());
+        assert_eq!(critical(&protected), [""; 0]);
+        assert!(inspect_pe(&protected).findings.iter().any(|f| f.code == "pe.entry_outside_code" && f.severity == Severity::Warning));
+    }
+
+    /// Half a download is told as such, not as an error of a parser.
+    #[test]
+    fn a_damaged_program_is_refused_in_words() {
+        let says = |b: &[u8]| inspect_pe(b).findings.into_iter().find(|f| f.severity == Severity::Critical).map(|f| f.message).unwrap_or_default();
+        let whole = tiny_pe(true, false);
+        for part in [&whole[..0x180], &b"<!DOCTYPE html><html>"[..], b"MZ", b""] {
+            let message = says(part);
+            assert!(message.contains("damaged") && message.contains("download"), "{} bytes: {message}", part.len());
+        }
+        assert_eq!(says(&whole), "");
+    }
+
     #[test]
     fn preflight_blocks_on_hash_mismatch() {
         let d = tmpdir("preflight");
@@ -707,17 +844,17 @@ mod tests {
             fs::File::options().write(true).open(d.join(name)).unwrap().set_modified(old).unwrap();
         }
         // Both were written a moment ago: too fresh to trust their times.
-        let (first, fresh) = Manifest::generate_knowing(&d, None).unwrap();
+        let (first, fresh) = Manifest::generate_knowing(&d, None, &|_| {}).unwrap();
         assert!(fresh.files.is_empty(), "{fresh:?}");
         std::thread::sleep(Duration::from_millis(3100));
-        let (_, mut stamps) = Manifest::generate_knowing(&d, None).unwrap();
+        let (_, mut stamps) = Manifest::generate_knowing(&d, None, &|_| {}).unwrap();
         assert_eq!(stamps.files.len(), 2);
         // A mark in the record shows which hashes were taken from it.
         for (_, sha) in stamps.files.values_mut() {
             *sha = "from the record".into();
         }
         fs::write(d.join("b.pak"), b"DATA").unwrap();
-        let (again, _) = Manifest::generate_knowing(&d, Some(&stamps)).unwrap();
+        let (again, _) = Manifest::generate_knowing(&d, Some(&stamps), &|_| {}).unwrap();
         assert_eq!(again.files["a.pak"], ManifestEntry::File { sha256: "from the record".into(), size: 4 });
         assert_eq!(again.files["b.pak"], ManifestEntry::File { sha256: sha256_bytes(b"DATA"), size: 4 }, "changed, although its size is the same");
         assert_eq!(first.compare(&again).len(), 2);
@@ -726,7 +863,7 @@ mod tests {
         {
             fs::write(d.join("a.pak"), b"evil").unwrap();
             fs::File::options().write(true).open(d.join("a.pak")).unwrap().set_modified(old).unwrap();
-            let (again, _) = Manifest::generate_knowing(&d, Some(&stamps)).unwrap();
+            let (again, _) = Manifest::generate_knowing(&d, Some(&stamps), &|_| {}).unwrap();
             assert_eq!(again.files["a.pak"], ManifestEntry::File { sha256: sha256_bytes(b"evil"), size: 4 });
         }
         fs::remove_dir_all(&d).unwrap();
@@ -743,7 +880,7 @@ mod tests {
             assert!(matches!(&m.files[&format!("f{i}")], ManifestEntry::File { sha256, .. } if *sha256 == sha256_bytes(format!("content {i}").as_bytes())));
         }
         let gone = (String::from("gone"), d.join("gone"), fs::metadata(d.join("f0")).unwrap());
-        assert!(hash_all(&[gone]).unwrap_err().to_string().contains("gone"));
+        assert!(each(&[gone], |(_, path, meta)| hash_of(path, meta, &HashMap::new(), &|_| {})).unwrap_err().to_string().contains("gone"));
         fs::remove_dir_all(&d).unwrap();
     }
 
@@ -795,5 +932,31 @@ mod tests {
         assert_eq!(shannon_entropy(&[0u8; 100]), 0.0);
         let all: Vec<u8> = (0..=255u8).collect();
         assert!((shannon_entropy(&all) - 8.0).abs() < 1e-9);
+    }
+
+    /// Old games come in archives whose names are in another alphabet's encoding, which is no UTF-8. Such a name is
+    /// recorded in a form that no real name has, so the file is checked like any other.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn files_with_names_that_are_no_utf8_are_checked_like_the_others() {
+        use std::os::unix::ffi::OsStrExt;
+        let d = tmpdir("odd-names");
+        let odd = |bytes: &[u8]| d.join(std::ffi::OsStr::from_bytes(bytes));
+        // "画像" and "背景.bmp" in Shift-JIS
+        fs::create_dir(odd(b"\x89\xe6\x91\x9c")).unwrap();
+        let picture = odd(b"\x89\xe6\x91\x9c").join(std::ffi::OsStr::from_bytes(b"\x94w\x8ci.bmp"));
+        fs::write(&picture, b"one").unwrap();
+        fs::write(odd(b"\x94w\x8ci.bmp"), b"two").unwrap();
+        let m = Manifest::generate(&d).unwrap();
+        assert_eq!(m.files.len(), 3, "{:?}", m.files.keys());
+        m.save(&d.with_extension("json")).unwrap();
+        let back = Manifest::load(&d.with_extension("json")).unwrap();
+        assert!(back.verify(&d).unwrap().is_empty());
+        fs::write(&picture, b"changed").unwrap();
+        let problems = back.verify(&d).unwrap();
+        assert!(problems.len() == 1 && problems[0].starts_with("modified: ") && problems[0].ends_with(".bmp"), "{problems:?}");
+        assert!(!problems[0].contains('\0'), "{problems:?}");
+        fs::remove_dir_all(&d).unwrap();
+        fs::remove_file(d.with_extension("json")).unwrap();
     }
 }

@@ -28,6 +28,9 @@ pub enum ZtsError {
     /// may have changed something already, and the caller keeps what protects against half-done work (the
     /// removal marker). Displays, and exits, as the error it wraps.
     NothingChanged(Box<ZtsError>),
+    /// A launch refused only because the program zts starts first in the box did not answer. The title has not started
+    /// and nothing of the try is left, so it may be tried again.
+    NoAnswer(String),
 }
 
 impl ZtsError {
@@ -39,7 +42,7 @@ impl ZtsError {
     pub fn exit_code(&self) -> i32 {
         match self {
             ZtsError::NothingChanged(inner) => inner.exit_code(),
-            ZtsError::ToolsMissing(_) | ZtsError::Unsupported(_) => crate::EX_UNAVAILABLE,
+            ZtsError::ToolsMissing(_) | ZtsError::Unsupported(_) | ZtsError::NoAnswer(_) => crate::EX_UNAVAILABLE,
             ZtsError::Validation(_) | ZtsError::ProfileParse(_) | ZtsError::Preflight(_) => {
                 crate::EX_DATAERR
             }
@@ -76,13 +79,14 @@ impl fmt::Display for ZtsError {
                 for t in tools.iter().filter(|t| t.path.is_none()) {
                     write!(
                         f,
-                        "\n  - {} ({}) needed for {}; install hint: {}",
-                        t.req.binary, t.req.name, t.req.purpose, t.req.install_hint
+                        "\n  - {} ({}) needed for {}; to install it: {}",
+                        t.req.binary, t.req.name, t.req.purpose, t.req.install_hint()
                     )?;
                 }
                 Ok(())
             }
             ZtsError::Unsupported(m) => write!(f, "unsupported: {m}"),
+            ZtsError::NoAnswer(m) => f.write_str(m),
             ZtsError::NotFound(m) => write!(f, "not found: {m}"),
             ZtsError::AlreadyExists(p) => write!(f, "already exists: {}", p.display()),
             ZtsError::Usage(m) => write!(f, "usage: {m}"),

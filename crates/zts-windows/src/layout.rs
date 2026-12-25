@@ -87,7 +87,7 @@ enum Private {
     Fix,
 }
 
-fn check_root_security_only(host: &HostInfo, fs: &dyn HostFs, store_root: &str) -> Result<()> {
+pub(crate) fn check_root_security_only(host: &HostInfo, fs: &dyn HostFs, store_root: &str) -> Result<()> {
     let sec = fs.security(store_root).map_err(|e| {
         ZtsError::Unsupported(format!(
             "store root {store_root}: {e}; the zts installer creates it"

@@ -1,9 +1,9 @@
 use std::ffi::OsString;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Child, Command, Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use zts_core::profile::AppKind;
@@ -92,27 +92,45 @@ const UNANSWERED: &str = "zts did not answer in time.";
 /// How long the output of a process that has already ended may still take to arrive.
 const READER_GRACE: Duration = Duration::from_millis(500);
 
+/// What Play starts.
+#[derive(Clone, Copy, Debug)]
+pub enum Start<'a> {
+    /// A program that an installer put in the title's box.
+    InBox(&'a str),
+    /// Another program of the added files, relative to them.
+    OfTheAdded(&'a str),
+    /// The added file as it is set already.
+    Added,
+}
+
 pub enum Request<'a> {
     List,
     Doctor,
     Alerts,
     /// `quick`: only the files changed since the last check are read.
     Verify { name: &'a str, quick: bool },
-    /// `silent`: the title is stored in quiet (silent) mode. `extras`: see [`add_extras`].
-    Add { name: &'a str, source: &'a Path, executable: &'a str, kind: AppKind, silent: bool, extras: &'a [&'static str] },
+    /// `silent`: the title is stored in quiet (silent) mode. `extras`: see [`add_extras`]. `parts`: files next to a single
+    /// `source` that are copied with it.
+    Add { name: &'a str, source: &'a Path, executable: &'a str, kind: AppKind, silent: bool, extras: &'a [&'static str], parts: &'a [String] },
+    /// Takes away what an add that was ended left.
+    Tidy,
     /// `silent`: this run only is quiet (`zts run --silent`); the profile is not changed.
-    Play { name: &'a str, silent: bool },
+    /// `report`: where zts writes what became of the run (see [`zts_core::report`]).
+    Play { name: &'a str, silent: bool, report: Option<&'a Path> },
     Kill(&'a str),
     Resume(&'a str),
     /// The programs an installer put inside the title's box, and which one Play starts.
     Programs(&'a str),
-    /// What Play starts from now on: a program from the box, or (`None`) the added file.
-    Choose { name: &'a str, program: Option<&'a str> },
+    /// What Play starts from now on.
+    Choose { name: &'a str, start: Start<'a> },
     /// The title's window, sound and graphics card (Linux).
     Settings(&'a str),
     Set { name: &'a str, settings: &'a Settings },
     /// Deletes the stored copy and its saves and what it installed (`zts remove --yes --delete-box`).
     Remove(&'a str),
+    /// The drives that can hold apps, and which one does (Windows).
+    Drives,
+    UseDrive(&'a str),
 }
 
 impl Request<'_> {
@@ -123,14 +141,27 @@ impl Request<'_> {
             Self::Alerts => vec!["alerts", "-n", "100", "--json"],
             Self::Verify { name, quick: true } => vec!["verify", "--quick", "--json", "--", name],
             Self::Verify { name, quick: false } => vec!["verify", "--json", "--", name],
-            Self::Play { name, silent: false } => vec!["run", "--", name],
-            Self::Play { name, silent: true } => vec!["run", "--silent", "--", name],
+            Self::Play { name, silent, report } => {
+                let mut args = vec![OsString::from("run")];
+                if *silent {
+                    args.push("--silent".into());
+                }
+                if let Some(file) = report {
+                    args.extend(["--report".into(), file.as_os_str().to_owned()]);
+                }
+                args.extend(["--", name].map(OsString::from));
+                return args;
+            }
+            Self::Tidy => vec!["tidy"],
             Self::Kill(id) => vec!["kill", "--", id],
             Self::Resume(id) => vec!["resume", "--", id],
             Self::Programs(name) => vec!["programs", "--json", "--", name],
-            Self::Choose { name, program: Some(program) } => vec!["programs", "--use", program, "--", name],
-            Self::Choose { name, program: None } => vec!["programs", "--use-added", "--", name],
+            Self::Choose { name, start: Start::InBox(program) } => vec!["programs", "--use", program, "--", name],
+            Self::Choose { name, start: Start::OfTheAdded(file) } => vec!["programs", "--use-file", file, "--", name],
+            Self::Choose { name, start: Start::Added } => vec!["programs", "--use-added", "--", name],
             Self::Remove(name) => vec!["remove", "--yes", "--delete-box", "--", name],
+            Self::Drives => vec!["drive", "--json"],
+            Self::UseDrive(drive) => vec!["drive", drive],
             Self::Settings(name) => vec!["settings", "--json", "--", name],
             Self::Set { name, settings } => {
                 let on = |v: bool| if v { "on" } else { "off" };
@@ -143,13 +174,14 @@ impl Request<'_> {
                 args.extend(["--", name]);
                 return args.into_iter().map(Into::into).collect();
             }
-            Self::Add { name, source, executable, kind, silent, extras } => {
+            Self::Add { name, source, executable, kind, silent, extras, parts } => {
                 let kind = match kind { AppKind::Linux => "linux", AppKind::Windows => "windows" };
-                let mut args: Vec<OsString> = ["add", "--kind", kind, "--exe", executable].map(OsString::from).into();
+                let mut args: Vec<OsString> = ["add", "--progress", "--kind", kind, "--exe", executable].map(OsString::from).into();
                 if *silent {
                     args.push("--silent".into());
                 }
                 args.extend(extras.iter().map(OsString::from));
+                args.extend(parts.iter().flat_map(|part| ["--with", part].map(OsString::from)));
                 args.extend(["--", name].map(OsString::from));
                 args.push(source.as_os_str().into());
                 return args;
@@ -169,6 +201,7 @@ pub fn add_extras(linux: bool, gpu: bool) -> &'static [&'static str] {
     }
 }
 
+#[derive(Clone)]
 pub struct Cli {
     executable: PathBuf,
 }
@@ -221,13 +254,112 @@ impl Cli {
         output_within(self.command(request), limit)
     }
 
-    pub fn play(&self, name: &str, silent: bool) -> Result<std::process::Child, String> {
+    pub fn play(&self, name: &str, silent: bool, report: Option<&Path>) -> Result<std::process::Child, String> {
         if !self.executable.is_file() {
             return Err("Install the zts command-line tools alongside this app.".into());
         }
         // Null streams keep the supervisor independent of the UI lifetime.
-        self.command(Request::Play { name, silent }).stdout(Stdio::null()).stderr(Stdio::null()).spawn().map_err(|_| "Could not start the protected app.".into())
+        self.command(Request::Play { name, silent, report }).stdout(Stdio::null()).stderr(Stdio::null()).spawn().map_err(|e| not_started(&e))
     }
+}
+
+impl Cli {
+    /// [`Cli::play`] in the user's terminal, where the app can ask its questions.
+    pub fn play_in_terminal(&self, name: &str, report: Option<&Path>) -> Result<std::process::Child, String> {
+        if !self.executable.is_file() {
+            return Err("Install the zts command-line tools alongside this app.".into());
+        }
+        let run = self.command(Request::Play { name, silent: false, report });
+        let Some(mut terminal) = crate::terminal::command_in(std::env::var_os("PATH").as_deref(), &run) else {
+            return Err(format!("No terminal program was found on this computer. Install one (for example xterm), or run this command in a text console: zts run {name}"));
+        };
+        terminal.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().map_err(|e| format!("Could not open a terminal: {e}"))
+    }
+}
+
+/// How far `zts add` is: what it is doing (`copying`, `checking`) and the percent of it that are done.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct Progress {
+    pub step: String,
+    pub percent: u8,
+}
+
+fn parse_progress(line: &str) -> Option<Progress> {
+    let (step, percent) = line.strip_prefix("progress ")?.split_once(' ')?;
+    Some(Progress { step: step.into(), percent: percent.trim_end().parse().ok().filter(|p| *p <= 100)? })
+}
+
+/// The add that is running, if one is: a big app takes minutes, and the wrong folder may have been picked.
+#[derive(Default)]
+pub struct Adding(Mutex<Slot>);
+
+#[derive(Default)]
+struct Slot {
+    child: Option<Child>,
+    cancelled: bool,
+}
+
+impl Adding {
+    fn slot(&self) -> std::sync::MutexGuard<'_, Slot> {
+        self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Ends the add; [`Cli::add`] then answers that it was cancelled.
+    pub fn cancel(&self) {
+        let mut slot = self.slot();
+        if let Some(child) = &mut slot.child {
+            slot.cancelled = child.kill().is_ok();
+        }
+    }
+}
+
+impl Cli {
+    /// Runs `zts add`, telling how far it is. `None`: it was cancelled, and what it had copied is taken away again.
+    pub fn add(&self, request: Request<'_>, adding: &Adding, tell: &dyn Fn(Progress)) -> Result<Option<Output>, String> {
+        if !self.executable.is_file() {
+            return Err("Install the zts command-line tools alongside this app.".into());
+        }
+        let mut child = {
+            let mut slot = adding.slot();
+            if slot.child.is_some() {
+                return Err("Another app is being added. Wait until it is done.".into());
+            }
+            let child = self.command(request).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|_| "Could not start zts. Check that the desktop tools are installed.")?;
+            slot.cancelled = false;
+            slot.child.insert(child).stdout.take().zip(slot.child.as_mut().and_then(|c| c.stderr.take()))
+        };
+        let (out, mut err) = child.take().ok_or("Could not read what zts answered.")?;
+        let errors = std::thread::spawn(move || {
+            let mut text = Vec::new();
+            let _ = err.read_to_end(&mut text);
+            text
+        });
+        let mut stdout = Vec::new();
+        for line in std::io::BufRead::split(std::io::BufReader::new(out), b'\n').map_while(Result::ok) {
+            match std::str::from_utf8(&line).ok().and_then(parse_progress) {
+                Some(progress) => tell(progress),
+                None => stdout.extend(line.into_iter().chain(*b"\n")),
+            }
+        }
+        let stderr = errors.join().unwrap_or_default();
+        // The process has closed its output, so it is ending: this is no long wait while the slot is held.
+        let mut slot = adding.slot();
+        let status = slot.child.take().ok_or("Could not read what zts answered.")?.wait().map_err(|e| format!("Could not add this app: {e}"))?;
+        if std::mem::take(&mut slot.cancelled) && !status.success() {
+            drop(slot);
+            let _ = self.output(Request::Tidy);
+            return Ok(None);
+        }
+        Ok(Some(Output { status, stdout, stderr }))
+    }
+}
+
+/// Why `zts run` itself did not start.
+fn not_started(error: &std::io::Error) -> String {
+    if cfg!(target_os = "linux") && error.kind() == std::io::ErrorKind::NotFound {
+        return "This computer has no systemd (/usr/bin/systemd-run), which zts needs to watch and stop an app.".into();
+    }
+    format!("Could not start the protected app: {error}")
 }
 
 #[cfg(test)]
@@ -244,15 +376,17 @@ mod tests {
             kind: AppKind::Windows,
             silent: false,
             extras: &[],
+            parts: &[],
         }.arguments();
-        assert_eq!(args, ["add", "--kind", "windows", "--exe", "bin/my app.exe", "--", "my-app", "folder name & other (copy)"]);
+        assert_eq!(args, ["add", "--progress", "--kind", "windows", "--exe", "bin/my app.exe", "--", "my-app", "folder name & other (copy)"]);
     }
 
     #[test]
     fn a_chosen_program_is_one_argument() {
-        let args = Request::Choose { name: "my-app", program: Some("C:\\Program Files\\A & B\\game.exe") }.arguments();
+        let args = Request::Choose { name: "my-app", start: Start::InBox("C:\\Program Files\\A & B\\game.exe") }.arguments();
         assert_eq!(args, ["programs", "--use", "C:\\Program Files\\A & B\\game.exe", "--", "my-app"]);
-        assert_eq!(Request::Choose { name: "my-app", program: None }.arguments(), ["programs", "--use-added", "--", "my-app"]);
+        assert_eq!(Request::Choose { name: "my-app", start: Start::Added }.arguments(), ["programs", "--use-added", "--", "my-app"]);
+        assert_eq!(Request::Choose { name: "my-app", start: Start::OfTheAdded("bin/a b.exe") }.arguments(), ["programs", "--use-file", "bin/a b.exe", "--", "my-app"]);
         assert_eq!(Request::Programs("my-app").arguments(), ["programs", "--json", "--", "my-app"]);
     }
 
@@ -360,19 +494,19 @@ mod tests {
     /// Every option comes before the `--`, so an app name is never read as one.
     #[test]
     fn quiet_mode_and_remove_are_options_before_the_separator() {
-        assert_eq!(Request::Play { name: "my-app", silent: true }.arguments(), ["run", "--silent", "--", "my-app"]);
+        assert_eq!(Request::Play { name: "my-app", silent: true, report: None }.arguments(), ["run", "--silent", "--", "my-app"]);
         assert_eq!(Request::Remove("my-app").arguments(), ["remove", "--yes", "--delete-box", "--", "my-app"]);
         let src = Path::new("folder");
-        let quiet = Request::Add { name: "my-app", source: src, executable: "a.exe", kind: AppKind::Windows, silent: true, extras: &[] }.arguments();
-        assert_eq!(quiet, ["add", "--kind", "windows", "--exe", "a.exe", "--silent", "--", "my-app", "folder"]);
-        let plain = Request::Add { name: "my-app", source: src, executable: "a.exe", kind: AppKind::Windows, silent: false, extras: &[] }.arguments();
+        let quiet = Request::Add { name: "my-app", source: src, executable: "a.exe", kind: AppKind::Windows, silent: true, extras: &[], parts: &[] }.arguments();
+        assert_eq!(quiet, ["add", "--progress", "--kind", "windows", "--exe", "a.exe", "--silent", "--", "my-app", "folder"]);
+        let plain = Request::Add { name: "my-app", source: src, executable: "a.exe", kind: AppKind::Windows, silent: false, extras: &[], parts: &[] }.arguments();
         assert!(!plain.contains(&OsString::from("--silent")), "{plain:?}");
     }
 
     #[test]
     fn an_app_added_on_linux_gets_a_window_and_sound_and_the_card_only_when_asked() {
-        let add = |extras| Request::Add { name: "g", source: Path::new("f"), executable: "a.exe", kind: AppKind::Windows, silent: false, extras }.arguments();
-        assert_eq!(add(add_extras(true, true)), ["add", "--kind", "windows", "--exe", "a.exe", "--window", "--sound", "--gpu", "--", "g", "f"]);
+        let add = |extras| Request::Add { name: "g", source: Path::new("f"), executable: "a.exe", kind: AppKind::Windows, silent: false, extras, parts: &[] }.arguments();
+        assert_eq!(add(add_extras(true, true)), ["add", "--progress", "--kind", "windows", "--exe", "a.exe", "--window", "--sound", "--gpu", "--", "g", "f"]);
         assert!(!add(add_extras(true, false)).contains(&"--gpu".into()));
         assert_eq!(add_extras(false, true), [""; 0], "zts on Windows refuses these options");
     }
@@ -390,7 +524,8 @@ mod tests {
 
     #[test]
     fn user_values_are_always_positional() {
-        assert_eq!(Request::Play { name: "my-app", silent: false }.arguments(), ["run", "--", "my-app"]);
+        assert_eq!(Request::Play { name: "my-app", silent: false, report: None }.arguments(), ["run", "--", "my-app"]);
+        assert_eq!(Request::Play { name: "my-app", silent: true, report: Some(Path::new("/run/a b.json")) }.arguments(), ["run", "--silent", "--report", "/run/a b.json", "--", "my-app"]);
         assert_eq!(Request::Kill("my-app-a123").arguments(), ["kill", "--", "my-app-a123"]);
         assert_eq!(Request::Resume("my-app-a123").arguments(), ["resume", "--", "my-app-a123"]);
     }

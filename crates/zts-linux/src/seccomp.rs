@@ -14,6 +14,7 @@
 //! arguments, so this layer is *telemetry and gating*, not containment.
 //! Containment comes from namespaces (offline netns, mount isolation).
 
+use std::path::Path;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::time::{Duration, Instant};
@@ -337,7 +338,7 @@ pub fn decode(n: &SeccompNotif) -> Option<BehaviorEvent> {
         Watched::Execveat => Some(BehaviorEvent::Exec { pid, path: read_cstr(pid, a[1]).unwrap_or_else(|| "<unreadable>".into()) }),
         Watched::Socket => Some(BehaviorEvent::Socket { pid, family: AddressFamily::from_linux(a[0] as i32), sock_type: a[1] as i32 }),
         Watched::Connect => Some(connect_event(pid, a[1], a[2])),
-        Watched::IoUringSetup => Some(BehaviorEvent::IoUring { pid }),
+        Watched::IoUringSetup => Some(BehaviorEvent::IoUring { pid, browser_engine: browser_engine(Path::new("/proc"), pid) }),
         Watched::SocketCall => {
             // i386 socketcall(call, unsigned long *args): args are 32-bit.
             let mut raw = [0u8; 12];
@@ -351,6 +352,17 @@ pub fn decode(n: &SeccompNotif) -> Option<BehaviorEvent> {
             }
         }
     }
+}
+
+/// Files that Electron and NW.js keep next to their program.
+pub(crate) const BROWSER_ENGINE_FILES: [&str; 2] = ["chrome_100_percent.pak", "nw_100_percent.pak"];
+
+/// Whether the program of process `pid` is Chromium's engine: Electron's and NW.js' own files lie next to it.
+fn browser_engine(proc: &Path, pid: u32) -> bool {
+    let of = proc.join(pid.to_string());
+    let Ok(program) = std::fs::read_link(of.join("exe")) else { return false };
+    let Some(folder) = program.parent().and_then(|folder| folder.strip_prefix("/").ok()) else { return false };
+    BROWSER_ENGINE_FILES.iter().any(|file| std::fs::symlink_metadata(of.join("root").join(folder).join(file)).is_ok_and(|m| m.is_file()))
 }
 
 fn connect_event(pid: u32, addr: u64, len: u64) -> BehaviorEvent {
@@ -447,6 +459,22 @@ impl BehaviorMonitor for SeccompMonitor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Read through the process's own root, because the program may have unpacked itself where only it can see (AppImage).
+    #[test]
+    fn a_browser_engine_is_known_by_the_files_next_to_the_program() {
+        let proc = std::env::temp_dir().join(format!("zts-proc-{}", std::process::id()));
+        let root = proc.join("7/root");
+        std::fs::create_dir_all(root.join("app/game")).unwrap();
+        std::os::unix::fs::symlink("/app/game/Game", proc.join("7/exe")).unwrap();
+        assert!(!browser_engine(&proc, 7));
+        std::fs::write(root.join("app/nw_100_percent.pak"), b"").unwrap();
+        assert!(!browser_engine(&proc, 7), "not next to it");
+        std::fs::write(root.join("app/game/nw_100_percent.pak"), b"").unwrap();
+        assert!(browser_engine(&proc, 7));
+        assert!(!browser_engine(&proc, 8), "a process that cannot be looked at is no exception");
+        std::fs::remove_dir_all(&proc).unwrap();
+    }
 
     #[test]
     fn filter_shape() {

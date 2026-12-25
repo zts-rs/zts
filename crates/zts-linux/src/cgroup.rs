@@ -59,6 +59,21 @@ pub fn is_cgroup2_mounted() -> bool {
     unsafe { libc::statfs(c.as_ptr(), &mut st) == 0 && st.f_type as i64 == CGROUP2_SUPER_MAGIC }
 }
 
+/// How long a group may stay busy ([`while_busy`]).
+const BUSY: Duration = Duration::from_secs(2);
+
+/// `ask`, again while the kernel says "busy", for `limit` at most. A thread that has ended (one that checked the
+/// files, a moment ago) is still counted in its group until the kernel has put it away.
+fn while_busy(limit: Duration, mut ask: impl FnMut() -> io::Result<()>) -> io::Result<()> {
+    let deadline = Instant::now() + limit;
+    loop {
+        match ask() {
+            Err(e) if e.raw_os_error() == Some(libc::EBUSY) && Instant::now() < deadline => std::thread::sleep(Duration::from_millis(5)),
+            answer => return answer,
+        }
+    }
+}
+
 fn enable_limit_controllers(parent: &Path, memory: bool, pids: bool) -> io::Result<()> {
     let control = parent.join("cgroup.subtree_control");
     let enabled = fs::read_to_string(&control)?;
@@ -90,7 +105,8 @@ fn enable_limit_controllers(parent: &Path, memory: bool, pids: bool) -> io::Resu
         }
         // The transient scope owns this leaf until the supervisor exits.
     }
-    fs::write(control, requested.join(" "))
+    let wanted = requested.join(" ");
+    while_busy(BUSY, || fs::write(&control, &wanted))
 }
 
 #[derive(Debug, Clone)]
@@ -269,6 +285,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_group_that_is_busy_for_a_moment_is_asked_again() {
+        let busy = || io::Error::from_raw_os_error(libc::EBUSY);
+        let mut tries = 0;
+        let ok = while_busy(Duration::from_secs(5), || {
+            tries += 1;
+            if tries < 4 { Err(busy()) } else { Ok(()) }
+        });
+        assert!(ok.is_ok(), "{ok:?}");
+        assert_eq!(tries, 4);
+
+        let start = Instant::now();
+        let still = while_busy(Duration::from_millis(50), || Err(busy())).unwrap_err();
+        assert_eq!(still.raw_os_error(), Some(libc::EBUSY));
+        assert!(start.elapsed() < Duration::from_secs(5));
+
+        let mut tries = 0;
+        let other = while_busy(Duration::from_secs(5), || {
+            tries += 1;
+            Err(io::Error::from_raw_os_error(libc::EACCES))
+        });
+        assert_eq!(other.unwrap_err().raw_os_error(), Some(libc::EACCES));
+        assert_eq!(tries, 1, "any other error is told at once");
+    }
+
+    #[test]
     fn events_parsing() {
         let e = parse_events("populated 1\nfrozen 0\n");
         assert!(e.populated && !e.frozen);
@@ -312,7 +353,9 @@ mod tests {
                 let kill = fs::read_to_string(p.join("cgroup.kill")).unwrap_or_default();
                 let populated = if kill.trim() == "1" { 0 } else { 1 };
                 let frozen = if freeze.trim() == "1" && populated == 1 { 1 } else { 0 };
-                let _ = fs::write(p.join("cgroup.events"), format!("populated {populated}\nfrozen {frozen}\n"));
+                // In one step, like the kernel: a file that is being written reads as empty for a moment.
+                fs::write(p.join("next"), format!("populated {populated}\nfrozen {frozen}\n")).unwrap();
+                fs::rename(p.join("next"), p.join("cgroup.events")).unwrap();
                 if populated == 0 {
                     return;
                 }

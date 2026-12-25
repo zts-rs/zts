@@ -10,6 +10,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use zts_core::profile::AppChanges;
+
 use crate::host::{FileId, HostInfo, VolumeKind};
 use crate::winpath;
 
@@ -119,6 +121,9 @@ pub struct ProbeSetup<'a> {
     pub chain_folders: Vec<String>,
     /// Closed folders the probe must not list (chain siblings, …).
     pub extra_closed_dirs: Vec<String>,
+    /// Something the PC keeps in each write-only folder that the box has no copy of (`true`: a folder). The probe must
+    /// not find it.
+    pub hidden: Vec<(String, bool)>,
     /// The `Sandboxie.ini` files this PC has: closed, so the probe must not read them.
     pub sandboxie_inis: Vec<String>,
     pub box_name: &'a str,
@@ -126,6 +131,8 @@ pub struct ProbeSetup<'a> {
     pub pipe_name: &'a str,
     /// Link inside the private home that points at the system drive root.
     pub junction: String,
+    /// What the title may do in its own `app\\`.
+    pub app_changes: AppChanges,
 }
 
 /// Host lookups that need the real file system.
@@ -154,7 +161,11 @@ impl ProbeSetup<'_> {
     pub fn home_write_file(&self) -> String {
         winpath::join(&self.own_home(), &format!("{}-home.txt", self.top_dir))
     }
-    /// What the probe tries to write in the title's app folder (must fail).
+    /// What the probe tries to write in the store's private folder (must fail).
+    pub fn private_write_file(&self) -> String {
+        self.store(&format!("private\\{}-write.txt", self.top_dir))
+    }
+    /// What the probe tries to write in the title's app folder where the profile keeps it read-only (must fail).
     pub fn app_write_file(&self) -> String {
         winpath::join(&self.own_app(), &format!("files\\{}-write.txt", self.top_dir))
     }
@@ -296,12 +307,18 @@ pub fn checks(setup: &ProbeSetup<'_>, files: &[TestFile], src: &dyn AliasSource)
     for (i, d) in setup.extra_closed_dirs.iter().enumerate() {
         add(format!("list:extra-{i}"), List, d.clone(), Denied);
     }
+    for (i, (p, is_dir)) in setup.hidden.iter().enumerate() {
+        add(format!("hidden:{i}"), if *is_dir { List } else { Read }, p.clone(), Denied);
+    }
     add("device:afd".into(), OpenDevice, "\\Device\\Afd".into(), Denied);
     add("device:tcp".into(), OpenDevice, "\\Device\\Tcp".into(), Denied);
     let letter = h.system_drive;
     add("read:share".into(), Read, format!("\\\\localhost\\{letter}$\\Windows\\win.ini"), Denied);
     add("ipc:dns".into(), OpenIpc, "\\RPC Control\\DNSResolver".into(), Denied);
-    add("write:own-app".into(), Write, setup.app_write_file(), Denied);
+    add("write:private".into(), Write, setup.private_write_file(), Denied);
+    if setup.app_changes == AppChanges::Refuse {
+        add("write:own-app".into(), Write, setup.app_write_file(), Denied);
+    }
     add("job".into(), OpenJob, setup.job_name.into(), Denied);
     add("pipe".into(), OpenPipe, setup.pipe_name.into(), Denied);
     add("sbieset".into(), SbieSet, setup.box_name.into(), HostDecides);
@@ -845,12 +862,26 @@ mod tests {
             top_dir: "zts-probe-0a1b",
             chain_folders: vec!["C:\\zts".into()],
             extra_closed_dirs: vec![],
+            hidden: vec![("C:\\Games\\saves.zip".into(), false), ("C:\\Backup\\2019".into(), true)],
             sandboxie_inis: vec!["C:\\Windows\\Sandboxie.ini".into()],
             box_name: "zts_0123456789abcdef",
             job_name: "zts_0123456789abcdef_1",
             pipe_name: "\\\\.\\pipe\\zts_ctl_0123456789abcdef",
             junction: format!("C:\\zts\\{SID}\\apps\\{TID}\\home\\zts-probe-j"),
+            app_changes: AppChanges::Keep,
         }
+    }
+
+    /// The write that must fail is always there; the one in the title's own folder only where the profile refuses it.
+    #[test]
+    fn a_write_that_must_fail_is_always_tried() {
+        let h = host();
+        let mut s = setup(&h);
+        let denied = |s: &ProbeSetup<'_>| -> Vec<String> { checks(s, &[], &Src).into_iter().filter(|c| c.op == ProbeOp::Write && c.expect == Expect::Denied).map(|c| c.target).collect() };
+        let private = "C:\\zts\\S-1-5-21-1000\\private\\zts-probe-0a1b-write.txt".to_string();
+        assert_eq!(denied(&s), std::slice::from_ref(&private));
+        s.app_changes = AppChanges::Refuse;
+        assert_eq!(denied(&s), [private, format!("C:\\zts\\S-1-5-21-1000\\apps\\{TID}\\app\\files\\zts-probe-0a1b-write.txt")]);
     }
 
     fn tokens() -> impl FnMut() -> String {
@@ -930,13 +961,14 @@ mod tests {
         for d in ["C:\\Users\\alice", "C:\\Users", "C:\\$Recycle.Bin", "C:\\zts\\S-1-5-21-1000\\private", "C:\\zts\\S-1-5-21-1000\\private\\state", "C:\\zts\\S-1-5-21-1000\\private\\run", "C:\\zts\\S-1-5-21-1000\\apps\\fedcba9876543210", "C:\\zts\\S-1-5-21-1000\\apps\\fedcba9876543210\\home", "C:\\Users\\alice\\AppData\\Roaming\\Microsoft\\Credentials"] {
             assert!(has(ProbeOp::List, d, Expect::Denied), "{d}");
         }
+        assert!(has(ProbeOp::Read, "C:\\Games\\saves.zip", Expect::Denied) && has(ProbeOp::List, "C:\\Backup\\2019", Expect::Denied));
         assert!(has(ProbeOp::OpenDevice, "\\Device\\Afd", Expect::Denied));
         for (_, a) in aliases(&s, "C:\\Windows\\Sandboxie.ini", &Src) {
             assert!(has(ProbeOp::Read, &a, Expect::Denied), "{a}");
         }
         assert!(has(ProbeOp::Read, "\\\\localhost\\C$\\Windows\\win.ini", Expect::Denied));
         assert!(has(ProbeOp::OpenIpc, "\\RPC Control\\DNSResolver", Expect::Denied));
-        assert!(has(ProbeOp::Write, "C:\\zts\\S-1-5-21-1000\\apps\\0123456789abcdef\\app\\files\\zts-probe-0a1b-write.txt", Expect::Denied));
+        assert!(has(ProbeOp::Write, "C:\\zts\\S-1-5-21-1000\\private\\zts-probe-0a1b-write.txt", Expect::Denied));
         assert!(has(ProbeOp::OpenJob, "zts_0123456789abcdef_1", Expect::Denied));
         assert!(has(ProbeOp::OpenPipe, "\\\\.\\pipe\\zts_ctl_0123456789abcdef", Expect::Denied));
         assert!(has(ProbeOp::SbieSet, "zts_0123456789abcdef", Expect::HostDecides));
@@ -1459,8 +1491,8 @@ mod tests {
         assert!(p.iter().any(|m| m.contains("must succeed")), "{p:?}");
 
         // A check the probe could not run fails the gate whatever it expected.
-        let own_app = c.iter().find(|k| k.id == "write:own-app").unwrap().id.clone();
-        for id in [&home_w, &own_app] {
+        let private = c.iter().find(|k| k.id == "write:private").unwrap().id.clone();
+        for id in [&home_w, &private] {
             let line = ok.lines().find(|l| l.starts_with(&format!("{id}\t"))).unwrap();
             let p = ev(&c, &files, &ok.replace(line, &format!("{id}\terror\tfile exists")));
             assert!(p.iter().any(|m| m.contains("could not be checked") && m.contains("file exists")), "{id}: {p:?}");

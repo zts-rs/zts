@@ -69,15 +69,38 @@ when you pass a path to `zts-ui.exe`.
 
 ## Installers
 
-Import the installer like any other app and press **Play**. What it installs
-stays in the app's box. When it is done, open **Programs** in the launcher (or
-`zts programs <app>`) and choose the installed game; Play starts it from then on.
-`C:\Games` and `C:\GOG Games` work as install folders: the box cannot see what your
-PC has there, and the installed copy stays in the box.
+Never run an untrusted `setup.exe` outside zts. In zts it takes four steps:
 
-The box is offline. When a program opens a web address, a message says so instead
-of a browser. A program that starts Microsoft Edge by itself can be stopped, because
-the browser files in the box are decoys.
+1. Choose **Add app**, then the folder that holds `setup.exe` and its data files, and
+   check that `setup.exe` is the file zts should start. If you choose `setup.exe` itself,
+   zts finds the data files next to it and offers to copy them too. Without them the
+   installation fails.
+2. Choose **Add & check**, then **Install** on the app's card. The installer runs in the
+   app's box, and what it installs stays there.
+3. When it ends, zts asks what Play should start. Choose the game. **Programs** on the
+   card changes that later.
+4. Choose **Play**. The game runs in the same box.
+
+`C:\Games` and other plain folders work as install folders: the box cannot see what your
+PC has there, and nothing is written to the real folder. In a terminal, use
+`zts add <app> <folder> --exe setup.exe`, `zts run <app>`, `zts programs <app>` and
+`zts programs <app> --use <path>`.
+
+**Remove** deletes the app with its box, including the installed game and its saves.
+
+The box is offline. When a program opens a web address, a message with the address
+appears instead of a browser.
+
+If a game needs a runtime that your PC does not have (Visual C++, DirectX 9), zts names
+it when the game ends. Many games bring its setup along, often in a folder called
+`_CommonRedist` or `Redist`: choose that setup in **Programs**, install it with **Play**,
+then choose the game again.
+
+## Another drive
+
+Apps, their saves and what they install take up room on the system drive. **Keep apps
+on** in the launcher, or `zts drive D:` in a terminal, uses another fixed NTFS drive for
+new apps. Each drive has its own apps; choosing the first one again shows those again.
 
 ## Remove
 

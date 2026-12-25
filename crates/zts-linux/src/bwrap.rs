@@ -10,6 +10,11 @@ use std::path::{Component, Path, PathBuf};
 
 use zts_core::{Result, ZtsError};
 
+use crate::layer::{before_bwrap, Layer};
+
+/// The name of the computer in the sandbox.
+pub const HOSTNAME: &str = "zts-sandbox";
+
 /// Directory names that never get bound, wherever they appear.
 const SECRET_COMPONENTS: &[&str] = &[
     ".ssh",
@@ -138,6 +143,8 @@ pub struct BwrapCommand {
 
 #[derive(Debug, Clone)]
 pub struct BwrapBuilder {
+    /// Words before bubblewrap's own.
+    before: Vec<String>,
     bwrap: PathBuf,
     guard: HostGuard,
     args: Vec<String>,
@@ -151,9 +158,30 @@ fn s(p: &Path) -> Result<String> {
         .ok_or_else(|| ZtsError::Sandbox(format!("non-UTF-8 path {}", p.display())))
 }
 
+/// The folders next to `/usr` that programs and their loader are named by, as this computer has them: the place in `/usr`
+/// that one is a link to, or `None` for a folder of its own. They differ: a 64-bit program asks for
+/// `/lib64/ld-linux-x86-64.so.2`, which is in `/usr/lib` on Arch and in `/usr/lib64` on Debian, Ubuntu and Fedora.
+fn root_folders(root: &Path) -> Vec<(String, Option<String>)> {
+    let mut found = Vec::new();
+    for name in ["bin", "sbin", "lib", "lib64", "lib32", "libx32"] {
+        let at = root.join(name);
+        let Ok(m) = std::fs::symlink_metadata(&at) else { continue };
+        if m.is_dir() {
+            found.push((format!("/{name}"), None));
+        } else if let Some(target) = std::fs::read_link(&at).ok().filter(|_| m.is_symlink()) {
+            // (Elsewhere than in /usr there is nothing in the sandbox.)
+            let target = target.to_string_lossy().trim_start_matches('/').to_string();
+            if target.starts_with("usr/") && !target.contains("..") {
+                found.push((format!("/{name}"), Some(target)));
+            }
+        }
+    }
+    found
+}
+
 impl BwrapBuilder {
     pub fn new(bwrap: PathBuf, guard: HostGuard) -> Self {
-        BwrapBuilder { bwrap, guard, args: Vec::new(), mounts: Vec::new(), env: Vec::new() }
+        BwrapBuilder { before: Vec::new(), bwrap, guard, args: Vec::new(), mounts: Vec::new(), env: Vec::new() }
     }
 
     fn push(&mut self, items: &[&str]) {
@@ -180,7 +208,7 @@ impl BwrapBuilder {
             "--die-with-parent",
             "--new-session",
             "--hostname",
-            "zts-sandbox",
+            HOSTNAME,
             "--clearenv",
         ]);
         if disable_userns {
@@ -208,6 +236,30 @@ impl BwrapBuilder {
         let src_s = self.checked(src)?;
         self.args.extend(["--bind".into(), src_s.clone(), dst.into()]);
         self.mounts.push(format!("rw   {dst} <- {src_s}"));
+        Ok(self)
+    }
+
+    /// `lower` stays as it is and `upper` takes what the sandbox changes in it (overlayfs; `work` is its own folder and
+    /// lies on the file system of `upper`).
+    pub fn overlay(&mut self, lower: &Path, upper: &Path, work: &Path, dst: &str) -> Result<&mut Self> {
+        let (l, u, w) = (self.checked(lower)?, self.checked(upper)?, self.checked(work)?);
+        self.args.extend(["--overlay-src".into(), l.clone(), "--overlay".into(), u.clone(), w, dst.into()]);
+        self.mounts.push(format!("rw   {dst} <- {l} (unchanged; the app's changes go to {u})"));
+        Ok(self)
+    }
+
+    /// [`BwrapBuilder::overlay`] for a bubblewrap that cannot: `zts` mounts the layer on `at` before it becomes bubblewrap.
+    pub fn own_overlay(&mut self, zts: &Path, layer: &Layer, at: &Path, dst: &str) -> Result<&mut Self> {
+        for p in [&layer.lower, &layer.upper, &layer.work] {
+            self.checked(p)?;
+        }
+        let at_s = self.checked(at)?;
+        self.before = before_bwrap(zts, layer, at)
+            .into_iter()
+            .map(|w| w.into_string().map_err(|w| ZtsError::Sandbox(format!("non-UTF-8 path {}", w.display()))))
+            .collect::<Result<_>>()?;
+        self.args.extend(["--bind".into(), at_s, dst.into()]);
+        self.mounts.push(format!("rw   {dst} <- {} (unchanged; the app's changes go to {})", layer.lower.display(), layer.upper.display()));
         Ok(self)
     }
 
@@ -269,11 +321,15 @@ impl BwrapBuilder {
     /// dynamic programs and fonts need. No `/etc/passwd` from the host.
     pub fn system_base(&mut self) -> Result<&mut Self> {
         self.ro_bind(Path::new("/usr"), "/usr")?;
-        self.symlink("usr/bin", "/bin")
-            .symlink("usr/bin", "/sbin")
-            .symlink("usr/lib", "/lib")
-            .symlink("usr/lib", "/lib64");
+        for (name, target) in root_folders(Path::new("/")) {
+            match target {
+                Some(target) => self.symlink(&target, &name),
+                None => self.ro_bind(Path::new(&name), &name)?,
+            };
+        }
         for etc in [
+            // Debian and Fedora: `awk`, `which`, `java`, `wine` and more in /usr/bin are links that go through here.
+            "/etc/alternatives",
             "/etc/ld.so.cache",
             "/etc/ld.so.conf",
             "/etc/ld.so.conf.d",
@@ -282,10 +338,47 @@ impl BwrapBuilder {
             "/etc/locale.conf",
             "/etc/ssl",
             "/etc/ca-certificates",
+            // Fedora: Java does not start without the first; `/etc/ssl` is links to the others.
+            "/etc/crypto-policies",
+            "/etc/pki/ca-trust/extracted",
+            "/etc/pki/java",
+            "/etc/pki/tls/certs",
+            "/etc/pki/tls/openssl.cnf",
             "/etc/vulkan",
+            "/etc/glvnd",
+            "/etc/drirc",
+            "/etc/OpenCL",
             "/etc/alsa",
+            "/etc/mono",
+            // What start scripts and programs ask about the system in general.
+            "/etc/os-release",
+            "/etc/lsb-release",
+            "/etc/debian_version",
+            "/etc/fedora-release",
+            "/etc/redhat-release",
+            "/etc/timezone",
+            "/etc/services",
+            "/etc/protocols",
+            "/etc/mime.types",
         ] {
             self.ro_bind_if_exists(Path::new(etc), etc)?;
+        }
+        // Java keeps its settings there (`/etc/java-17-openjdk`), and starts without them on no system.
+        for entry in std::fs::read_dir("/etc").into_iter().flatten().flatten() {
+            if entry.file_name().to_str().is_some_and(|n| n.starts_with("java")) {
+                self.ro_bind(&entry.path(), &entry.path().to_string_lossy())?;
+            }
+        }
+        Ok(self)
+    }
+
+    /// Makes sure that `program` of this computer is there, also when it is not in `/usr`.
+    pub fn program(&mut self, program: &Path) -> Result<&mut Self> {
+        if let Some(folder) = folder_of(Path::new("/"), program).map_err(ZtsError::Unsupported)? {
+            let at = folder.to_string_lossy().into_owned();
+            if !self.mounts.iter().any(|m| m.ends_with(&format!(" <- {at}"))) {
+                self.ro_bind(&folder, &at)?;
+            }
         }
         Ok(self)
     }
@@ -294,7 +387,8 @@ impl BwrapBuilder {
         if command.is_empty() {
             return Err(ZtsError::Sandbox("empty sandbox command".into()));
         }
-        let mut argv = vec![s(&self.bwrap)?];
+        let mut argv = self.before;
+        argv.push(s(&self.bwrap)?);
         argv.append(&mut self.args);
         for (k, v) in &self.env {
             argv.extend(["--setenv".into(), k.clone(), v.clone()]);
@@ -302,6 +396,19 @@ impl BwrapBuilder {
         argv.push("--".into());
         argv.extend(command.iter().cloned());
         Ok(BwrapCommand { argv, mounts: self.mounts, env: self.env })
+    }
+}
+
+/// The folder that `program` needs beside `/usr`: its own one in `/opt`. Nothing else is shown to the sandbox.
+fn folder_of(root: &Path, program: &Path) -> std::result::Result<Option<PathBuf>, String> {
+    let Ok(at) = std::fs::canonicalize(program) else { return Ok(None) };
+    if at.starts_with(root.join("usr")) {
+        return Ok(None);
+    }
+    let opt = root.join("opt");
+    match at.strip_prefix(&opt).ok().map(|rest| rest.components().collect::<Vec<_>>()) {
+        Some(parts) if parts.len() > 1 => Ok(Some(opt.join(parts[0]))),
+        _ => Err(format!("{} is outside the folders an app can see (/usr and /opt); install it from your system's packages", at.display())),
     }
 }
 
@@ -326,12 +433,75 @@ mod tests {
         )
     }
 
+    /// With the links of one distribution, no program at all started on the others: the loader was not where it is.
+    #[test]
+    fn the_sandbox_has_the_root_folders_of_this_computer() {
+        let root = std::env::temp_dir().join(format!("zts-root-{}", zts_core::canary::random_token()));
+        std::fs::create_dir_all(root.join("usr/lib64")).unwrap();
+        // Debian and its like; `/lib32` is a folder on a system whose folders were never merged into /usr.
+        for (name, to) in [("bin", "usr/bin"), ("sbin", "/usr/sbin"), ("lib", "usr/lib"), ("lib64", "usr/lib64")] {
+            std::os::unix::fs::symlink(to, root.join(name)).unwrap();
+        }
+        std::fs::create_dir(root.join("lib32")).unwrap();
+        std::os::unix::fs::symlink("home/alice/x", root.join("libx32")).unwrap();
+        let link = |name: &str, to: &str| (name.to_string(), Some(to.to_string()));
+        assert_eq!(root_folders(&root), [link("/bin", "usr/bin"), link("/sbin", "usr/sbin"), link("/lib", "usr/lib"), link("/lib64", "usr/lib64"), ("/lib32".into(), None)]);
+        std::fs::remove_dir_all(&root).unwrap();
+
+        // And on this computer, whichever it is, the loader is where a program looks for it.
+        let mut b = BwrapBuilder::new("/usr/bin/bwrap".into(), guard());
+        b.system_base().unwrap();
+        let args = b.args.join(" ");
+        let lib64 = std::fs::read_link("/lib64").unwrap();
+        assert!(args.contains(&format!("--symlink {} /lib64", lib64.display())), "{args}");
+    }
+
+    /// The imported files stay below, the title's changes go on top.
+    #[test]
+    fn an_overlay_keeps_the_lower_folder_and_writes_to_the_upper() {
+        let app = "/home/alice/.local/share/zts/apps/x";
+        let mut b = BwrapBuilder::new("/usr/bin/bwrap".into(), guard());
+        b.overlay(Path::new(&format!("{app}/files")), Path::new(&format!("{app}/changes/files")), Path::new(&format!("{app}/changes/work")), "/app").unwrap();
+        for bad in ["/home/alice/.ssh", "/etc", "/home/alice"] {
+            let ok = Path::new("/home/alice/.local/share/zts/apps/x/files");
+            for (a, b_, c) in [(Path::new(bad), ok, ok), (ok, Path::new(bad), ok), (ok, ok, Path::new(bad))] {
+                assert!(b.overlay(a, b_, c, "/app").is_err(), "{bad}");
+            }
+        }
+        let cmd = b.finish(&["/app/game".into()]).unwrap();
+        assert!(cmd.argv.join(" ").contains(&format!("--overlay-src {app}/files --overlay {app}/changes/files {app}/changes/work /app")), "{:?}", cmd.argv);
+        assert!(cmd.mounts.iter().any(|m| m.starts_with("rw   /app <- ") && m.contains("/files")), "{:?}", cmd.mounts);
+    }
+
     #[test]
     fn broad_allow_roots_are_dropped() {
         let g = guard();
         assert_eq!(g.allowed.len(), 2, "{:?}", g.allowed);
         assert!(g.check(Path::new("/run/user/1000/zts/instances/x.d/ctl.sock")).is_ok());
         assert!(g.check(Path::new("/run/user/1000/bus")).is_err());
+    }
+
+    /// The official Wine packages (WineHQ) and some Java ones are in `/opt`, with a link in `/usr/bin`.
+    #[test]
+    fn a_program_that_is_not_in_usr_brings_its_folder() {
+        let root = std::env::temp_dir().join(format!("zts-opt-{}", zts_core::canary::random_token()));
+        for dir in ["usr/bin", "opt/wine-stable/bin", "home/alice/wine/bin"] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        let root = std::fs::canonicalize(&root).unwrap();
+        for file in ["usr/bin/cat", "opt/wine-stable/bin/wine", "opt/loose", "home/alice/wine/bin/wine"] {
+            std::fs::write(root.join(file), "").unwrap();
+        }
+        std::os::unix::fs::symlink(root.join("opt/wine-stable/bin/wine"), root.join("usr/bin/wine")).unwrap();
+        let of = |program: &str| folder_of(&root, &root.join(program));
+        assert_eq!(of("usr/bin/cat"), Ok(None));
+        assert_eq!(of("usr/bin/wine"), Ok(Some(root.join("opt/wine-stable"))));
+        assert_eq!(of("usr/bin/no-such-program"), Ok(None), "bubblewrap says that itself");
+        for not_seen in ["opt/loose", "home/alice/wine/bin/wine"] {
+            let e = of(not_seen).unwrap_err();
+            assert!(e.contains(not_seen) && e.contains("install"), "{e}");
+        }
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
@@ -377,6 +547,12 @@ mod tests {
             assert!(a.contains(needle), "missing {needle}: {a}");
         }
         assert!(!a.contains("/run/user"));
+        // What names this computer or its users stays outside.
+        for kept in ["/etc/machine-id", "/etc/hostname", "/etc/passwd", "/etc/group", "/etc/shadow", "/etc/fstab", "/etc/resolv.conf"] {
+            assert!(!cmd.argv.iter().any(|x| x == kept), "{kept}: {a}");
+        }
+        // Start scripts read it, and every distribution has it.
+        assert!(cmd.argv.iter().any(|x| x == "/etc/os-release"), "{a}");
         assert!(a.ends_with("-- /app/game"));
         // `--` must come after every option so the command cannot be parsed as options.
         let dd = cmd.argv.iter().position(|x| x == "--").unwrap();

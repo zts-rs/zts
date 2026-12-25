@@ -39,7 +39,7 @@ pub struct GameView<'a> {
 
 impl GameView<'_> {
     fn box_root(&self) -> String {
-        winpath::join(&winpath::join("C:\\Sandbox", USER), &self.spec.box_name)
+        self.plat.box_root(&self.spec.box_name)
     }
     /// The box's view of `win`: its copy if one exists, else the host file.
     pub fn read(&self, win: &str) -> io::Result<Vec<u8>> {
@@ -86,6 +86,13 @@ fn file_id_of(m: &fs::Metadata) -> FileId {
         let _ = m;
         FileId { volume_serial: 0, file_id: 0 }
     }
+}
+
+/// Counts one down; false when nothing was left.
+fn take_one(left: &mut u32) -> bool {
+    let some = *left > 0;
+    *left = left.saturating_sub(1);
+    some
 }
 
 fn copy_of(box_root: &str, win: &str) -> String {
@@ -169,6 +176,10 @@ pub struct TestState {
     pub report_pipes: Vec<String>,
     /// Who connects to the report pipe.
     pub probe_client: ProbeClient,
+    /// So many times nothing comes from the probe before `probe_client` counts.
+    pub silent_probes: u32,
+    /// So many times the registry import does not end in time.
+    pub slow_imports: u32,
     /// Per probe run: was the report pipe's exact grant in the box settings the probe ran under?
     pub grant_seen: Vec<bool>,
     pub launches: Vec<LaunchSpec>,
@@ -189,6 +200,14 @@ pub struct TestState {
     pub control_tx: Option<Sender<ControlRequest>>,
     pub exited: Vec<u32>,
     pub mic_blocked: bool,
+    /// Only the display drivers that every Windows has.
+    pub basic_graphics: bool,
+    /// Beside C: an NTFS drive D:, a USB stick E: and an exFAT drive F:.
+    pub more_drives: bool,
+    /// The drive that titles and boxes are on; none means C:.
+    pub store_drive: Option<char>,
+    /// Someone else made the store.
+    pub foreign_store: bool,
     /// Keep the title running until this flag is set.
     pub hold: Option<Arc<AtomicBool>>,
     /// Volumes that "arrive" after the host facts were gathered.
@@ -258,6 +277,8 @@ pub struct TestState {
     pub private_created: Vec<String>,
     /// Waiting for the title fails (the supervisor loop ends on an error).
     pub fail_exit_code: bool,
+    /// What the title ends with.
+    pub ends_with: i32,
     /// While the probe runs, a host client sends this request over the control pipe and waits up to 1 s for the
     /// answer (what the real pipe server does with its own timeout); the answer, if any, goes to `probe_time_reply`.
     pub request_during_probe: Option<crate::pipe::PipeRequest>,
@@ -267,6 +288,9 @@ pub struct TestState {
     /// is not running yet); the answer, if any within 1 s, goes to `launch_time_reply`.
     pub request_during_launch: Option<crate::pipe::PipeRequest>,
     pub launch_time_reply: Option<Option<std::result::Result<String, String>>>,
+    /// When zts asked to go before ordinary programs, and whether that fails.
+    pub goes_first: Vec<&'static str>,
+    pub fail_goes_first: bool,
     /// The known-folder registry import (`Start.exe /box reg import`) leaves a process running in the box.
     pub reg_import_leaves_process: bool,
     /// `open_job` fails with this kind (`NotFound` = no such job; anything else = it could not be opened).
@@ -344,6 +368,14 @@ pub struct TestPlatform {
 }
 
 impl TestPlatform {
+    fn sandbox_root(&self) -> String {
+        format!("{}:\\Sandbox", self.with(|s| s.store_drive).unwrap_or('C'))
+    }
+
+    fn box_root(&self, box_name: &str) -> String {
+        winpath::join(&winpath::join(&self.sandbox_root(), USER), box_name)
+    }
+
     /// A fake system drive with the usual top-level folders and an empty store root.
     pub fn new() -> Arc<Self> {
         let root = std::env::temp_dir().join(format!("zts-testplat-{}", random_token()));
@@ -418,6 +450,9 @@ impl HostFs for TestPlatform {
     fn security(&self, path: &str) -> io::Result<SecurityInfo> {
         self.stat(path)?;
         let old = self.with(|s| s.rev4_store) && path.contains("\\private") && !self.with(|s| s.protect_calls.iter().any(|p| p == path));
+        if self.with(|s| s.foreign_store) {
+            return Ok(SecurityInfo { owner_sid: "S-1-5-21-6666".into(), ..SecurityInfo::user_and_system(SID) });
+        }
         Ok(if old { SecurityInfo { dacl_protected: false, ..SecurityInfo::private_to(SID) } } else { SecurityInfo::user_and_system(SID) })
     }
     fn protect_private(&self, path: &str, _: &str, _: bool) -> io::Result<()> {
@@ -465,8 +500,8 @@ impl AliasSource for TestPlatform {
     fn short_path(&self, _: &str) -> Option<String> {
         None
     }
-    fn volume_guid(&self, _: &str) -> Option<String> {
-        Some("\\\\?\\Volume{c0c0}\\".into())
+    fn volume_guid(&self, path: &str) -> Option<String> {
+        self.host().ok()?.volume_of(path).map(|v| v.guid.clone())
     }
 }
 
@@ -591,6 +626,17 @@ impl Platform for TestPlatform {
         if fails {
             return Err(zts_core::ZtsError::Sandbox("a transient failure reading the host".into()));
         }
+        let volume = |n: u32, letter: char, kind: VolumeKind, fs_name: &str| Volume {
+            guid: format!("\\\\?\\Volume{{{}}}\\", if n == 3 { "c0c0".into() } else { n.to_string() }),
+            device: format!("\\Device\\HarddiskVolume{n}"),
+            mount_points: vec![format!("{letter}:\\")],
+            kind,
+            fs_name: fs_name.into(),
+        };
+        let mut volumes = vec![volume(3, 'C', VolumeKind::Fixed, "NTFS")];
+        if self.with(|s| s.more_drives) {
+            volumes.extend([volume(6, 'F', VolumeKind::Fixed, "exFAT"), volume(5, 'E', VolumeKind::Removable, "NTFS"), volume(4, 'D', VolumeKind::Fixed, "NTFS")]);
+        }
         Ok(HostInfo {
             user: USER.into(),
             sid: SID.into(),
@@ -599,11 +645,12 @@ impl Platform for TestPlatform {
             profile_dir: "C:\\Users\\alice".into(),
             profiles: vec!["C:\\Users\\alice".into()],
             program_data: "C:\\ProgramData".into(),
-            sandbox_root: "C:\\Sandbox".into(),
-            volumes: vec![Volume { guid: "\\\\?\\Volume{c0c0}\\".into(), device: "\\Device\\HarddiskVolume3".into(), mount_points: vec!["C:\\".into()], kind: VolumeKind::Fixed, fs_name: "NTFS".into() }],
+            sandbox_root: self.sandbox_root(),
+            volumes,
             steam_path: None,
             sandboxie_dir: Some(SANDBOXIE_DIR.into()),
             link_classes: Vec::new(),
+            browsers: Vec::new(),
         })
     }
     fn fs(&self) -> &dyn HostFs {
@@ -689,10 +736,16 @@ impl Platform for TestPlatform {
         if self.with(|s| s.fail_exit_code) {
             return Err(io::Error::other("the supervisor loop failed (e.g. the alert log could not be written)"));
         }
-        Ok(if self.sys.proc(p.pid).filter(|x| x.created == p.created).is_some() { None } else { Some(0) })
+        Ok(if self.sys.proc(p.pid).filter(|x| x.created == p.created).is_some() { None } else { Some(self.with(|s| s.ends_with)) })
     }
     fn current_process(&self) -> ProcId {
         ProcId { pid: 4242, created: 77 }
+    }
+    fn go_first(&self) -> io::Result<()> {
+        self.with(|s| {
+            s.goes_first.push(if s.reg_imports.is_empty() { "before anything ran in the box" } else { "later" });
+            if s.fail_goes_first { Err(io::Error::from_raw_os_error(5)) } else { Ok(()) }
+        })
     }
     fn spawn_watchdog(&self, instance_id: &str) -> io::Result<Box<dyn Watchdog>> {
         if self.with(|s| s.fail_watchdog) {
@@ -723,9 +776,12 @@ impl Platform for TestPlatform {
     }
     fn import_box_registry(&self, box_name: &str, _: &dyn JobCtl, reg_file: &str) -> io::Result<()> {
         self.note_drain("registry import");
+        if self.with(|s| take_one(&mut s.slow_imports)) {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "reg import in the box did not finish in 30 s"));
+        }
         let text = fs::read_to_string(self.local(reg_file))?;
         // The first program in a box makes its folder and its registry hive.
-        let box_root = self.local(&winpath::join(&winpath::join("C:\\Sandbox", USER), box_name));
+        let box_root = self.local(&self.box_root(box_name));
         fs::create_dir_all(&box_root)?;
         fs::write(box_root.join("RegHive"), &text)?;
         self.with(|s| s.reg_imports.push((box_name.into(), text)));
@@ -741,7 +797,7 @@ impl Platform for TestPlatform {
         Ok(self.with(|s| s.run_keys.clone()))
     }
     fn volumes_snapshot(&self) -> io::Result<Vec<String>> {
-        let mut v = vec!["\\\\?\\Volume{c0c0}\\".to_string()];
+        let mut v: Vec<String> = self.host().map_err(|e| io::Error::other(e.to_string()))?.volumes.into_iter().map(|v| v.guid).collect();
         v.extend(self.with(|s| s.arrived_volumes.clone()));
         Ok(v)
     }
@@ -815,8 +871,8 @@ impl Platform for TestPlatform {
             });
         }
         let probe_exe = PROBE_EXE;
-        let client = match self.with(|s| s.probe_client) {
-            ProbeClient::NeverConnects => return Err(io::Error::new(io::ErrorKind::TimedOut, "the probe never connected to the report pipe")),
+        let client = match self.with(|s| if take_one(&mut s.silent_probes) { ProbeClient::NeverConnects } else { s.probe_client }) {
+            ProbeClient::NeverConnects => return Err(io::Error::new(io::ErrorKind::NotConnected, "the probe never connected to the report pipe")),
             ProbeClient::Probe => crate::probe::PipeClient { pid: 4242, box_name: Some(box_name.into()), image: Some(probe_exe.into()) },
             ProbeClient::OtherBox => crate::probe::PipeClient { pid: 4242, box_name: Some("zts_other".into()), image: Some(probe_exe.into()) },
             ProbeClient::Unboxed => crate::probe::PipeClient { pid: 4242, box_name: None, image: Some(probe_exe.into()) },
@@ -842,7 +898,7 @@ impl Platform for TestPlatform {
             s.probe_nonces.push(nonce.to_string());
             (s.probe_leaks.clone(), s.probe_race.clone(), s.race_with_body, s.probe_write_fails.clone())
         });
-        let box_root = winpath::join(&winpath::join("C:\\Sandbox", USER), box_name);
+        let box_root = self.box_root(box_name);
         // Racers: another process creates a file at a write target (the target
         // names end in a random tag, so tests name a suffix) after zts looked.
         // With `race_with_body` it holds exactly the text this probe would write:
@@ -990,6 +1046,10 @@ impl Platform for TestPlatform {
     }
     fn desktop_microphone_blocked(&self) -> bool {
         self.with(|s| s.mic_blocked)
+    }
+    fn display_drivers(&self) -> Vec<String> {
+        let own = if self.with(|s| s.basic_graphics) { "Microsoft" } else { "NVIDIA" };
+        vec!["Microsoft".into(), own.into()]
     }
     fn trace_session_running(&self, tid: &str) -> io::Result<bool> {
         Ok(self.with(|s| s.trace_sessions.contains(tid)))

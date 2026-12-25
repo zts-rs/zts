@@ -31,6 +31,7 @@ use zts_core::{Result, ZtsError};
 
 use crate::backend::SandboxieBackend;
 use crate::ctl::{JobCtl, ProcessCtl, SbieCtl};
+use crate::drives::{Drive, Drives};
 use crate::host::{FileIdentity, FileProbe, HostFs, HostInfo};
 use crate::pipe::PipeRequest;
 use crate::platform::{ControlRequest, ControlServer, JobLimits, LaunchSpec, MonitorPlan, Platform, ProcId, Watchdog};
@@ -121,14 +122,7 @@ impl Drop for Local {
     }
 }
 
-/// `\Device\…` paths are opened through `\\?\GLOBALROOT`.
-pub(crate) fn openable(p: &str) -> String {
-    if p.starts_with("\\Device\\") {
-        format!("\\\\?\\GLOBALROOT{p}")
-    } else {
-        p.to_string()
-    }
-}
+pub(crate) use crate::winpath::openable;
 
 // ---------------------------------------------------------------------------
 
@@ -137,30 +131,21 @@ pub struct WinPlatform {
     fs: fsx::WinFs,
     sbie: Arc<sbie::Sbie>,
     procs: Arc<proc::Procs>,
-    host: OnceLock<HostInfo>,
+    host: HostInfo,
 }
 
 impl WinPlatform {
     /// Loads Sandboxie's `SbieDll.dll` (from its registered install folder,
     /// after its signature check passes).
-    pub fn new() -> Result<Self> {
+    fn new(host: HostInfo) -> Result<Self> {
         let sbie = sbie::Sbie::load().map_err(|e| ZtsError::Unsupported(format!("Sandboxie-Plus is not usable: {e}")))?;
-        Ok(WinPlatform { fs: fsx::WinFs, sbie: Arc::new(sbie), procs: Arc::new(proc::Procs::default()), host: OnceLock::new() })
-    }
-
-    fn host_info(&self) -> Result<HostInfo> {
-        if let Some(h) = self.host.get() {
-            return Ok(h.clone());
-        }
-        let h = hostinfo::gather().map_err(|e| ZtsError::io("reading host facts", e))?;
-        let _ = self.host.set(h.clone());
-        Ok(h)
+        Ok(WinPlatform { fs: fsx::WinFs, sbie: Arc::new(sbie), procs: Arc::new(proc::Procs::default()), host })
     }
 }
 
 impl Platform for WinPlatform {
     fn host(&self) -> Result<HostInfo> {
-        self.host_info()
+        Ok(self.host.clone())
     }
     fn fs(&self) -> &dyn HostFs {
         &self.fs
@@ -194,7 +179,7 @@ impl Platform for WinPlatform {
         local.to_str().map(str::to_string)
     }
     fn create_job(&self, name: &str, limits: JobLimits) -> io::Result<Arc<dyn JobCtl>> {
-        let sid = self.host_info().map_err(|e| io::Error::other(e.to_string()))?.sid;
+        let sid = self.host.sid.clone();
         Ok(Arc::new(proc::Job::create(name, &sid, limits)?))
     }
     fn open_job(&self, name: &str) -> io::Result<Arc<dyn JobCtl>> {
@@ -212,6 +197,9 @@ impl Platform for WinPlatform {
     fn current_process(&self) -> ProcId {
         proc::current()
     }
+    fn go_first(&self) -> io::Result<()> {
+        proc::go_first()
+    }
     fn spawn_watchdog(&self, instance_id: &str) -> io::Result<Box<dyn Watchdog>> {
         let exe = std::env::current_exe()?;
         let exe = exe.to_str().ok_or_else(|| io::Error::other("zts's own path is not UTF-8"))?;
@@ -227,7 +215,8 @@ impl Platform for WinPlatform {
     fn import_box_registry(&self, box_name: &str, job: &dyn JobCtl, reg_file: &str) -> io::Result<()> {
         let start = self.sbie.start_exe();
         let reg = format!("{}\\System32\\reg.exe", hostinfo::windows_dir()?);
-        let argv = vec![start.clone(), format!("/box:{box_name}"), "/wait".into(), "/silent".into(), reg, "import".into(), reg_file.to_string()];
+        // /hide_window: neither helper is anything the user should see flash up in a console.
+        let argv = vec![start.clone(), format!("/box:{box_name}"), "/wait".into(), "/silent".into(), "/hide_window".into(), reg, "import".into(), reg_file.to_string()];
         let p = self.procs.spawn_in_job(&start, &argv, "C:\\", None, job.name())?;
         match self.procs.wait(p, 30_000)? {
             // Only "Start.exe ran": it exits 0 whatever reg.exe did (the probe reads the values back).
@@ -237,8 +226,8 @@ impl Platform for WinPlatform {
         }
     }
     fn box_run_keys(&self, box_name: &str) -> io::Result<Vec<String>> {
-        let host = self.host_info().map_err(|e| io::Error::other(e.to_string()))?;
-        watch::box_run_keys(&host.user, box_name, &crate::boxcfg::box_root(&host, box_name.trim_start_matches("zts_")))
+        let host = &self.host;
+        watch::box_run_keys(&host.user, box_name, &crate::boxcfg::box_root(host, box_name.trim_start_matches("zts_")))
     }
     fn volumes_snapshot(&self) -> io::Result<Vec<String>> {
         hostinfo::volume_names()
@@ -247,14 +236,13 @@ impl Platform for WinPlatform {
         fsx::create_junction(link, target)
     }
     fn private_creator(&self, store_root: &str) -> Option<Arc<dyn zts_core::private::PrivateCreate>> {
-        let sid = self.host_info().ok()?.sid;
-        Some(Arc::new(fsx::WinPrivate::new(store_root, &sid)))
+        Some(Arc::new(fsx::WinPrivate::new(store_root, &self.host.sid)))
     }
     fn check_probe_file(&self, path: &str, body: &[u8], mode: crate::probe::BodyMatch) -> io::Result<bool> {
         fsx::check_probe_file(path, body, mode)
     }
     fn open_report_server(&self) -> io::Result<Arc<dyn crate::platform::ReportServer>> {
-        let sid = self.host_info().map_err(|e| io::Error::other(e.to_string()))?.sid;
+        let sid = self.host.sid.clone();
         Ok(Arc::new(proc::open_report_pipe(&sid)?))
     }
     fn run_probe(&self, box_name: &str, job: &dyn JobCtl, plan_file: &str, plan_sha: &str, nonce: &str, report: &dyn crate::platform::ReportServer) -> io::Result<Vec<u8>> {
@@ -270,7 +258,7 @@ impl Platform for WinPlatform {
             return Err(io::Error::new(io::ErrorKind::NotFound, format!("{probe} is missing (it is installed next to zts.exe)")));
         }
         let start = self.sbie.start_exe();
-        let argv = vec![start.clone(), format!("/box:{box_name}"), "/wait".into(), "/silent".into(), probe.clone(), plan_file.into(), self.sbie.sbieini_exe(), nonce.into(), plan_sha.into(), report.pipe_path().to_string()];
+        let argv = vec![start.clone(), format!("/box:{box_name}"), "/wait".into(), "/silent".into(), "/hide_window".into(), probe.clone(), plan_file.into(), self.sbie.sbieini_exe(), nonce.into(), plan_sha.into(), report.pipe_path().to_string()];
 
         // Whoever connects is checked before a byte is read, on ONE pinned handle (the pid cannot
         // be reused while it is held): still running, in THIS run's box (the driver says so),
@@ -347,6 +335,9 @@ impl Platform for WinPlatform {
     fn desktop_microphone_blocked(&self) -> bool {
         watch::desktop_microphone_blocked()
     }
+    fn display_drivers(&self) -> Vec<String> {
+        hostinfo::display_drivers()
+    }
     fn trace_session_running(&self, tid: &str) -> io::Result<bool> {
         trace::session_running(&crate::monitors::session_name(tid))
     }
@@ -360,7 +351,7 @@ impl Platform for WinPlatform {
         watch::monitors(self, plan)
     }
     fn serve_control(&self, pipe: &str, tx: Sender<ControlRequest>) -> io::Result<Box<dyn ControlServer>> {
-        let sid = self.host_info().map_err(|e| io::Error::other(e.to_string()))?.sid;
+        let sid = self.host.sid.clone();
         Ok(Box::new(pipesrv::Server::start(pipe, &sid, tx)?))
     }
     fn pipe_request(&self, pipe: &str, req: PipeRequest) -> io::Result<String> {
@@ -376,9 +367,59 @@ impl Platform for WinPlatform {
 // ---------------------------------------------------------------------------
 // CLI glue (kept here so the CLI needs no Windows-specific code).
 
+/// What this PC is, with the boxes where the store in use has them.
+fn host_facts() -> Result<HostInfo> {
+    let mut host = this_pc()?;
+    host.sandbox_root = crate::drives::sandbox_root(&host, store_root(&host)?);
+    Ok(host)
+}
+
+fn this_pc() -> Result<HostInfo> {
+    hostinfo::gather().map_err(|e| ZtsError::io("reading host facts", e))
+}
+
+fn drives(host: &HostInfo) -> Drives<'_> {
+    Drives { host, fs: &fsx::WinFs, local: &|p| PathBuf::from(p) }
+}
+
+/// The store this process works on, decided once: a choice made while a title runs is not for its supervisor.
+fn store_root(host: &HostInfo) -> Result<&'static str> {
+    static ROOT: OnceLock<String> = OnceLock::new();
+    if let Some(root) = ROOT.get() {
+        return Ok(root);
+    }
+    let root = drives(host).store_root(zts_home().as_deref())?;
+    Ok(ROOT.get_or_init(|| root))
+}
+
+fn zts_home() -> Option<String> {
+    std::env::var("ZTS_HOME").ok()
+}
+
+/// The drives that can hold apps, and which one does (none of them if the chosen one is gone: another can be chosen).
+pub fn list_drives() -> Result<Vec<Drive>> {
+    let host = this_pc()?;
+    Ok(drives(&host).list(store_root(&host).unwrap_or_default()))
+}
+
+/// Apps are kept on drive `letter` from the next command on. Refused while a title of the store in use runs.
+pub fn use_drive(letter: char) -> Result<()> {
+    if zts_home().is_some() {
+        return Err(ZtsError::Usage("ZTS_HOME says where your apps are; take it out of the environment to choose a drive".into()));
+    }
+    let host = this_pc()?;
+    // (Nothing runs from a store that cannot be opened: its drive may be gone.)
+    let current = open_store(crate::layout::StoreAccess::Mutating).ok();
+    let _still = current.as_ref().map(|store| store.lock_exclusive()).transpose()?;
+    let creator = fsx::WinPrivate::new(&crate::drives::root_on(&host, host.system_drive), &host.sid);
+    drives(&host).choose(letter, &|path, folder| fsx::create_store_folder(path, folder, &host.sid), Some(&creator))
+}
+
 /// The backend on the real platform.
 pub fn backend() -> Result<SandboxieBackend> {
-    Ok(SandboxieBackend::new(Arc::new(WinPlatform::new()?)).with_zts_home(std::env::var("ZTS_HOME").ok()))
+    let host = host_facts()?;
+    let root = store_root(&host)?.to_string();
+    Ok(SandboxieBackend::new(Arc::new(WinPlatform::new(host)?)).with_zts_home(Some(root)))
 }
 
 /// `zts __watchdog <instance id>`, started by `zts run` (see [`Platform::spawn_watchdog`]).
@@ -386,13 +427,12 @@ pub fn watchdog(instance_id: &str) -> Result<()> {
     backend()?.watch_supervisor(instance_id).map(|_| ())
 }
 
-/// The checked Windows store (`ZTS_HOME` or `%SystemDrive%\zts\<SID>`).
+/// The checked Windows store (`ZTS_HOME`, the one on the chosen drive or `%SystemDrive%\zts\<SID>`).
 /// Needs no Sandboxie: `zts add` works before Sandboxie is set up.
 pub fn open_store(access: crate::layout::StoreAccess) -> Result<Store> {
-    let home = std::env::var("ZTS_HOME").ok();
-    let host = hostinfo::gather().map_err(|e| ZtsError::io("reading host facts", e))?;
-    let root = home.unwrap_or_else(|| format!("{}:\\zts\\{}", host.system_drive, host.sid));
-    let chain = crate::boxcfg::check_store_root(&host, &fsx::WinFs, &root)?;
+    let host = host_facts()?;
+    let root = store_root(&host)?;
+    let chain = crate::boxcfg::check_store_root(&host, &fsx::WinFs, root)?;
     crate::layout::check_store(&host, &fsx::WinFs, &chain.store_root, access)?;
     let creator: Option<Arc<dyn zts_core::private::PrivateCreate>> = match access {
         crate::layout::StoreAccess::Mutating => Some(Arc::new(fsx::WinPrivate::new(&chain.store_root, &host.sid))),

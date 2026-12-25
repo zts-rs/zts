@@ -15,6 +15,7 @@
 
 #![cfg(target_os = "linux")]
 
+pub mod allowed;
 pub mod audio;
 pub mod backend;
 pub mod bwrap;
@@ -23,9 +24,14 @@ pub mod display;
 pub mod fdpass;
 pub mod gpu;
 pub mod inotify;
+pub mod layer;
 pub mod leftover;
+pub mod native;
 pub mod programs;
+mod said;
 pub mod seccomp;
+pub mod starter;
 pub mod sys;
+pub mod tty;
 
 pub use backend::LinuxBackend;

@@ -7,6 +7,8 @@ use std::io;
 
 use zts_core::programs::{is_program_name, is_skipped_folder, MAX_DEPTH, MAX_ENTRIES, MAX_FOUND};
 
+use zts_core::profile::AppChanges;
+
 use crate::host::HostFs;
 use crate::winpath;
 
@@ -15,8 +17,10 @@ use crate::winpath;
 pub struct BoxPlace<'a> {
     pub box_root: &'a str,
     pub store_root: &'a str,
-    /// The title's home folder, as it sees it. Nothing else of the store is searched.
+    /// The title's home folder, as it sees it. Its `app\\` lies next to it; nothing else of the store is searched.
     pub home: &'a str,
+    /// `Refuse`: the box copy of the title's `app\\` is deleted before every launch.
+    pub app_changes: AppChanges,
 }
 
 impl BoxPlace<'_> {
@@ -30,11 +34,13 @@ impl BoxPlace<'_> {
         if winpath::eq(folder, &winpath::join(self.home, "AppData\\Local\\Temp")) {
             return true;
         }
+        if self.app_changes == AppChanges::Keep && self.in_app(folder) {
+            return false;
+        }
         winpath::within(folder, self.store_root) && !winpath::within(folder, self.home) && !winpath::within(self.home, folder)
     }
 
-    /// The copy of the added files: deleted before every launch, so nothing installed there would last.
-    fn in_added_files(&self, path: &str) -> bool {
+    fn in_app(&self, path: &str) -> bool {
         winpath::parent(self.home).is_some_and(|own| winpath::within(path, &winpath::join(&own, "app")))
     }
 }
@@ -63,7 +69,8 @@ pub fn find(fs: &dyn HostFs, place: &BoxPlace<'_>) -> Vec<String> {
                 if deeper && !place.skips(&path) {
                     queue.push_back((winpath::join(&copy, &e.name), path));
                 }
-            } else if is_program_name(&e.name) {
+            } else if is_program_name(&e.name) && !(place.in_app(&path) && fs.stat(&path).is_ok()) {
+                // (An added program that changed itself is still the added one.)
                 found.push(path);
             }
             looked < MAX_ENTRIES && found.len() < MAX_FOUND
@@ -79,7 +86,7 @@ pub fn find(fs: &dyn HostFs, place: &BoxPlace<'_>) -> Vec<String> {
 /// Whether `program` can be started from the box: a plain file there, reached through real folders only.
 pub fn check(fs: &dyn HostFs, place: &BoxPlace<'_>, program: &str) -> Result<(), String> {
     zts_core::profile::validate_windows_program(program).map_err(|e| format!("{program}: {e}"))?;
-    if place.in_added_files(program) {
+    if place.app_changes == AppChanges::Refuse && place.in_app(program) {
         return Err(format!("{program} is in the box's copy of the added files, which is deleted before every launch"));
     }
     let gone = || format!("{program} is not in this app's box");
@@ -109,7 +116,7 @@ mod tests {
     const HOME: &str = "C:\\zts\\S-1\\apps\\1\\home";
 
     fn place() -> BoxPlace<'static> {
-        BoxPlace { box_root: ROOT, store_root: STORE, home: HOME }
+        BoxPlace { box_root: ROOT, store_root: STORE, home: HOME, app_changes: AppChanges::Refuse }
     }
 
     fn with(files: &[&str]) -> MockFs {
@@ -155,6 +162,20 @@ mod tests {
             "C:\\Games\\G\\dxsetup.exe",
             "C:\\Games\\G\\zts-probe-1.exe",
         ]);
+        assert_eq!(find(&fs, &place()), Vec::<String>::new());
+    }
+
+    /// A self-extracting archive unpacks next to itself, and that lasts unless the profile refuses it.
+    #[test]
+    fn finds_what_an_archive_unpacked_next_to_itself() {
+        let game = "C:\\zts\\S-1\\apps\\1\\app\\files\\Game\\play.exe";
+        let added = "C:\\zts\\S-1\\apps\\1\\app\\files\\unpack.exe";
+        let other = "C:\\zts\\S-1\\apps\\2\\app\\files\\other.exe";
+        let fs = with(&[game, added, other]);
+        fs.file(added);
+        let keep = BoxPlace { app_changes: AppChanges::Keep, ..place() };
+        assert_eq!(find(&fs, &keep), [game], "neither the added file, which changed itself, nor another title's");
+        assert_eq!(check(&fs, &keep, game), Ok(()));
         assert_eq!(find(&fs, &place()), Vec::<String>::new());
     }
 

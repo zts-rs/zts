@@ -1,16 +1,17 @@
 //! Pre-launch cleanup of the box root.
 //!
-//! Exactly one subtree is deleted: the box's copy of the title's own `app\`,
-//! so the game runs from the files preflight checked. The box's copy of
-//! `home\` holds every save and is never touched. A box copy under
+//! If the profile keeps the title's own `app\` read-only, exactly one subtree is deleted: the box's copy of it, so the
+//! title runs from the files preflight checked. Otherwise that copy holds what the title changed next to its program
+//! (settings, saves, mods) and stays. The box's copy of `home\` is never touched. A box copy under
 //! `private\` or a sibling title would mean a closed path leaked: the launch
 //! is refused and nothing is deleted, so it can be investigated.
 //!
 //! # The probe's write-check files are never deleted
 //!
 //! Each launch's probe creates one file in the box copy of the title's home (`home\zts-probe-<tag>-home.txt`,
-//! the allowed write check) and, only if that write is wrongly allowed, one in the box copy of `app\files\` (the
-//! denied one; that copy is deleted with the rest of `app\` by [`prelaunch_cleanup`] at the next launch). zts
+//! the allowed write check) and, only if that write is wrongly allowed, one for each denied write check: in the box
+//! copy of `private\` (which refuses every later launch, see above) and, with a read-only `app\`, in that of
+//! `app\files\` (deleted by [`prelaunch_cleanup`] at the next launch). zts
 //! checks such a file through one read-only, no-follow handle (a single-link regular file holding the probe's
 //! text, with no data stream but its unnamed one: anything else is a gate problem) and then LEAVES it there.
 //!
@@ -29,6 +30,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use zts_core::profile::AppChanges;
 use zts_core::store::WIN_APPS;
 use zts_core::{Result, ZtsError};
 
@@ -41,6 +43,7 @@ pub struct CleanupInput<'a> {
     pub tid: &'a str,
     /// `AutoDelete` as the driver applies it for this box.
     pub auto_delete: Option<&'a str>,
+    pub app_changes: AppChanges,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -164,6 +167,9 @@ pub fn prelaunch_cleanup(input: &CleanupInput<'_>) -> Result<CleanupReport> {
             list.join(", ")
         )));
     }
+    if input.app_changes == AppChanges::Keep {
+        return Ok(CleanupReport { deleted: None, entries_deleted: 0 });
+    }
     let app = own.join("app");
     match fs::symlink_metadata(&app) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(CleanupReport { deleted: None, entries_deleted: 0 }),
@@ -255,7 +261,7 @@ mod tests {
     }
 
     fn input<'a>(b: &'a BoxRoot, auto_delete: Option<&'a str>) -> CleanupInput<'a> {
-        CleanupInput { box_root: &b.root, store_in_box: &b.store, tid: TID, auto_delete }
+        CleanupInput { box_root: &b.root, store_in_box: &b.store, tid: TID, auto_delete, app_changes: AppChanges::Refuse }
     }
 
     /// One FILE_STREAM_INFO record (name UTF-16LE), `next` = the offset to the next one (0 = last).
@@ -431,6 +437,19 @@ mod tests {
         assert_eq!(fs::read(b.root.join("RegHive")).unwrap(), b"\x00regf-bytes\xff");
         // A second launch with nothing to delete is fine.
         assert_eq!(prelaunch_cleanup(&input(&b, Some("N"))).unwrap().deleted, None);
+        fs::remove_dir_all(&b.root).unwrap();
+    }
+
+    /// Saves next to the program stay; the checks for links and leaked copies stay too.
+    #[test]
+    fn what_a_title_changed_in_its_own_folder_stays() {
+        let b = mock_box();
+        let keep = |b: &BoxRoot| prelaunch_cleanup(&CleanupInput { app_changes: AppChanges::Keep, ..input(b, Some("n")) });
+        assert_eq!(keep(&b).unwrap().deleted, None);
+        assert!(b.store.join("apps").join(TID).join("app/files/bin/dropped.dll").exists());
+        fs::create_dir_all(b.store.join("private")).unwrap();
+        assert!(keep(&b).unwrap_err().to_string().contains("copies of closed store paths"));
+        make_writable(&b.root);
         fs::remove_dir_all(&b.root).unwrap();
     }
 

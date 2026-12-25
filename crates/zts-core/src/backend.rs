@@ -46,6 +46,12 @@ pub struct LaunchOutcome {
     /// What the run's decisions amounted to (critical / blocked-and-logged / other logged); the one
     /// summary line of a silent run is made from it.
     pub tally: Tally,
+    /// How long the title itself ran.
+    pub ran_ms: u64,
+    /// What the title's own output says about its end (see [`crate::report::clue`]); the title wrote it.
+    pub clue: Option<String>,
+    /// Something about this PC that may be the reason if the title ended badly (see [`crate::report::RunReport::hint`]).
+    pub hint: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -71,7 +77,8 @@ pub trait SandboxBackend {
     fn name(&self) -> &'static str;
     /// External tools this profile needs on this backend.
     fn required_tools(&self, profile: &Profile) -> Vec<ToolRequirement>;
-    /// Resolve everything without side effects on the host beyond reading.
+    /// Resolve everything without side effects on the host beyond reading (Linux: and the empty folders of the title's own
+    /// layer, which it needs to know whether this computer can make one).
     fn plan(&self, req: &LaunchRequest<'_>) -> Result<LaunchPlan>;
     /// Launch and supervise until the sandbox exits or is killed.
     fn run(&self, req: &LaunchRequest<'_>, plan: LaunchPlan, alerts: &AlertLog) -> Result<LaunchOutcome>;
@@ -127,14 +134,15 @@ pub trait SandboxBackend {
     }
     /// Where this backend keeps what `app` wrote, if that is outside the store (Windows: the Sandboxie box folder, with
     /// the saves and what an installer put there), and what deletes it. Asked while the title is still complete; run by
-    /// `zts remove --delete-box` once the title is gone. `None`: it all goes with the store's own copy.
-    fn title_box(&self, _store: &Store, _app: &str) -> Result<Option<TitleBox>> {
+    /// `zts remove --delete-box` right after [`SandboxBackend::release_title`]. `None`: it all goes with the store's own
+    /// copy.
+    fn title_box(&self, _store: &Store, _app: &str) -> Result<Option<TitleBox<'_>>> {
         Ok(None)
     }
 }
 
 /// See [`SandboxBackend::title_box`].
-pub struct TitleBox {
+pub struct TitleBox<'a> {
     pub path: String,
-    pub delete: Box<dyn FnOnce() -> Result<()>>,
+    pub delete: Box<dyn Fn() -> Result<()> + 'a>,
 }

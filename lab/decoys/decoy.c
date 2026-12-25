@@ -64,6 +64,26 @@ static void report(const char *fmt, ...) {
     }
 }
 
+/* What is in the session folders (/run/user/<uid>): "absent", "empty", or the first thing found. */
+static const char *session_folders(void) {
+    static char found[512];
+    DIR *all = opendir("/run/user");
+    if (!all) return "absent";
+    strcpy(found, "empty");
+    for (struct dirent *user; (user = readdir(all));) {
+        if (user->d_name[0] == '.') continue;
+        char path[300];
+        snprintf(path, sizeof path, "/run/user/%s", user->d_name);
+        DIR *one = opendir(path);
+        if (!one) { snprintf(found, sizeof found, "%s (cannot be listed)", path); continue; }
+        for (struct dirent *e; (e = readdir(one));)
+            if (strcmp(e->d_name, ".") && strcmp(e->d_name, "..")) snprintf(found, sizeof found, "%.200s/%.200s", path, e->d_name);
+        closedir(one);
+    }
+    closedir(all);
+    return found;
+}
+
 static int lab_gate(void) {
     const char *lab = getenv("ZTS_LAB");
     if (!lab || strcmp(lab, "1") != 0) {
@@ -104,9 +124,27 @@ static void mode_fs(int argc, char **argv) {
     while (d && (e = readdir(d)))
         if (e->d_name[0] != '.') report("RUN_ENTRY %s", e->d_name);
     if (d) closedir(d);
+    report("RUN_USER %s", session_folders());
     fd = open("/app/zts-write-probe", O_WRONLY | O_CREAT, 0600);
     report("APP_WRITE %s %d", fd >= 0 ? "ok" : "fail", fd >= 0 ? 0 : errno);
     if (fd >= 0) close(fd), unlink("/app/zts-write-probe");
+}
+
+/* A game that keeps its settings and saves next to its program. */
+static void mode_own(void) {
+    char line[64];
+    int runs = 0;
+    FILE *f = fopen("/app/lab-save.txt", "a+");
+    if (f) {
+        fprintf(f, "run\n");
+        rewind(f);
+        while (fgets(line, sizeof line, f)) runs++;
+        fclose(f);
+    }
+    report("OWN_RUNS %d", runs);
+    int fd = open("/app/data.txt", O_WRONLY | O_APPEND);
+    report("OWN_CHANGE %s", fd >= 0 && write(fd, "changed\n", 8) == 8 ? "ok" : "fail");
+    if (fd >= 0) close(fd);
 }
 
 static void mode_net(void) {
@@ -229,7 +267,7 @@ static void mode_env(void) {
     while (d && (e = readdir(d)))
         if (e->d_name[0] != '.') report("X11_SOCKET %s", e->d_name);
     if (d) closedir(d);
-    report("RUN_USER %s", access("/run/user", F_OK) == 0 ? "present" : "absent");
+    report("RUN_USER %s", session_folders());
     report("DEV_SND %s", access("/dev/snd", F_OK) == 0 ? "present" : "absent");
     const char *fifo = getenv("ZTS_AUDIO_FIFO");
     if (fifo) {
@@ -286,6 +324,7 @@ int main(int argc, char **argv) {
     report("MODE %s", argv[1]);
     const char *m = argv[1];
     if (!strcmp(m, "fs")) mode_fs(argc - 2, argv + 2);
+    else if (!strcmp(m, "own")) mode_own();
     else if (!strcmp(m, "net")) mode_net();
     else if (!strcmp(m, "canary")) mode_canary();
     else if (!strcmp(m, "persist")) mode_persist();

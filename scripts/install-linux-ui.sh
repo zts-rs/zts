@@ -71,3 +71,8 @@ desktop="$share/applications/zts.desktop"
 } > "$desktop"
 chmod 0644 -- "$desktop"
 printf 'Installed the zts desktop entry at %s\n' "$desktop"
+
+# Ubuntu lets only programs that AppArmor knows make a sandbox. That takes an administrator once, so it is only said here.
+if [[ $(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null) == 1 && ! -e /etc/apparmor.d/zts ]]; then
+    printf '\nOne step is left: this system lets only known programs make a sandbox. Allow zts with\n  %q apparmor | sudo tee /etc/apparmor.d/zts && sudo apparmor_parser -r /etc/apparmor.d/zts\n' "$bin/zts"
+fi

@@ -425,7 +425,7 @@ mod tests {
         let recs = log.read_all().unwrap();
         assert_eq!(recs.len(), 2);
         // Appending after a legacy tail extends the chain.
-        let ev = BehaviorEvent::IoUring { pid: 1 };
+        let ev = BehaviorEvent::IoUring { pid: 1, browser_engine: false };
         log.append(NewAlert { sandbox_id: "s", app: "a", source: "x", event: &ev, decision: &decision(), applied: "kill" }).unwrap();
         assert!(log.verify_chain().unwrap().is_empty());
         fs::remove_dir_all(&dir).unwrap();
@@ -449,10 +449,10 @@ mod tests {
     fn a_last_record_without_its_newline_is_continued_on_a_new_line() {
         let dir = std::env::temp_dir().join(format!("zts-alert-nl-{}", crate::canary::random_token()));
         let log = AlertLog::open(dir.join("alerts.jsonl")).unwrap();
-        append_one(&log, &BehaviorEvent::IoUring { pid: 1 });
+        append_one(&log, &BehaviorEvent::IoUring { pid: 1, browser_engine: false });
         let text = fs::read(log.path()).unwrap();
         fs::write(log.path(), &text[..text.len() - 1]).unwrap();
-        append_one(&log, &BehaviorEvent::IoUring { pid: 2 });
+        append_one(&log, &BehaviorEvent::IoUring { pid: 2, browser_engine: false });
         assert_eq!(log.read_all().unwrap().len(), 2);
         assert!(log.verify_chain().unwrap().is_empty(), "{:?}", log.verify_chain().unwrap());
         fs::remove_dir_all(&dir).unwrap();
@@ -462,11 +462,11 @@ mod tests {
     fn blank_lines_are_passed_over_alike_by_the_writer_and_the_verifier() {
         let dir = std::env::temp_dir().join(format!("zts-alert-blank-{}", crate::canary::random_token()));
         let log = AlertLog::open(dir.join("alerts.jsonl")).unwrap();
-        append_one(&log, &BehaviorEvent::IoUring { pid: 1 });
+        append_one(&log, &BehaviorEvent::IoUring { pid: 1, browser_engine: false });
         let mut text = fs::read(log.path()).unwrap();
         text.extend_from_slice(b"\n  \n");
         fs::write(log.path(), &text).unwrap();
-        append_one(&log, &BehaviorEvent::IoUring { pid: 2 });
+        append_one(&log, &BehaviorEvent::IoUring { pid: 2, browser_engine: false });
         assert_eq!(log.read_all().unwrap().len(), 2);
         assert!(log.verify_chain().unwrap().is_empty(), "{:?}", log.verify_chain().unwrap());
         fs::remove_dir_all(&dir).unwrap();
@@ -480,7 +480,7 @@ mod tests {
         let log = AlertLog::open(dir.join("alerts.jsonl")).unwrap();
         let huge = BehaviorEvent::PersistenceWrite { path: format!("rt-run={}", "\u{1}".repeat(600_000)), location: "box-run".into() };
         log.append(NewAlert { sandbox_id: "s", app: "a", source: "x", event: &huge, decision: &decision(), applied: &"y".repeat(500_000) }).unwrap();
-        append_one(&log, &BehaviorEvent::IoUring { pid: 2 });
+        append_one(&log, &BehaviorEvent::IoUring { pid: 2, browser_engine: false });
         let text = fs::read_to_string(log.path()).unwrap();
         assert!(text.lines().all(|l| l.len() < MAX_RECORD_BYTES), "every line fits the bound");
         let recs = log.read_all().unwrap();

@@ -14,11 +14,14 @@ use windows_sys::Win32::System::WindowsProgramming::GetUserNameW;
 use windows_sys::Win32::UI::Shell::GetUserProfileDirectoryW;
 
 use super::{from_wide, last_code, last_error, wide, win_error, Handle};
-use crate::host::{link_class_from_registry, steam_dir_from_registry, HostInfo, Volume, VolumeKind};
+use crate::host::{browser_from_registry, link_class_from_registry, steam_dir_from_registry, HostInfo, Volume, VolumeKind};
 
 const PROFILE_LIST: &str = "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\ProfileList";
 /// Where Steam writes its folder (`SteamPath`), under HKCU.
 const STEAM_KEY: &str = "Software\\Valve\\Steam";
+/// The browsers installed on this PC, each with the command that starts it.
+const BROWSERS: &str = "SOFTWARE\\Clients\\StartMenuInternet";
+const BROWSERS_32: &str = "SOFTWARE\\WOW6432Node\\Clients\\StartMenuInternet";
 const LINK_CHOICES: &str = "Software\\Microsoft\\Windows\\Shell\\Associations\\UrlAssociations";
 
 /// A string value (REG_SZ, or REG_EXPAND_SZ expanded).
@@ -69,6 +72,14 @@ pub(crate) fn reg_subkeys(root: HKEY, sub: &str) -> io::Result<Vec<String>> {
     // SAFETY: our key.
     unsafe { RegCloseKey(key) };
     Ok(out)
+}
+
+/// The makers of the installed display drivers, one per adapter. Empty when that cannot be read.
+pub(crate) fn display_drivers() -> Vec<String> {
+    const ADAPTERS: &str = "SYSTEM\\CurrentControlSet\\Control\\Class\\{4d36e968-e325-11ce-bfc1-08002be10318}";
+    let keys = reg_subkeys(HKEY_LOCAL_MACHINE, ADAPTERS).unwrap_or_default();
+    // (`0000`, `0001`, …; the other keys there are no adapters.)
+    keys.iter().filter(|k| k.len() == 4 && k.bytes().all(|b| b.is_ascii_digit())).filter_map(|k| reg_string(HKEY_LOCAL_MACHINE, &format!("{ADAPTERS}\\{k}"), "ProviderName").ok()).collect()
 }
 
 pub(crate) fn windows_dir() -> io::Result<String> {
@@ -194,6 +205,7 @@ fn volume(guid: &str) -> io::Result<Volume> {
     Ok(Volume { guid: guid.to_string(), device: from_wide(&dev), mount_points, kind, fs_name: if have_fs { from_wide(&fs) } else { String::new() } })
 }
 
+/// What this PC is. (`sandbox_root` is the default store's; see [`crate::drives::sandbox_root`].)
 pub fn gather() -> io::Result<HostInfo> {
     let windir = windows_dir()?;
     let system_drive = windir.chars().next().filter(|c| c.is_ascii_alphabetic()).ok_or_else(|| io::Error::other(format!("odd Windows folder {windir}")))?.to_ascii_uppercase();
@@ -227,6 +239,13 @@ pub fn gather() -> io::Result<HostInfo> {
             .iter()
             .flat_map(|scheme| [format!("{LINK_CHOICES}\\{scheme}\\UserChoice"), format!("{LINK_CHOICES}\\{scheme}\\UserChoiceLatest\\ProgId")])
             .filter_map(|key| reg_string(HKEY_CURRENT_USER, &key, "ProgId").ok().and_then(|id| link_class_from_registry(&id)))
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect(),
+        browsers: [(HKEY_LOCAL_MACHINE, BROWSERS), (HKEY_LOCAL_MACHINE, BROWSERS_32), (HKEY_CURRENT_USER, BROWSERS)]
+            .into_iter()
+            .flat_map(|(root, list)| reg_subkeys(root, list).unwrap_or_default().into_iter().map(move |name| (root, format!("{list}\\{name}\\shell\\open\\command"))))
+            .filter_map(|(root, key)| reg_string(root, &key, "").ok().and_then(|command| browser_from_registry(&command)))
             .collect::<std::collections::BTreeSet<_>>()
             .into_iter()
             .collect(),

@@ -624,6 +624,7 @@ pub fn audit_applied(generated: &BoxConfig, applied: &AppliedConfig, input: &Box
     required.extend(host.profiles.iter().cloned());
     required.extend(steam_dirs(host));
     required.extend(sandboxie_inis(host));
+    required.extend(host.browsers.iter().cloned());
     let store = winpath::norm(&input.store_root);
     required.push(winpath::join(&store, WIN_PRIVATE));
     for sib in &input.siblings {
@@ -746,11 +747,21 @@ mod tests {
     use crate::boxcfg::generate;
     use crate::boxcfg::tests::{default_store, host, input, mock_fs};
     use crate::host::HostInfo;
+    use zts_core::profile::AppChanges;
 
     fn setup() -> (HostInfo, crate::host::MockFs, BoxConfig, AppliedConfig) {
+        setup_with(AppChanges::Keep)
+    }
+
+    /// The configuration of a title whose own app folder is read-only: the one with a rule there.
+    fn setup_read_only() -> (HostInfo, crate::host::MockFs, BoxConfig, AppliedConfig) {
+        setup_with(AppChanges::Refuse)
+    }
+
+    fn setup_with(app_changes: AppChanges) -> (HostInfo, crate::host::MockFs, BoxConfig, AppliedConfig) {
         let h = host();
         let fs = mock_fs();
-        let cfg = generate(&input(&h, &default_store()), &fs).unwrap();
+        let cfg = generate(&crate::boxcfg::BoxInput { app_changes, ..input(&h, &default_store()) }, &fs).unwrap();
         let mut applied = AppliedConfig { box_section: cfg.settings.clone(), global: vec![("FileRootPath".into(), "C:\\Sandbox\\%USER%\\%SANDBOX%".into())], templates: vec![] };
         // The one rule the driver never reads back as written.
         for (_, v) in applied.box_section.iter_mut().filter(|(_, v)| v == "\\Device\\LanmanRedirector\\*") {
@@ -871,7 +882,7 @@ mod tests {
 
     #[test]
     fn zts_own_read_rule_is_recognised_in_the_drivers_spelling() {
-        let (h, fs, cfg, mut applied) = setup();
+        let (h, fs, cfg, mut applied) = setup_read_only();
         let app = cfg.values("ReadFilePath").next().unwrap().to_string();
         // Only an inherited rule is walked for links; zts's own is not one.
         fs.reparse_dir(&format!("{app}\\files\\link"));
@@ -884,7 +895,7 @@ mod tests {
     /// it gets no exemption from the link walk.
     #[test]
     fn a_read_rule_differing_in_case_is_not_zts_own_rule() {
-        let (h, fs, cfg, mut applied) = setup();
+        let (h, fs, cfg, mut applied) = setup_read_only();
         let app = cfg.values("ReadFilePath").next().unwrap().to_string();
         fs.reparse_dir(&format!("{app}\\files\\link"));
         as_the_driver_reads_back(&h, &mut applied);
@@ -1008,6 +1019,16 @@ mod tests {
         for want in ["C:\\Program Files (x86)\\Steam", "C:\\Program Files\\Steam", "D:\\Games\\Steam"] {
             assert!(p.iter().any(|m| m.contains("required rule missing") && m.contains(want)), "{want}: {p:#?}");
         }
+    }
+
+    #[test]
+    fn a_generated_config_that_lets_a_browser_start_is_refused() {
+        let (h, fs, _, _) = setup();
+        let mut cfg = crate::boxcfg::generate(&crate::boxcfg::tests::input(&h, &default_store()), &fs).unwrap();
+        cfg.settings.retain(|(_, v)| !v.contains("msedge.exe"));
+        let applied = AppliedConfig { box_section: cfg.settings.clone(), ..Default::default() };
+        let p = run(&h, &fs, &cfg, &applied);
+        assert!(p.iter().any(|m| m.contains("required rule missing") && m.contains("msedge.exe")), "{p:#?}");
     }
 
     /// The audit asks for the rule itself, and no inherited rule may open the file again.

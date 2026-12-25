@@ -20,7 +20,17 @@ pub fn sha256_bytes(data: &[u8]) -> String {
     to_hex(&Sha256::digest(data))
 }
 
-pub fn sha256_reader<R: Read>(mut r: R) -> io::Result<String> {
+pub fn sha256_reader<R: Read>(r: R) -> io::Result<String> {
+    sha256_telling(r, &|_| {})
+}
+
+/// [`sha256_file`] that says after each piece how many bytes it was.
+pub fn sha256_file_telling(path: &Path, read: &dyn Fn(u64)) -> io::Result<String> {
+    sha256_telling(File::open(path)?, read)
+}
+
+/// [`sha256_reader`] that says after each piece how many bytes it was.
+pub fn sha256_telling<R: Read>(mut r: R, read: &dyn Fn(u64)) -> io::Result<String> {
     let mut h = Sha256::new();
     let mut buf = vec![0u8; 1 << 20];
     loop {
@@ -29,6 +39,7 @@ pub fn sha256_reader<R: Read>(mut r: R) -> io::Result<String> {
             break;
         }
         h.update(&buf[..n]);
+        read(n as u64);
     }
     Ok(to_hex(&h.finalize()))
 }

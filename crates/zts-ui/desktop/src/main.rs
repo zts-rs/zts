@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 
 use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
 use zts_core::profile::AppKind;
-use zts_ui::{import, single, startup, Alert, Check, CloseDecision, Library, Programs, Readiness, Settings, Ui};
+use zts_ui::{import, single, startup, Added, Adding, Alert, Check, CloseDecision, Drive, Library, NewApp, Programs, Readiness, Settings, Start, Ui};
 
 type SharedUi = Arc<Mutex<Ui>>;
 
@@ -54,13 +54,35 @@ fn initial_target(startup: State<'_, Startup>) -> Result<Option<String>, String>
 }
 
 #[tauri::command]
-async fn inspect_source(path: String, only_file: Option<bool>) -> Result<import::Selection, String> {
-    blocking(move || import::inspect(Path::new(&path), only_file.unwrap_or(false))).await
+async fn inspect_source(path: String, only_file: Option<bool>, taken: Vec<String>) -> Result<import::Selection, String> {
+    blocking(move || {
+        let mut selection = import::inspect(Path::new(&path), only_file.unwrap_or(false))?;
+        selection.name = import::free_name(&selection.name, &taken);
+        Ok(selection)
+    })
+    .await
 }
 
 #[tauri::command]
-async fn add_app(path: String, name: String, executable: String, kind: AppKind, silent: bool, gpu: bool) -> Result<Check, String> {
-    command(move |ui| ui.add(Path::new(&path), &name, &executable, kind, silent, gpu)).await
+#[allow(clippy::too_many_arguments)]
+async fn add_app(window: tauri::WebviewWindow, adding: State<'_, Arc<Adding>>, path: String, name: String, executable: String, kind: AppKind, silent: bool, gpu: bool, parts: Vec<String>) -> Result<Added, String> {
+    let adding = adding.inner().clone();
+    command(move |ui| {
+        let name = zts_ui::import::name_from(&name, Path::new(&path));
+        let app = NewApp { source: Path::new(&path), name: &name, executable: &executable, kind, silent, gpu, parts: &parts };
+        ui.add(&app, &adding, &|progress| {
+            let _ = window.emit("zts-adding", progress);
+        })
+        .map(|check| Added { name, check })
+    })
+    .await
+}
+
+/// Ends the add that is running; `add_app` then answers that it was cancelled.
+#[tauri::command]
+async fn cancel_add(adding: State<'_, Arc<Adding>>) -> Result<(), String> {
+    adding.cancel();
+    Ok(())
 }
 
 #[tauri::command]
@@ -82,6 +104,12 @@ async fn play(window: tauri::WebviewWindow, ui: State<'_, SharedUi>, name: Strin
         tauri::async_runtime::spawn_blocking(move || watch_quiet_title(&ui, &window, &watched));
     }
     Ok(())
+}
+
+/// Starts a Linux installer in the user's terminal, where it can ask its questions.
+#[tauri::command]
+async fn play_in_terminal(ui: State<'_, SharedUi>, name: String) -> Result<(), String> {
+    with_ui(ui.inner().clone(), move |ui| ui.play_in_terminal(&name)).await
 }
 
 /// Looks at the library once a second until the quiet title ends. Minimizes the launcher once the title runs; shows it
@@ -130,10 +158,19 @@ async fn programs(name: String) -> Result<Programs, String> {
     command(move |ui| ui.programs(&name)).await
 }
 
-/// `program`: a program from the title's box, or none for the added file. Under the launcher's mutex, like Play.
+/// `program`: a program from the title's box; `file`: one of the added files; neither: the added file as it is. Under the
+/// launcher's mutex, like Play.
 #[tauri::command]
-async fn choose_program(ui: State<'_, SharedUi>, name: String, program: Option<String>) -> Result<(), String> {
-    with_ui(ui.inner().clone(), move |ui| ui.choose_program(&name, program.as_deref())).await
+async fn choose_program(ui: State<'_, SharedUi>, name: String, program: Option<String>, file: Option<String>) -> Result<(), String> {
+    with_ui(ui.inner().clone(), move |ui| {
+        let start = match (&program, &file) {
+            (Some(program), _) => Start::InBox(program),
+            (None, Some(file)) => Start::OfTheAdded(file),
+            (None, None) => Start::Added,
+        };
+        ui.choose_program(&name, start)
+    })
+    .await
 }
 
 #[tauri::command]
@@ -146,9 +183,21 @@ async fn change_settings(ui: State<'_, SharedUi>, name: String, settings: Settin
     with_ui(ui.inner().clone(), move |ui| ui.change_settings(&name, &settings)).await
 }
 
+/// The drives that can hold apps (none to choose from on Linux).
 #[tauri::command]
-async fn stop(instance: String) -> Result<(), String> {
-    command(move |mut ui| ui.stop(&instance)).await
+async fn drives() -> Result<Vec<Drive>, String> {
+    command(|ui| ui.drives()).await
+}
+
+#[tauri::command]
+async fn use_drive(ui: State<'_, SharedUi>, drive: String) -> Result<(), String> {
+    with_ui(ui.inner().clone(), move |ui| ui.use_drive(&drive)).await
+}
+
+#[tauri::command]
+async fn stop(ui: State<'_, SharedUi>, instance: String) -> Result<(), String> {
+    let ui = ui.inner().clone();
+    blocking(move || Ui::stop_shared(&ui, &instance)).await
 }
 
 #[tauri::command]
@@ -221,14 +270,19 @@ fn main() {
         .plugin(tauri_plugin_dialog::init())
         .setup(move |app| {
             let exe = std::env::current_exe()?;
-            app.manage(Arc::new(Mutex::new(Ui::beside(&exe).map_err(std::io::Error::other)?)));
+            let ui = Ui::beside(&exe).map_err(std::io::Error::other)?;
+            app.manage(Arc::new(Mutex::new(match single::default_dir() {
+                Some(dir) => ui.reporting_in(&dir),
+                None => ui,
+            })));
+            app.manage(Arc::new(Adding::default()));
             app.manage(Startup(Mutex::new(target)));
             if let Some(guard) = guard.take() {
                 forward_later_starts(guard, app.handle().clone());
             }
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![library, doctor, initial_target, inspect_source, add_app, verify_app, play, programs, choose_program, settings, change_settings, stop, resume_once, remove_app, alerts, confirm_close])
+        .invoke_handler(tauri::generate_handler![library, doctor, initial_target, inspect_source, add_app, cancel_add, verify_app, play, play_in_terminal, programs, choose_program, settings, change_settings, drives, use_drive, stop, resume_once, remove_app, alerts, confirm_close])
         .on_window_event(|window, event| match event {
             WindowEvent::DragDrop(tauri::DragDropEvent::Drop { paths, .. }) => {
                 if let Some(path) = paths.first().and_then(|path| path.to_str()) {

@@ -25,50 +25,111 @@ pub struct ToolRequirement {
     pub name: &'static str,
     pub binary: &'static str,
     pub purpose: &'static str,
-    pub install_hint: &'static str,
+    /// Its package on Arch, Debian and Ubuntu, Fedora, and openSUSE.
+    pub packages: [&'static str; 4],
     pub feature: Feature,
+}
+
+/// A kind of Linux system, by how it installs packages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum System {
+    Arch,
+    Debian,
+    Fedora,
+    Suse,
+}
+
+/// What `/etc/os-release` says the system is, or is like.
+fn system(os_release: &str) -> Option<System> {
+    let of = |key: &str| os_release.lines().find_map(|l| l.strip_prefix(key)?.strip_prefix('=')).map(|v| v.trim_matches(['"', '\'']).to_lowercase()).unwrap_or_default();
+    let known = |name: &str| match name {
+        "arch" => Some(System::Arch),
+        "debian" | "ubuntu" => Some(System::Debian),
+        "fedora" | "rhel" => Some(System::Fedora),
+        n if n == "suse" || n.starts_with("opensuse") => Some(System::Suse),
+        _ => None,
+    };
+    known(&of("ID")).or_else(|| of("ID_LIKE").split_whitespace().find_map(known))
+}
+
+impl ToolRequirement {
+    /// How to install it on this computer.
+    pub fn install_hint(&self) -> String {
+        install(self.packages)
+    }
+}
+
+/// The command that installs a package on this computer; `packages`: its name on Arch, on Debian and Ubuntu, on Fedora,
+/// and on openSUSE.
+pub fn install(packages: [&str; 4]) -> String {
+    install_on(system(&std::fs::read_to_string("/etc/os-release").unwrap_or_default()), packages)
+}
+
+fn install_on(system: Option<System>, [arch, debian, fedora, suse]: [&str; 4]) -> String {
+    match system {
+        Some(System::Arch) => format!("sudo pacman -S {arch}"),
+        Some(System::Debian) if debian.contains(":i386") => format!("sudo dpkg --add-architecture i386 && sudo apt update && sudo apt install {debian}"),
+        Some(System::Debian) => format!("sudo apt install {debian}"),
+        Some(System::Fedora) => format!("sudo dnf install {fedora}"),
+        Some(System::Suse) => format!("sudo zypper install {suse}"),
+        None => format!("the package {arch} (its name may differ on this system)"),
+    }
 }
 
 pub const BWRAP: ToolRequirement = ToolRequirement {
     name: "bubblewrap",
     binary: "bwrap",
     purpose: "namespace sandbox (mounts, pid/ipc/uts/net namespaces)",
-    install_hint: "pacman -S bubblewrap",
+    packages: ["bubblewrap", "bubblewrap", "bubblewrap", "bubblewrap"],
     feature: Feature::Sandbox,
 };
 pub const WINE: ToolRequirement = ToolRequirement {
     name: "Wine",
     binary: "wine",
     purpose: "running Windows (.exe) apps",
-    install_hint: "pacman -S wine (needs [multilib] for 32-bit apps)",
+    packages: ["wine", "wine wine32:i386", "wine", "wine"],
     feature: Feature::WindowsApps,
 };
 pub const GAMESCOPE: ToolRequirement = ToolRequirement {
     name: "gamescope",
     binary: "gamescope",
-    purpose: "isolated nested display ([display] mode = \"gamescope\")",
-    install_hint: "pacman -S gamescope",
+    purpose: "the best window for games (without it, Xwayland or Xephyr shows them)",
+    packages: ["gamescope", "gamescope", "gamescope", "gamescope"],
+    feature: Feature::Display,
+};
+pub const XWAYLAND: ToolRequirement = ToolRequirement {
+    name: "Xwayland",
+    binary: "Xwayland",
+    purpose: "the app's window",
+    packages: ["xorg-xwayland", "xwayland", "xorg-x11-server-Xwayland", "xwayland"],
+    feature: Feature::Display,
+};
+pub const XEPHYR: ToolRequirement = ToolRequirement {
+    name: "Xephyr",
+    binary: "Xephyr",
+    purpose: "the app's window",
+    packages: ["xorg-server-xephyr", "xserver-xephyr", "xorg-x11-server-Xephyr", "xorg-x11-server-extra"],
     feature: Feature::Display,
 };
 pub const PW_CAT: ToolRequirement = ToolRequirement {
     name: "PipeWire pw-cat",
     binary: "pw-cat",
-    purpose: "output-only audio relay ([audio] mode = \"output-only\")",
-    install_hint: "pacman -S pipewire",
+    purpose: "sound",
+    packages: ["pipewire", "pipewire-bin", "pipewire-utils", "pipewire-tools"],
     feature: Feature::Audio,
 };
 pub const CC: ToolRequirement = ToolRequirement {
     name: "C compiler",
     binary: "cc",
     purpose: "building the lab decoys",
-    install_hint: "pacman -S gcc",
+    packages: ["gcc", "gcc", "gcc", "gcc"],
     feature: Feature::LabBuild,
 };
 pub const MINGW: ToolRequirement = ToolRequirement {
     name: "MinGW-w64",
     binary: "x86_64-w64-mingw32-gcc",
     purpose: "building the Windows lab decoy",
-    install_hint: "pacman -S mingw-w64-gcc",
+    packages: ["mingw-w64-gcc", "gcc-mingw-w64-x86-64", "mingw64-gcc", "mingw64-cross-gcc"],
     feature: Feature::LabWindowsBuild,
 };
 
@@ -76,7 +137,7 @@ pub const WINESERVER: ToolRequirement = ToolRequirement {
     name: "Wine server",
     binary: "wineserver",
     purpose: "flushing the Wine prefix on clean exit",
-    install_hint: "pacman -S wine",
+    packages: ["wine", "wine", "wine", "wine"],
     feature: Feature::WindowsApps,
 };
 
@@ -172,7 +233,7 @@ pub fn render(statuses: &[ToolStatus]) -> String {
             Some(p) => s.push_str(&format!("  [ok]      {:<24} {}\n", t.req.binary, p.display())),
             None => s.push_str(&format!(
                 "  [missing] {:<24} needed for {} — install: {}\n",
-                t.req.binary, t.req.purpose, t.req.install_hint
+                t.req.binary, t.req.purpose, t.req.install_hint()
             )),
         }
     }
@@ -184,12 +245,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_missing_tool_is_named_by_the_package_of_this_system() {
+        let on = |release: &str| install_on(system(release), PW_CAT.packages);
+        assert_eq!(on("NAME=\"Arch Linux\"\nID=arch\n"), "sudo pacman -S pipewire");
+        assert_eq!(on("ID=ubuntu\nID_LIKE=debian\n"), "sudo apt install pipewire-bin");
+        assert_eq!(on("ID=linuxmint\nID_LIKE=\"ubuntu debian\"\n"), "sudo apt install pipewire-bin");
+        assert_eq!(on("ID=\"fedora\"\n"), "sudo dnf install pipewire-utils");
+        assert_eq!(on("ID=nobara\nID_LIKE=\"rhel centos fedora\"\n"), "sudo dnf install pipewire-utils");
+        assert_eq!(on("ID=\"opensuse-tumbleweed\"\nID_LIKE=\"opensuse suse\"\n"), "sudo zypper install pipewire-tools");
+        assert_eq!(on("ID=cachyos\nID_LIKE=arch\n"), "sudo pacman -S pipewire");
+        assert_eq!(install_on(Some(System::Debian), WINE.packages), "sudo dpkg --add-architecture i386 && sudo apt update && sudo apt install wine wine32:i386");
+        assert!(on("ID=void\n").contains("the package pipewire"));
+        assert!(on("").contains("the package pipewire"));
+    }
+
+    #[test]
     fn missing_tool_exits_69() {
         let tc = ToolCheck::with_path("/nonexistent-zts-dir");
         let err = tc.require(&[WINE, GAMESCOPE]).unwrap_err();
         assert_eq!(err.exit_code(), crate::EX_UNAVAILABLE);
         let msg = err.to_string();
-        assert!(msg.contains("wine") && msg.contains("gamescope") && msg.contains("pacman -S"), "{msg}");
+        assert!(msg.contains("wine") && msg.contains("gamescope") && msg.contains("install"), "{msg}");
     }
 
     #[test]

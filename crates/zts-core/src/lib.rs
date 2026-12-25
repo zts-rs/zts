@@ -8,17 +8,20 @@
 pub mod alert;
 pub mod backend;
 pub mod canary;
+pub mod disk;
 pub mod error;
 pub mod hash;
 #[cfg(unix)]
 pub mod homeprep;
 pub mod monitor;
+pub mod needs;
 pub mod ownfile;
 pub mod policy;
 pub mod preflight;
 pub mod private;
 pub mod profile;
 pub mod programs;
+pub mod report;
 pub mod store;
 pub mod tools;
 

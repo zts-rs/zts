@@ -2,17 +2,21 @@ mod cli;
 pub mod import;
 pub mod single;
 pub mod startup;
+pub mod terminal;
 mod view;
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Child;
 
 use cli::{Cli, Request};
+pub use cli::{Adding, Progress, Start};
 use serde::Serialize;
 use zts_core::profile::{validate_name, AppKind};
+use zts_core::programs;
+use zts_core::report::{self, RunReport};
 
-pub use view::{Alert, Check, InstanceState, Library, Programs, Readiness, Settings};
+pub use view::{Added, Drive, Alert, Check, InstanceState, Library, Programs, Readiness, Settings};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -58,6 +62,21 @@ fn launches_quietly(library: &Library, name: &str, asked: bool) -> bool {
     asked || quiet_launch(library, name)
 }
 
+/// What the Add dialog asks for.
+#[derive(Clone, Copy, Debug)]
+pub struct NewApp<'a> {
+    /// A file, or the app's folder.
+    pub source: &'a Path,
+    pub name: &'a str,
+    /// Relative to the folder; for a file its own name.
+    pub executable: &'a str,
+    pub kind: AppKind,
+    pub silent: bool,
+    pub gpu: bool,
+    /// For a file: the names of the files next to it that are copied with it (an installer's archives).
+    pub parts: &'a [String],
+}
+
 /// How long the search of a title's box (or storing the choice) may take. The search itself is bounded too.
 const PROGRAMS_LIMIT: std::time::Duration = std::time::Duration::from_secs(30);
 
@@ -65,6 +84,12 @@ const PROGRAMS_LIMIT: std::time::Duration = std::time::Duration::from_secs(30);
 /// configuration). A big game is tens of gigabytes in many thousand files, and nothing continues a delete of its box folder
 /// that is ended part-way, so this only ends a remove that hangs.
 const REMOVE_LIMIT: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+
+const NOT_STOPPED: &str = "Could not confirm that the app stopped. Refresh its status and try again.";
+
+/// How long Remove waits for a run that was just stopped to let go of the store: 5 s in all.
+const LET_GO_TRIES: u32 = 20;
+const LET_GO_PAUSE: std::time::Duration = std::time::Duration::from_millis(250);
 
 /// What the launcher says about the way a title's `zts run` ended. A quiet title is minimized and prints
 /// nothing, so a policy kill (exit 3) must reach the user here, not only in the alert log.
@@ -79,6 +104,52 @@ pub fn exit_notice(code: Option<i32>) -> Option<&'static str> {
         Some(_) => Some("The app closed with an error."),
     }
 }
+
+/// What the launcher says about a run that ended, with the reason if zts wrote one (`zts run --report`). `asked`: the user
+/// pressed Stop, so an error code is no news. `installs`: an installer that is done at once is no news either. Without a report (zts itself was ended, or could not write it) the code
+/// is all there is, and `evidence` as in [`exit_notice_checked`].
+fn end_notice(code: Option<i32>, report: Option<&RunReport>, asked: bool, installs: bool, evidence: impl FnOnce() -> Option<view::RunEvidence>) -> Option<String> {
+    let plain_error = exit_notice(Some(1));
+    let Some(report) = report else {
+        return exit_notice_checked(code, evidence).filter(|m| !(asked && Some(*m) == plain_error)).map(Into::into);
+    };
+    if report.policy_stop {
+        return exit_notice(Some(3)).map(Into::into);
+    }
+    if let Some(error) = &report.error {
+        // Files of zts's copy that are gone or changed: which ones, and what to do about it.
+        let problems: Vec<String> = error.lines().filter_map(|line| line.strip_prefix("  - ")).map(str::to_string).collect();
+        if code == Some(65) && problems.iter().any(|p| ["missing: ", "modified: ", "unexpected new entry: "].iter().any(|start| p.starts_with(start))) {
+            return Some(view::changed_files(&problems));
+        }
+        let what = exit_notice(code).filter(|m| Some(*m) != plain_error && code != Some(3));
+        return match what {
+            Some(message) => Some(with_reason(message, error)),
+            None if asked => None,
+            None => Some(with_reason("zts could not run this app.", error)),
+        };
+    }
+    if asked {
+        return None;
+    }
+    if report.exit_code == Some(0) {
+        let seconds = report.ran_ms.filter(|ms| *ms < AT_ONCE_MS && !installs)? / 1000;
+        let after = match seconds {
+            0 => "at once".to_string(),
+            1 => "after 1 second".to_string(),
+            n => format!("after {n} seconds"),
+        };
+        let hint = report.hint.as_ref().map(|hint| format!(" {}.", report::sentence(hint))).unwrap_or_default();
+        return Some(format!("The app closed by itself {after}, without an error. Games that need Steam, another launcher or the internet do that. If this was not the game itself, press Programs and choose another one.{hint}"));
+    }
+    Some(match report.why_it_ended() {
+        Some(why) => format!("The app closed with an error: {why}."),
+        None => plain_error?.into(),
+    })
+}
+
+/// An app that ends cleanly sooner than this was probably never seen by the user, who pressed Play and is still waiting.
+const AT_ONCE_MS: u64 = 8_000;
 
 /// Like [`exit_notice`], but exit 3 is told as a plain error only when the alert log shows that the title itself ended
 /// with 3. `zts run` exits 3 when a decision of the run was a kill, and a title's own exit code is forwarded unchanged,
@@ -155,14 +226,25 @@ fn now_ms() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok().and_then(|d| u64::try_from(d.as_millis()).ok()).unwrap_or(0)
 }
 
+/// A running `zts run`.
+struct Run {
+    child: Child,
+    /// Where it writes its report.
+    report: Option<PathBuf>,
+    /// When it was started (ms since the epoch), to tell this run's alerts from older ones.
+    since: u64,
+    /// It runs an installer.
+    installs: bool,
+}
+
 pub struct Ui {
     cli: Cli,
-    children: BTreeMap<String, Child>,
+    /// The running `zts run` of each title.
+    children: BTreeMap<String, Run>,
+    reports: Option<PathBuf>,
     notices: BTreeMap<String, String>,
     /// Titles whose running instance the user ended with Stop: their `zts run` then exits with an error code.
     stopped: BTreeSet<String>,
-    /// When each running title was started (ms since the epoch), to tell this run's alerts from older ones.
-    started: BTreeMap<String, u64>,
     closing: bool,
     /// The last successful `zts list --json` answer and when it was read, for [`Ui::library_reusing`].
     last_list: Option<(std::time::Instant, Vec<u8>)>,
@@ -173,7 +255,26 @@ pub const QUIET_WATCH_LIST_AGE: std::time::Duration = std::time::Duration::from_
 
 impl Ui {
     pub fn beside(executable: &Path) -> Result<Self, String> {
-        Ok(Self { cli: Cli::beside(executable)?, children: BTreeMap::new(), notices: BTreeMap::new(), stopped: BTreeSet::new(), started: BTreeMap::new(), closing: false, last_list: None })
+        Ok(Self { cli: Cli::beside(executable)?, children: BTreeMap::new(), reports: None, notices: BTreeMap::new(), stopped: BTreeSet::new(), closing: false, last_list: None })
+    }
+
+    /// Has zts write what became of each run into `dir` (created if missing), for [`end_notice`].
+    pub fn reporting_in(mut self, dir: &Path) -> Self {
+        self.reports = Some(dir.to_path_buf());
+        self
+    }
+
+    /// Where the next run of `name` writes its report: a new file. `None`: nowhere, so the run goes without one.
+    fn report_file(&self, name: &str) -> Option<PathBuf> {
+        let dir = self.reports.as_ref()?;
+        single::create_private_dir(dir).ok()?;
+        let file = dir.join(format!("{name}.run.json"));
+        // One left by an earlier launcher must never be read as this run's.
+        match std::fs::remove_file(&file) {
+            Ok(()) => Some(file),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(file),
+            Err(_) => None,
+        }
     }
 
     /// The library as `zts list` says it now (never a reused answer), with this launcher's starting titles and notices.
@@ -195,19 +296,21 @@ impl Ui {
 
     fn look(&mut self, list_limit: std::time::Duration, reuse: Option<std::time::Duration>) -> Result<Library, String> {
         let cli = &self.cli;
-        let started = &mut self.started;
         let notices = &mut self.notices;
         let stopped = &mut self.stopped;
-        self.children.retain(|name, child| match child.try_wait() {
+        self.children.retain(|name, run| match run.child.try_wait() {
             Ok(Some(status)) => {
-                let since = started.remove(name).unwrap_or(0);
                 let evidence = || {
                     let output = cli.output_within(Request::Alerts, ALERT_LOOK_LIMIT).ok().filter(|o| o.status.success())?;
-                    view::run_evidence(&String::from_utf8_lossy(&output.stdout), name, since).ok()
+                    view::run_evidence(&String::from_utf8_lossy(&output.stdout), name, run.since).ok()
                 };
                 let asked = stopped.remove(name);
-                if let Some(message) = exit_notice_checked(status.code(), evidence).filter(|m| !(asked && Some(*m) == exit_notice(Some(1)))) {
-                    notices.insert(name.clone(), message.into());
+                let report = run.report.as_deref().and_then(RunReport::load);
+                if let Some(file) = &run.report {
+                    let _ = std::fs::remove_file(file);
+                }
+                if let Some(message) = end_notice(status.code(), report.as_ref(), asked, run.installs, evidence) {
+                    notices.insert(name.clone(), message);
                 }
                 false
             }
@@ -235,6 +338,7 @@ impl Ui {
         library.notices = self.notices.clone();
         library.installed_programs = true;
         library.settings = cfg!(target_os = "linux");
+        library.terminal = cfg!(target_os = "linux");
         Ok(library)
     }
 
@@ -252,30 +356,50 @@ impl Ui {
 
     /// `silent`: the title is stored in quiet mode (every run is silent, see `zts add --silent`). `gpu`: it may use the
     /// graphics card (Linux; on Windows it always can).
-    pub fn add(&self, source: &Path, name: &str, executable: &str, kind: AppKind, silent: bool, gpu: bool) -> Result<Check, String> {
+    /// `adding` can end it from another thread, and `tell` hears how far it is.
+    pub fn add(&self, app: &NewApp<'_>, adding: &Adding, tell: &dyn Fn(Progress)) -> Result<Check, String> {
+        let NewApp { source, name, executable, silent, parts, .. } = *app;
+        let kind = import::kind_of(executable, app.kind);
+        let executable = &programs::inside(executable, kind);
         import::validate(source, name, executable)?;
-        let kind = import::kind_of(executable, kind);
         import::supported_on(kind, import::Host::current())?;
-        let output = self.cli.output(Request::Add { name, source, executable, kind, silent, extras: cli::add_extras(cfg!(target_os = "linux"), gpu) })?;
+        let request = Request::Add { name, source, executable, kind, silent, extras: cli::add_extras(cfg!(target_os = "linux"), app.gpu), parts };
+        let Some(output) = self.cli.add(request, adding, tell)? else {
+            return Err("Adding was cancelled. Nothing was kept.".into());
+        };
         if !output.status.success() {
             let error = String::from_utf8_lossy(&output.stderr);
             return Err(if error.contains("already exists") {
-                "This app name is already in the library. Choose a different name."
+                "This app name is already in the library. Choose a different name.".into()
             } else if disk_is_full(&error) {
-                "There is not enough free disk space for zts's copy of this app. Free some space and add it again."
-            } else if error.contains("refused while") || error.contains("lock") {
-                "The library is busy. Stop running apps and try again."
+                let or = if error.contains("`zts drive ") { ", or choose another drive under \"Keep apps on\"," } else { "" };
+                with_reason(&format!("There is not enough free disk space for zts's copy of this app. Free some space{or} and add it again."), &error)
+            } else if is_in_use(&error) {
+                "The library is busy. Stop running apps and try again.".into()
             } else {
-                "Could not add this app. Check the selected folder and executable."
-            }.into());
+                with_reason("Could not add this app.", &error)
+            });
         }
         // `zts add` has just read every file.
-        self.verify(name, true)
+        let mut check = self.verify(name, true)?;
+        for warning in warnings(&String::from_utf8_lossy(&output.stderr)) {
+            check.message = format!("{} {warning}.", check.message);
+        }
+        Ok(check)
     }
 
     /// Starts the title; `quiet` runs a title that is not silent in silent mode this once. `true` = a quiet start: the
     /// launcher should get out of the way (see [`quiet_launch`]).
     pub fn play(&mut self, name: &str, quiet: bool) -> Result<bool, String> {
+        self.start(name, quiet, |cli, report| cli.play(name, quiet, report))
+    }
+
+    /// Starts the title in the user's terminal (Linux): for an installer that asks its questions in text.
+    pub fn play_in_terminal(&mut self, name: &str) -> Result<(), String> {
+        self.start(name, false, |cli, report| cli.play_in_terminal(name, report)).map(|_| ())
+    }
+
+    fn start(&mut self, name: &str, quiet: bool, run: impl FnOnce(&Cli, Option<&Path>) -> Result<Child, String>) -> Result<bool, String> {
         valid_id(name)?;
         if self.closing {
             return Err("The desktop app is closing.".into());
@@ -286,11 +410,12 @@ impl Ui {
         }
         // `--silent` only when the user asked: a silent profile is silent on its own (zts reads the profile, not the list).
         let since = now_ms();
-        let child = self.cli.play(name, quiet)?;
+        let report = self.report_file(name);
+        let child = run(&self.cli, report.as_deref())?;
         self.notices.remove(name);
         self.stopped.remove(name);
-        self.started.insert(name.into(), since);
-        self.children.insert(name.into(), child);
+        let installs = library.apps.iter().any(|app| app.name == name && app.installer && app.program.is_none());
+        self.children.insert(name.into(), Run { child, report, since, installs });
         Ok(launches_quietly(&library, name, quiet))
     }
 
@@ -299,26 +424,26 @@ impl Ui {
         valid_id(name)?;
         let output = self.cli.output_within(Request::Programs(name), PROGRAMS_LIMIT)?;
         if !output.status.success() {
-            return Err("Could not look for installed programs. Run zts programs in a terminal for the details.".into());
+            return Err(with_reason("Could not look for installed programs.", &String::from_utf8_lossy(&output.stderr)));
         }
         serde_json::from_slice(&output.stdout).map_err(|_| "Could not read the list of installed programs.".into())
     }
 
-    /// Makes `program` (`None`: the added file) what Play starts.
-    pub fn choose_program(&self, name: &str, program: Option<&str>) -> Result<(), String> {
+    /// Makes `start` what Play starts from now on.
+    pub fn choose_program(&self, name: &str, start: Start<'_>) -> Result<(), String> {
         valid_id(name)?;
-        let output = self.cli.output_within(Request::Choose { name, program }, PROGRAMS_LIMIT)?;
+        let output = self.cli.output_within(Request::Choose { name, start }, PROGRAMS_LIMIT)?;
         if output.status.success() {
             return Ok(());
         }
         let error = String::from_utf8_lossy(&output.stderr);
         Err(if is_in_use(&error) {
-            "An app is still running. Stop it first, then choose the program."
+            "An app is still running. Stop it first, then choose the program.".into()
         } else if error.contains("is not in this app's box") {
-            "That program is no longer installed. Choose another one, or run the installer again."
+            "That program is no longer installed. Choose another one, or run the installer again.".into()
         } else {
-            "Could not choose this program. Run zts programs in a terminal for the details."
-        }.into())
+            with_reason("Could not choose this program.", &error)
+        })
     }
 
     /// The title's window, sound and graphics card (Linux).
@@ -326,7 +451,7 @@ impl Ui {
         valid_id(name)?;
         let output = self.cli.output_within(Request::Settings(name), PROGRAMS_LIMIT)?;
         if !output.status.success() {
-            return Err("Could not read this app's settings. Run zts settings in a terminal for the details.".into());
+            return Err(with_reason("Could not read this app's settings.", &String::from_utf8_lossy(&output.stderr)));
         }
         serde_json::from_slice(&output.stdout).map_err(|_| "Could not read this app's settings.".into())
     }
@@ -337,11 +462,43 @@ impl Ui {
         if output.status.success() {
             return Ok(());
         }
-        Err(if is_in_use(&String::from_utf8_lossy(&output.stderr)) {
-            "This app is running. Stop it first, then change its settings."
+        let error = String::from_utf8_lossy(&output.stderr);
+        Err(if is_in_use(&error) {
+            "This app is running. Stop it first, then change its settings.".into()
         } else {
-            "Could not change this app's settings. Run zts settings in a terminal for the details."
-        }.into())
+            with_reason("Could not change this app's settings.", &error)
+        })
+    }
+
+    /// The drives that can hold apps (Windows; nothing to choose elsewhere).
+    pub fn drives(&self) -> Result<Vec<view::Drive>, String> {
+        if cfg!(windows) { self.drives_from_zts() } else { Ok(Vec::new()) }
+    }
+
+    fn drives_from_zts(&self) -> Result<Vec<view::Drive>, String> {
+        let output = self.cli.output_within(Request::Drives, PROGRAMS_LIMIT)?;
+        if !output.status.success() {
+            return Err(with_reason("Could not list the drives.", &String::from_utf8_lossy(&output.stderr)));
+        }
+        view::parse_drives(&output.stdout)
+    }
+
+    /// Apps are kept on `drive` (`D:`) from now on; each drive has its own.
+    pub fn use_drive(&mut self, drive: &str) -> Result<(), String> {
+        if !matches!(drive.as_bytes(), [letter, b':'] if letter.is_ascii_alphabetic()) {
+            return Err("Choose one of the drives.".into());
+        }
+        let output = self.cli.output_within(Request::UseDrive(drive), PROGRAMS_LIMIT)?;
+        self.last_list = None;
+        if output.status.success() {
+            return Ok(());
+        }
+        let error = String::from_utf8_lossy(&output.stderr);
+        Err(if is_in_use(&error) {
+            "An app is still running. Stop it first, then change the drive.".into()
+        } else {
+            with_reason("Could not use this drive.", &error)
+        })
     }
 
     pub fn stop(&mut self, instance: &str) -> Result<(), String> {
@@ -351,7 +508,29 @@ impl Ui {
         if let Some((app, _)) = instance.rsplit_once('-').filter(|(app, _)| output.status.success() && self.children.contains_key(*app)) {
             self.stopped.insert(app.into());
         }
-        if output.status.success() { Ok(()) } else { Err("Could not confirm that the app stopped. Refresh its status and try again.".into()) }
+        if output.status.success() { Ok(()) } else { Err(NOT_STOPPED.into()) }
+    }
+
+    /// Stop on the page. `zts kill` can take a while, so it runs without the launcher's mutex: the page goes on reading the
+    /// library. The title's `zts run` may end before the kill does, so the title is noted as stopped by the user first, and
+    /// the note goes again if the kill failed.
+    pub fn stop_shared(ui: &std::sync::Mutex<Ui>, instance: &str) -> Result<(), String> {
+        const CLOSED: &str = "The desktop app could not open its session.";
+        valid_id(instance)?;
+        // An instance id is `<app>-<random hex>`.
+        let app = instance.rsplit_once('-').map_or(instance, |(app, _)| app);
+        let (cli, noted) = {
+            let mut ui = ui.lock().map_err(|_| CLOSED)?;
+            (ui.cli.clone(), ui.children.contains_key(app) && ui.stopped.insert(app.into()))
+        };
+        let killed = cli.output(Request::Kill(instance)).is_ok_and(|output| output.status.success());
+        if killed {
+            return Ok(());
+        }
+        if noted {
+            ui.lock().map_err(|_| CLOSED)?.stopped.remove(app);
+        }
+        Err(NOT_STOPPED.into())
     }
 
     pub fn resume_once(&self, instance: &str) -> Result<(), String> {
@@ -368,18 +547,26 @@ impl Ui {
         if library.pending.iter().any(|app| app == name) || library.instances.iter().any(|i| i.app == name && i.state != InstanceState::Stale) {
             return Err("This app is starting or running. Stop it first, then remove it.".into());
         }
-        let output = self.cli.output_within(Request::Remove(name), REMOVE_LIMIT)?;
+        let mut output = self.cli.output_within(Request::Remove(name), REMOVE_LIMIT)?;
+        // Nothing the library lists is running, but a run that was just stopped holds the store until it has cleaned up.
+        for _ in 0..LET_GO_TRIES {
+            if !String::from_utf8_lossy(&output.stderr).contains("the zts store is locked by") {
+                break;
+            }
+            std::thread::sleep(LET_GO_PAUSE);
+            output = self.cli.output_within(Request::Remove(name), REMOVE_LIMIT)?;
+        }
         if output.status.success() {
             return Ok(());
         }
         let error = String::from_utf8_lossy(&output.stderr);
         Err(if error.contains("was removed, but its box folder") {
-            "The app was removed, but some of its files could not be deleted. Run zts list in a terminal, then delete its folder under C:\\Sandbox by hand."
-        } else if error.contains("running") {
-            "This app is still running. Stop it first, then remove it."
+            with_reason("The app was removed, but some of its files could not be deleted.", &error)
+        } else if error.contains("running") || is_in_use(&error) {
+            "An app is still running. Stop it first, then remove this one.".into()
         } else {
-            "Could not remove this app. Run zts remove in a terminal for the details."
-        }.into())
+            with_reason("Could not remove this app.", &error)
+        })
     }
 
     pub fn alerts(&self) -> Result<Vec<Alert>, String> {
@@ -424,7 +611,41 @@ impl Ui {
 
 /// What `zts` says when a change of a title is refused because it (on Windows: any title) is running.
 fn is_in_use(error: &str) -> bool {
-    error.contains("refused while") || error.contains("in use by a run") || error.contains("lock")
+    ["refused while", "in use by a run", "is in progress", "is locked by", "has a launch starting", "locking the zts store", "locking title"].iter().any(|text| error.contains(text))
+}
+
+/// Why zts could not do it, in its own words: the last thing it said on stderr that is no note or warning, on one line.
+fn reason(stderr: &str) -> Option<String> {
+    let mut said: Option<String> = None;
+    for line in stderr.lines().map(str::trim_end).filter(|line| !line.trim().is_empty()) {
+        match (line.strip_prefix("  - "), &mut said) {
+            (Some(item), Some(text)) => {
+                text.push_str(if text.ends_with(':') { " " } else { "; " });
+                text.push_str(item);
+            }
+            _ => {
+                let line = line.strip_prefix("zts: ").unwrap_or(line);
+                if !line.starts_with("note:") && !line.starts_with("warning:") {
+                    said = Some(line.to_string());
+                }
+            }
+        }
+    }
+    const LONGEST: usize = 400;
+    said.map(|text| if text.chars().count() > LONGEST { text.chars().take(LONGEST).chain(['…']).collect() } else { text })
+}
+
+/// What zts warned about while it did what it was asked to.
+fn warnings(stderr: &str) -> Vec<String> {
+    stderr.lines().filter_map(|line| line.strip_prefix("zts: warning: ")).map(|text| {
+        let mut letters = text.trim_end().chars();
+        letters.next().map(|first| first.to_uppercase().chain(letters).collect()).unwrap_or_default()
+    }).collect()
+}
+
+/// `message`, and what zts said about it.
+fn with_reason(message: &str, stderr: &str) -> String {
+    reason(stderr).map_or_else(|| message.to_string(), |why| format!("{message} zts said: {why}"))
 }
 
 /// ENOSPC / EDQUOT on Linux, ERROR_DISK_FULL / ERROR_HANDLE_DISK_FULL on Windows, as Rust prints them.
@@ -470,9 +691,38 @@ mod tests {
     fn what_zts_says_about_a_running_app_and_a_full_disk_is_recognized() {
         assert!(is_in_use(r#"zts: another zts add or remove of "g" is in progress, or "g" is in use by a run (a launch holds it…); try again"#));
         assert!(!is_in_use("zts: no such app"));
+        assert!(is_in_use("zts: refused while any title is running: the zts store is locked by a zts run; stop it (or `zts kill`) first"));
+        assert!(is_in_use("zts: an add or remove of \"g\" is in progress; try again"));
+        // Sherlock's files are not a lock.
+        assert!(!is_in_use("zts: copying /games/Sherlock/a.pak: Permission denied (os error 13)"));
         let full = std::io::Error::from_raw_os_error(if cfg!(windows) { 112 } else { 28 });
         assert!(disk_is_full(&format!("zts: copying big.pak: {full}")));
         assert!(!disk_is_full("zts: copying big.pak: Permission denied (os error 13)"));
+    }
+
+    /// "Could not add this app" helps nobody, neither the user nor whoever they ask: zts said why.
+    #[test]
+    fn the_reason_zts_gave_is_the_last_thing_it_said_that_is_no_note() {
+        let said = "zts: note: no graphics card was found; the app draws in software\nzts: copying C:\\Games\\a.pak: Access is denied. (os error 5)\n";
+        assert_eq!(reason(said).as_deref(), Some("copying C:\\Games\\a.pak: Access is denied. (os error 5)"));
+        let list = "zts: profile validation failed:\n  - --exe: \"a:b\": bad\n  - app.executable: windows apps must point at a .exe\n";
+        assert_eq!(reason(list).as_deref(), Some("profile validation failed: --exe: \"a:b\": bad; app.executable: windows apps must point at a .exe"));
+        assert_eq!(reason("zts: warning: x\nthread main panicked\n").as_deref(), Some("thread main panicked"));
+        assert_eq!(reason("  \n"), None);
+        assert!(reason(&format!("zts: {}", "é".repeat(2000))).unwrap().chars().count() <= 401);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_add_says_why() {
+        let (dir, _guard) = fake_zts("add-why", "echo 'zts: copying /x/a.pak: Input/output error (os error 5)' >&2; exit 1");
+        let ui = Ui::beside(&dir.join("zts-ui")).unwrap();
+        let source = dir.join("Game.exe");
+        std::fs::write(&source, b"MZ").unwrap();
+        let app = NewApp { source: &source, name: "g", executable: "Game.exe", kind: AppKind::Windows, silent: false, gpu: false, parts: &[] };
+        let e = ui.add(&app, &Adding::default(), &|_| {}).unwrap_err();
+        assert!(e.contains("Input/output error (os error 5)"), "{e}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -517,6 +767,88 @@ mod tests {
         // other codes never ask the log
         assert_eq!(exit_notice_checked(Some(0), || unreachable!()), None);
         assert_eq!(exit_notice_checked(Some(65), || unreachable!()), exit_notice(Some(65)));
+    }
+
+    /// "The app closed with an error" helps nobody. What zts and the title said about it does.
+    #[test]
+    fn the_end_of_a_run_is_told_with_its_reason() {
+        let told = |code: i32, report: RunReport| end_notice(Some(code), Some(&report), false, false, || unreachable!("the report says it"));
+        let refused = |error: &str| RunReport { error: Some(error.into()), ..RunReport::default() };
+        let ended = |code: i32, ran_ms: u64| RunReport { exit_code: Some(code), ran_ms: Some(ran_ms), ..RunReport::default() };
+
+        let tools = told(69, refused("required external tools are missing:\n  - wine (Wine) needed for Windows apps; install hint: pacman -S wine")).unwrap();
+        assert!(tools.contains("could not start") && tools.contains("pacman -S wine"), "{tools}");
+        let gone = told(65, refused("preflight failed:\n  - missing: bin/steam_api64.dll")).unwrap();
+        assert!(gone.contains("lost bin/steam_api64.dll") && gone.contains("antivirus"), "{gone}");
+        let check = told(65, refused("preflight failed:\n  - game.exe: the file changed since it was added")).unwrap();
+        assert!(check.contains("security checks") && check.contains("the file changed"), "{check}");
+        let other = told(1, refused("sandbox error: the box could not be emptied")).unwrap();
+        assert!(other.contains("could not run this app") && other.contains("the box could not be emptied"), "{other}");
+
+        let dll = told(1, RunReport { clue: Some("d3dx9_43.dll is missing".into()), ..ended(53, 700) }).unwrap();
+        assert!(dll.contains("closed with an error") && dll.contains("d3dx9_43.dll is missing"), "{dll}");
+        let crash = told(1, ended(0xC000_0005_u32 as i32, 90_000)).unwrap();
+        assert!(crash.contains("it crashed (code 0xC0000005)"), "{crash}");
+        assert_eq!(told(1, ended(1, 90_000)).as_deref(), exit_notice(Some(1)));
+
+        // A clean end is only news when it came at once: the user pressed Play and saw nothing.
+        assert_eq!(told(0, ended(0, 90_000)), None);
+        let at_once = told(0, ended(0, 2_300)).unwrap();
+        assert!(at_once.contains("2 seconds") && at_once.contains("Steam"), "{at_once}");
+        // A game that says itself that it has no graphics often ends cleanly after that.
+        let hint = told(0, RunReport { hint: Some("this PC has no driver".into()), ..ended(0, 2_300) }).unwrap();
+        assert!(hint.contains("2 seconds") && hint.contains("This PC has no driver"), "{hint}");
+    }
+
+    #[test]
+    fn a_stop_by_zts_or_by_the_user_is_told_as_such_whatever_the_report_adds() {
+        let killed = RunReport { policy_stop: true, exit_code: Some(0xC000_0005_u32 as i32), ran_ms: Some(10), ..RunReport::default() };
+        assert_eq!(end_notice(Some(3), Some(&killed), true, false, || unreachable!()).as_deref(), exit_notice(Some(3)));
+        // The report knows that nobody stopped a title that ends with 3 by itself.
+        let own = RunReport { exit_code: Some(3), ran_ms: Some(90_000), ..RunReport::default() };
+        assert_eq!(end_notice(Some(3), Some(&own), false, false, || unreachable!()).as_deref(), exit_notice(Some(1)));
+        // Stop: the title ends with an error code, or at once and cleanly; neither is news.
+        for (code, exit) in [(1, 1), (0, 0), (137, 137)] {
+            let r = RunReport { exit_code: Some(exit), ran_ms: Some(500), ..RunReport::default() };
+            assert_eq!(end_notice(Some(code), Some(&r), true, false, || unreachable!()), None);
+        }
+        // No report: as before.
+        // An archive that unpacks itself is done in a second: that is no app that closed by itself.
+        let done = RunReport { exit_code: Some(0), ran_ms: Some(500), ..RunReport::default() };
+        assert!(end_notice(Some(0), Some(&done), false, false, || unreachable!()).unwrap().contains("closed by itself"));
+        assert_eq!(end_notice(Some(0), Some(&done), false, true, || unreachable!()), None);
+        assert_eq!(end_notice(Some(3), None, false, false, || None).as_deref(), exit_notice(Some(3)));
+        assert_eq!(end_notice(None, None, false, false, || unreachable!()).as_deref(), exit_notice(None));
+        assert_eq!(end_notice(Some(1), None, true, false, || unreachable!()), None);
+    }
+
+    /// The whole way: zts writes the report where the launcher asked, and a report of an earlier run is never read for a
+    /// run that wrote none.
+    #[cfg(unix)]
+    #[test]
+    fn a_run_that_fails_says_why_on_the_page() {
+        let (dir, _serial) = fake_zts(
+            "why",
+            "d=\"$(dirname \"$0\")\"\ncase \"$1\" in\n  list) printf '%s' '{\"apps\":[{\"name\":\"my-game\",\"kind\":\"linux\"}],\"instances\":[]}' ;;\n  run) [ \"$2\" = --report ] || exit 9; [ -e \"$d/mute\" ] || printf '%s' '{\"exit_code\":127,\"ran_ms\":40,\"clue\":\"libfoo.so is missing\"}' > \"$3\"; exit 127 ;;\nesac\nexit 0",
+        );
+        let mut ui = Ui::beside(&dir.join("zts-ui")).unwrap().reporting_in(&dir.join("reports"));
+        let mut ended = || {
+            ui.play("my-game", false).unwrap();
+            loop {
+                let library = ui.library().unwrap();
+                if library.pending.is_empty() {
+                    break library.notices.get("my-game").cloned().unwrap();
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        };
+        let told = ended();
+        assert!(told.contains("libfoo.so is missing"), "{told}");
+        assert_eq!(std::fs::read_dir(dir.join("reports")).unwrap().count(), 0, "a report is read once");
+        std::fs::write(dir.join("reports/my-game.run.json"), r#"{"clue":"an old one"}"#).unwrap();
+        std::fs::write(dir.join("mute"), "").unwrap();
+        assert_eq!(Some(ended().as_str()), exit_notice(Some(127)));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -593,6 +925,30 @@ mod tests {
         (dir, serial)
     }
 
+    /// Windows: the drive that holds the apps can be changed, also when the chosen one is gone and nothing else answers.
+    #[cfg(unix)]
+    #[test]
+    fn the_drives_are_offered_and_one_can_be_chosen() {
+        let (dir, _serial) = fake_zts(
+            "drives",
+            r#"d="$(dirname "$0")"
+[ "$*" = "drive --json" ] && printf '[{"drive":"C:","free":5400000000,"apps":27,"current":true},{"drive":"D:","free":null,"apps":1,"current":false}]' && exit 0
+[ "$1" = drive ] && echo "$2" > "$d/calls" && [ ! -e "$d/busy" ] && exit 0
+echo "zts: usage: refused while any title is running: x" >&2; exit 64"#,
+        );
+        let mut ui = Ui::beside(&dir.join("zts-ui")).unwrap();
+        let drives = ui.drives_from_zts().unwrap();
+        assert_eq!(drives.iter().map(|d| (d.drive.as_str(), d.label.as_str(), d.current)).collect::<Vec<_>>(), [("C:", "C: · 5.4 GB free · 27 apps", true), ("D:", "D: · 1 app", false)]);
+        ui.use_drive("D:").unwrap();
+        assert_eq!(std::fs::read_to_string(dir.join("calls")).unwrap(), "D:\n");
+        std::fs::write(dir.join("busy"), "").unwrap();
+        assert!(ui.use_drive("D:").unwrap_err().contains("running"));
+        for bad in ["", "--json", "D:\\x"] {
+            assert!(ui.use_drive(bad).is_err(), "{bad}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A folder is picked first and its .exe typed or changed later, so the platform chosen for the folder can be wrong:
     /// an .exe is added as a Windows program whatever the form still says.
     #[cfg(unix)]
@@ -602,12 +958,100 @@ mod tests {
         let app = dir.join("app");
         std::fs::create_dir_all(&app).unwrap();
         let ui = Ui::beside(&dir.join("zts-ui")).unwrap();
-        for (exe, chosen, wanted) in [("Setup.EXE", AppKind::Linux, "--kind windows"), ("bin/game", AppKind::Linux, "--kind linux"), ("run", AppKind::Windows, "--kind windows")] {
-            ui.add(&app, "demo", exe, chosen, false, false).unwrap();
+        for (exe, chosen, wanted) in [("Setup.EXE", AppKind::Linux, "--kind windows"), ("bin/game", AppKind::Linux, "--kind linux"), ("run", AppKind::Windows, "--kind windows"), (".\\bin\\Game.exe", AppKind::Linux, "--exe bin/Game.exe")] {
+            ui.add(&NewApp { source: &app, name: "demo", executable: exe, kind: chosen, silent: false, gpu: false, parts: &[] }, &Adding::default(), &|_| {}).unwrap();
             let call = std::fs::read_to_string(dir.join("calls")).unwrap();
             assert!(call.contains(wanted), "{exe}: {call}");
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A big game is copied for minutes: the page hears how far it is, and Cancel ends it and has zts take the half away.
+    #[cfg(unix)]
+    #[test]
+    fn an_add_tells_how_far_it_is_and_can_be_cancelled() {
+        let (dir, _serial) = fake_zts(
+            "progress",
+            r#"d="$(dirname "$0")"
+case "$1" in
+  add) echo "$2" > "$d/calls"; echo "progress copying 7"; echo "progress checking 100"; echo "added demo"
+       [ -e "$d/slow" ] && exec sleep 20 ;;
+  tidy) echo tidy >> "$d/calls" ;;
+  verify) printf '%s' '{"passed":true,"problems":[]}' ;;
+esac
+exit 0"#,
+        );
+        let app = dir.join("app");
+        std::fs::create_dir_all(&app).unwrap();
+        let ui = Ui::beside(&dir.join("zts-ui")).unwrap();
+        let new = NewApp { source: &app, name: "demo", executable: "game", kind: AppKind::Linux, silent: false, gpu: false, parts: &[] };
+        let told = std::sync::Mutex::new(Vec::new());
+        let adding = Adding::default();
+        ui.add(&new, &adding, &|p| told.lock().unwrap().push((p.step, p.percent))).unwrap();
+        assert_eq!(*told.lock().unwrap(), [("copying".to_string(), 7), ("checking".to_string(), 100)]);
+        assert_eq!(std::fs::read_to_string(dir.join("calls")).unwrap(), "--progress\n");
+
+        std::fs::write(dir.join("slow"), "").unwrap();
+        let begun = std::time::Instant::now();
+        let e = ui
+            .add(&new, &adding, &|p| {
+                if p.percent == 100 {
+                    adding.cancel();
+                }
+            })
+            .unwrap_err();
+        assert!(e.contains("cancelled"), "{e}");
+        assert!(begun.elapsed() < std::time::Duration::from_secs(10));
+        assert!(std::fs::read_to_string(dir.join("calls")).unwrap().ends_with("tidy\n"));
+        // The next one is a new add.
+        std::fs::remove_file(dir.join("slow")).unwrap();
+        ui.add(&new, &adding, &|_| {}).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The archives of an installer that is added alone go with it, each named to zts.
+    #[cfg(unix)]
+    #[test]
+    fn an_installer_is_added_with_its_archives() {
+        let (dir, _serial) = fake_zts("parts", r#"[ "$1" = add ] && printf '%s|' "$@" > "$(dirname "$0")/calls"; exit 0"#);
+        let setup = dir.join("setup.exe");
+        std::fs::write(&setup, b"MZ").unwrap();
+        let ui = Ui::beside(&dir.join("zts-ui")).unwrap();
+        let parts = ["fg-01.bin".to_string(), "fg 02.bin".to_string()];
+        let new = NewApp { source: &setup, name: "game", executable: "setup.exe", kind: AppKind::Windows, silent: false, gpu: false, parts: &parts };
+        ui.add(&new, &Adding::default(), &|_| {}).unwrap();
+        let call = std::fs::read_to_string(dir.join("calls")).unwrap();
+        assert!(call.contains("|--with|fg-01.bin|--with|fg 02.bin|") && call.find("--with") < call.find("|--|"), "{call}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `zts kill` answers when the box is empty; the run that watched it still holds the store for a moment. Remove right
+    /// after Stop waits for that instead of calling the app running.
+    #[cfg(unix)]
+    #[test]
+    fn remove_right_after_stop_waits_for_the_run_to_let_go() {
+        let (dir, _serial) = fake_zts(
+            "letgo",
+            r#"d="$(dirname "$0")"
+case "$1" in
+  list) printf '%s' '{"apps":[{"name":"game","kind":"windows"}],"instances":[]}' ;;
+  remove) echo x >> "$d/tries"; [ "$(wc -l < "$d/tries")" -ge 3 ] || { echo 'zts: usage: refused while any title is running: the zts store is locked by game-1' >&2; exit 64; } ;;
+esac"#,
+        );
+        let mut ui = Ui::beside(&dir.join("zts-ui")).unwrap();
+        ui.remove("game").unwrap();
+        assert_eq!(std::fs::read_to_string(dir.join("tries")).unwrap().lines().count(), 3);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The card says Install for an app whose added file is an installer.
+    #[test]
+    fn the_library_knows_an_installer() {
+        let library = view::parse_library(
+            br#"{"apps":[{"name":"a","kind":"windows","entry":"setup.exe"},{"name":"b","kind":"windows","entry":"sub/Setup_Game.exe"},{"name":"c","kind":"windows","entry":"game.exe"},{"name":"d","kind":"linux","entry":"start.sh"},{"name":"e","kind":"windows"},{"name":"f","kind":"linux","entry":"Some_Game_1_2_3_45678.sh"},{"name":"g","kind":"linux","entry":"game-1.0.run"}],"instances":[]}"#,
+        )
+        .unwrap();
+        assert_eq!(library.apps.iter().map(|a| a.installer).collect::<Vec<_>>(), [true, true, false, false, false, true, true]);
     }
 
     #[cfg(unix)]
@@ -616,9 +1060,10 @@ mod tests {
         let (dir, _serial) = fake_zts(
             "programs",
             r#"case "$*" in
-  "programs --json -- demo") printf '%s' '{"added":"setup.exe","chosen":null,"programs":["C:\\Games\\g.exe"]}' ;;
+  "programs --json -- demo") printf '%s' '{"added":"setup.exe","chosen":null,"programs":["C:\\Games\\g.exe"],"files":["setup.exe","portable.exe"]}' ;;
   'programs --use C:\Games\g.exe -- demo') echo chosen > "$(dirname "$0")/calls" ;;
   "programs --use-added -- demo") echo added > "$(dirname "$0")/calls" ;;
+  "programs --use-file portable.exe -- demo") echo file > "$(dirname "$0")/calls" ;;
   *gone.exe*) echo "zts: that is not in this app's box" >&2; exit 64 ;;
   *) echo "zts: refused while other-1 is running" >&2; exit 69 ;;
 esac"#,
@@ -626,12 +1071,15 @@ esac"#,
         let ui = Ui::beside(&dir.join("zts-ui")).unwrap();
         let found = ui.programs("demo").unwrap();
         assert_eq!((found.added.as_str(), found.chosen, found.programs), ("setup.exe", None, vec!["C:\\Games\\g.exe".to_string()]));
-        ui.choose_program("demo", Some("C:\\Games\\g.exe")).unwrap();
+        assert_eq!(found.files, ["setup.exe", "portable.exe"]);
+        ui.choose_program("demo", Start::InBox("C:\\Games\\g.exe")).unwrap();
         assert_eq!(std::fs::read_to_string(dir.join("calls")).unwrap().trim(), "chosen");
-        ui.choose_program("demo", None).unwrap();
+        ui.choose_program("demo", Start::OfTheAdded("portable.exe")).unwrap();
+        assert_eq!(std::fs::read_to_string(dir.join("calls")).unwrap().trim(), "file");
+        ui.choose_program("demo", Start::Added).unwrap();
         assert_eq!(std::fs::read_to_string(dir.join("calls")).unwrap().trim(), "added");
-        assert!(ui.choose_program("demo", Some("C:\\gone.exe")).unwrap_err().contains("no longer installed"));
-        assert!(ui.choose_program("other", None).unwrap_err().contains("Stop it first"));
+        assert!(ui.choose_program("demo", Start::InBox("C:\\gone.exe")).unwrap_err().contains("no longer installed"));
+        assert!(ui.choose_program("other", Start::Added).unwrap_err().contains("Stop it first"));
         assert!(ui.programs("../x").is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -689,6 +1137,41 @@ esac"#,
         ui.play("my-game", false).unwrap();
         std::fs::write(dir.join("end"), "").unwrap();
         assert_eq!(ended(&mut ui).as_deref(), exit_notice(Some(1)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Stop as the page does it, against the launcher's shared state. The title's `zts run` ends while `zts kill` is still
+    /// working and the page reads the library in between: that must neither wait for the kill nor call the end an error.
+    /// A kill that failed stopped nothing, so a later error of the title is told.
+    #[cfg(unix)]
+    #[test]
+    fn stop_on_the_page_is_remembered_by_the_launcher_and_does_not_hold_it_up() {
+        let (dir, _serial) = fake_zts(
+            "stop-shared",
+            "d=\"$(dirname \"$0\")\"\ncase \"$1\" in\n  list) printf '%s' '{\"apps\":[{\"name\":\"my-game\",\"kind\":\"linux\"}],\"instances\":[]}' ;;\n  kill) [ -e \"$d/refuse\" ] && exit 1; touch \"$d/end\"; while [ ! -e \"$d/killed\" ]; do sleep 0.05; done ;;\n  run) while [ ! -e \"$d/end\" ]; do sleep 0.05; done; rm \"$d/end\"; exit 1 ;;\nesac\nexit 0",
+        );
+        let ui = std::sync::Mutex::new(Ui::beside(&dir.join("zts-ui")).unwrap());
+        let ended = || loop {
+            let library = ui.lock().unwrap().library().unwrap();
+            if library.pending.is_empty() {
+                break library.notices.get("my-game").cloned();
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        ui.lock().unwrap().play("my-game", false).unwrap();
+        std::thread::scope(|scope| {
+            let stop = scope.spawn(|| Ui::stop_shared(&ui, "my-game-1a2b3c"));
+            let notice = ended();
+            assert!(!stop.is_finished(), "the library was read while zts kill was still working");
+            std::fs::write(dir.join("killed"), "").unwrap();
+            assert_eq!(stop.join().unwrap(), Ok(()));
+            assert_eq!(notice, None);
+        });
+        ui.lock().unwrap().play("my-game", false).unwrap();
+        std::fs::write(dir.join("refuse"), "").unwrap();
+        assert!(Ui::stop_shared(&ui, "my-game-1a2b3c").is_err());
+        std::fs::write(dir.join("end"), "").unwrap();
+        assert_eq!(ended().as_deref(), exit_notice(Some(1)));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -806,5 +1289,11 @@ esac"#,
         library.pending.clear();
         library.instances[0].state = InstanceState::Stale;
         assert_eq!(close_plan(Some(&library), false), ClosePlan::Exit);
+    }
+
+    #[test]
+    fn what_zts_warned_about_an_added_app_is_passed_on() {
+        assert_eq!(warnings("zts: note: x\nzts: warning: 3 file(s) lie deep\nzts: warning: second\n"), ["3 file(s) lie deep", "Second"]);
+        assert!(warnings("").is_empty());
     }
 }

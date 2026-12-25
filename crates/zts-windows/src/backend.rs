@@ -15,8 +15,10 @@ use zts_core::alert::{AlertLog, NewAlert};
 use zts_core::backend::{Diagnostic, LaunchOutcome, LaunchPlan, LaunchRequest, SandboxBackend, SupervisorState};
 use zts_core::canary::{random_token, CanaryCatalog};
 use zts_core::monitor::{spawn_monitor, BehaviorEvent, MonitorMessage};
-use zts_core::policy::{announce, say_stderr, Action, Decision, PolicyEngine, Severity, Tally};
-use zts_core::profile::{AppKind, AudioMode, DisplayMode, GpuMode, Profile, APP_PREFIX};
+use zts_core::needs;
+use zts_core::policy::{announce, say_stderr, Action, Decision, PolicyEngine, Repeats, Severity, Tally};
+use zts_core::profile::{AppChanges, AppKind, AudioMode, DisplayMode, GpuMode, Profile, APP_PREFIX};
+use zts_core::report;
 use zts_core::store::{new_title_id, InstanceRecord, Store, WIN_APPS};
 use zts_core::tools::ToolRequirement;
 use zts_core::{Result, ZtsError};
@@ -29,7 +31,7 @@ use crate::ctl::{HelperLog, JobCtl, SbieCtl};
 use crate::helpers::{self, TitleHelperLog};
 use crate::folders;
 use crate::freeze::{kill_box, kill_box_until, FreezeOutcome, Freezer};
-use crate::host::{HostFs, HostInfo};
+use crate::host::{Entry, HostFs, HostInfo};
 use crate::layout::{audit_at_rest, audit_store, check_store, secure_store, StoreAccess};
 use crate::monitors::{session_name, startup_snapshot, TraceClasses, CREDENTIAL_STORES, SBIE_TRACE};
 use crate::pipe::{self, PipeRequest};
@@ -38,6 +40,8 @@ use crate::probe::{self, ProbeSetup, TestFile};
 use crate::programs;
 use crate::winpath;
 
+/// Said when an app ends badly on a PC that shows its picture with nothing but Windows' own basic driver.
+const NO_GRAPHICS_DRIVER: &str = "this PC has no driver for its graphics card, only the basic one of Windows, and most games need a real one: install the driver from AMD, Intel or NVIDIA (a virtual machine usually has none)";
 /// How long `zts kill` waits for the box to empty.
 /// How long teardown waits for a running `zts kill` (which holds the control lock)
 /// before it gives up and keeps the instance record.
@@ -228,6 +232,16 @@ fn parent_of(p: &str) -> String {
     }
 }
 
+/// What the title is started with: zts's own environment, and the profile's variables over it.
+fn title_env(ctx: &Context, profile: &Profile) -> Vec<(String, String)> {
+    let mut env = folders::box_env(&ctx.host, &ctx.home);
+    for (k, v) in &profile.sandbox.env {
+        env.retain(|(n, _)| !n.eq_ignore_ascii_case(k));
+        env.push((k.clone(), v.clone()));
+    }
+    env
+}
+
 /// Facts shared by `plan` and `run`.
 struct Context {
     host: HostInfo,
@@ -238,13 +252,14 @@ struct Context {
     handle: ControlHandle,
     files_dir: String,
     home: String,
+    app_changes: AppChanges,
     /// What the run starts, as the title sees it: the added file, or the program chosen from the box.
     exe: String,
 }
 
 impl Context {
     fn place<'a>(&'a self, box_root: &'a str) -> programs::BoxPlace<'a> {
-        programs::BoxPlace { box_root, store_root: &self.store_root, home: &self.home }
+        programs::BoxPlace { box_root, store_root: &self.store_root, home: &self.home, app_changes: self.app_changes }
     }
 
     fn input(&self, siblings: Vec<String>) -> BoxInput<'_> {
@@ -254,6 +269,7 @@ impl Context {
             tid: self.tid.clone(),
             siblings,
             programdata_allow: PROGRAMDATA_ALLOW.iter().map(|s| s.to_string()).collect(),
+            app_changes: self.app_changes,
         }
     }
 }
@@ -613,6 +629,7 @@ impl SandboxieBackend {
     /// if the instance is still recorded, do what `zts kill` does. A supervisor disarms its watchdog after a
     /// complete teardown, so a record that outlives it means the title may still run, with nothing watching it.
     pub fn watch_supervisor(&self, instance_id: &str) -> Result<Watch> {
+        self.go_first();
         let home = self.zts_home.clone();
         // It starts while the supervisor is still writing in the store, so a failure to open it is tried again.
         let mut tries = 0;
@@ -726,7 +743,7 @@ impl SandboxieBackend {
             return Err(refuse("display.mode = gamescope is Linux-only; use \"native\" (or \"none\") on Windows"));
         }
         if p.sandbox.app_writable {
-            return Err(refuse("sandbox.app_writable is not supported on Windows: the title's app\\ folder is read-only in the box"));
+            return Err(refuse("sandbox.app_writable is not supported on Windows: a title changes its own copy of its files, in the box (sandbox.app_changes)"));
         }
         if p.gpu.mode == GpuMode::Allowlist {
             return Err(refuse("gpu.mode = allowlist names Linux device nodes; Windows boxes share the host GPU (use \"software\")"));
@@ -768,7 +785,7 @@ impl SandboxieBackend {
             Some(p) => p.clone(),
             None => winpath::join(&files_dir, &profile.app.executable.replace('/', "\\")),
         };
-        Ok(Context { home: winpath::join(&own, "home"), handle: ControlHandle::new(&tid, me.pid), host, store_root, chain, tid, siblings, files_dir, exe })
+        Ok(Context { home: winpath::join(&own, "home"), handle: ControlHandle::new(&tid, me.pid), host, store_root, chain, tid, siblings, files_dir, exe, app_changes: profile.sandbox.app_changes })
     }
 
     /// A chosen program must still be in the box: it is the title's own file, which an uninstall or an update inside
@@ -780,17 +797,52 @@ impl SandboxieBackend {
             .map_err(|e| refuse(format!("{e}; choose another one with `zts programs {app}`, or go back to the added file with `zts programs {app} --use-added`")))
     }
 
+    /// Whether this PC has no display driver but the ones that every Windows has.
+    fn only_basic_graphics(&self) -> bool {
+        let made_by = self.plat.display_drivers();
+        !made_by.is_empty() && made_by.iter().all(|maker| maker.eq_ignore_ascii_case("Microsoft"))
+    }
+
+    /// What is known about why the title ended with `code`, beyond the code itself.
+    fn why_it_ended(&self, ctx: &Context, store: &Store, app: &str, code: i32) -> Option<String> {
+        const DLL_NOT_FOUND: u32 = 0xC000_0135;
+        const NOT_FOR_THIS_PROGRAM: u32 = 0xC000_007B;
+        if ![DLL_NOT_FOUND, NOT_FOR_THIS_PROGRAM].contains(&(code as u32)) {
+            return None;
+        }
+        let missing = needs::missing(&self.plat.local(&self.as_the_box_sees(ctx, &ctx.exe)?), &mut |dll, is_64| self.find_dll(ctx, dll, is_64));
+        needs::why(&missing, &store.added_programs(app).unwrap_or_default())
+    }
+
+    /// The host path of the file that a program in the box gets for `path`: the box's own copy if there is one. A link in
+    /// the box is not followed. `None`: there is no such file.
+    fn as_the_box_sees(&self, ctx: &Context, path: &str) -> Option<String> {
+        let plain = |p: &String| self.plat.fs().stat(p).is_ok_and(|e| !e.is_dir && !e.reparse);
+        let copy = self.box_copy(ctx, path);
+        if copy.as_ref().is_some_and(plain) {
+            return copy;
+        }
+        Some(path.to_string()).filter(plain)
+    }
+
+    /// Where Windows finds `dll` for the title's program: next to it first, then in its system folders.
+    fn find_dll(&self, ctx: &Context, dll: &str, is_64: bool) -> needs::Found {
+        if let Some(own) = self.as_the_box_sees(ctx, &winpath::join(&parent_of(&ctx.exe), dll)) {
+            return needs::Found::WithTheApp(self.plat.local(&own));
+        }
+        let windows = winpath::join(&ctx.host.system_root(), "Windows");
+        let system = if is_64 { "System32" } else { "SysWOW64" };
+        let in_windows = [winpath::join(&windows, system), windows].iter().any(|dir| self.as_the_box_sees(ctx, &winpath::join(dir, dll)).is_some());
+        if in_windows { needs::Found::InWindows } else { needs::Found::Nowhere }
+    }
+
     /// How the title is started, in its program's own folder (where games look for their data).
     ///
     /// Start.exe starts a program in the folder it was itself started in, so that one must exist on the host: for a
     /// program in the box it is the folder's box copy, which the box sees at its real place. A longer folder than
     /// Start.exe can hand on goes through `zts-probe.exe start`, which changes to it inside the box.
     fn launch_spec(&self, ctx: &Context, profile: &Profile) -> Result<LaunchSpec> {
-        let mut env = folders::box_env(&ctx.host, &ctx.home);
-        for (k, v) in &profile.sandbox.env {
-            env.retain(|(n, _)| !n.eq_ignore_ascii_case(k));
-            env.push((k.clone(), v.clone()));
-        }
+        let env = title_env(ctx, profile);
         // The profile's arguments were given for the added file.
         let args = if profile.app.program.is_some() { Vec::new() } else { profile.app.args.clone() };
         let folder = parent_of(&ctx.exe);
@@ -806,6 +858,14 @@ impl SandboxieBackend {
         let helper = self.plat.probe_exe().map_err(|e| ZtsError::io("finding zts-probe.exe", e))?;
         let args = ["start".to_string(), folder, ctx.exe.clone()].into_iter().chain(args).collect();
         Ok(LaunchSpec { box_name, exe: helper, args, cwd: "C:\\".into(), hidden: true, env })
+    }
+
+    /// A title that keeps every core busy must not keep zts from reading what the title does. Best-effort: without it
+    /// zts works as well as any other program under that load, and what a monitor misses then still ends the title.
+    fn go_first(&self) {
+        if let Err(e) = self.plat.go_first() {
+            zts_core::say_err!("zts: warning: zts runs at normal priority: {e}");
+        }
     }
 
     /// A supervisor that was killed could not stop its ETW session. Left alone, such sessions pile up until ETW
@@ -856,7 +916,10 @@ impl SandboxieBackend {
     fn exec_allow(&self, ctx: &Context, profile: &Profile) -> Vec<(String, String)> {
         // The added file is allowed either way: a program may start it again (a repair, an update).
         let added = profile.app.executable.replace('/', "\\");
-        let mut v = vec![(winpath::join(&ctx.files_dir, &added), format!("{APP_PREFIX}{added}"))];
+        let file = winpath::join(&ctx.files_dir, &added);
+        // It can replace itself (an update): the new file is in the box.
+        let mut v: Vec<_> = self.box_copy(ctx, &file).into_iter().map(|inside| (inside, format!("{APP_PREFIX}{added}"))).collect();
+        v.push((file, format!("{APP_PREFIX}{added}")));
         if let Some(program) = &profile.app.program {
             v.extend(self.box_copy(ctx, program).map(|inside| (inside, program.clone())));
         }
@@ -927,6 +990,25 @@ impl SandboxieBackend {
             .filter(|e| e.is_dir && !e.name.eq_ignore_ascii_case(&ctx.handle.box_name))
             .map(|e| winpath::join(&dir, &e.name))
             .collect()
+    }
+
+    /// An entry the PC keeps in the write-only folder `dir` and the box has no copy of (`true`: a folder), for the probe
+    /// to look for in vain. `None`: there is none, or zts may not list the folder, and the title runs as the same user.
+    fn something_hidden_in(&self, ctx: &Context, dir: &str) -> Result<Option<(String, bool)>> {
+        let mut found = None;
+        let mut look = |e: Entry| {
+            let path = winpath::join(dir, &e.name);
+            let usable = !e.reparse && !e.name.contains(char::REPLACEMENT_CHARACTER) && !e.name.contains(char::is_control) && path.encode_utf16().count() <= probe::MAX_TARGET_UTF16;
+            if usable && self.box_copy(ctx, &path).is_some_and(|c| matches!(self.plat.fs().stat(&c), Err(e) if e.kind() == io::ErrorKind::NotFound)) {
+                found = Some((path, e.is_dir));
+            }
+            found.is_none()
+        };
+        match self.plat.fs().visit_dir(dir, &mut look) {
+            Ok(()) => Ok(found),
+            Err(e) if matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied) => Ok(None),
+            Err(e) => Err(refuse(format!("launch gate: cannot look into {dir} for the probe's check: {e}"))),
+        }
     }
 
     fn box_copy(&self, ctx: &Context, win: &str) -> Option<String> {
@@ -1029,6 +1111,7 @@ impl SandboxieBackend {
         let marker = probe::sbieset_marker(&plan_sha);
         let sbie = self.plat.sbie();
         let mut problems: Vec<String> = Vec::new();
+        let mut no_answer = None;
 
         // The report pipe is reserved BEFORE any rule names it (a taken name fails here), then the
         // box is granted that one exact pipe, and the grant is read back and checked on its own.
@@ -1086,6 +1169,9 @@ impl SandboxieBackend {
                 let output = match ran {
                     // A probe that failed wrote nothing we may trust.
                     Err(e) => {
+                        if e.kind() == io::ErrorKind::NotConnected {
+                            no_answer = Some(e.to_string());
+                        }
                         problems.push(format!("the probe could not run in the box: {e}; its output was not used and its files were left in place"));
                         None
                     }
@@ -1174,6 +1260,10 @@ impl SandboxieBackend {
                 g.retained().join(", ")
             ));
         }
+        // (Its silence is then the only problem: the box is confirmed empty and has its own rules again.)
+        if let (Some(why), 1) = (no_answer, problems.len()) {
+            return Err(ZtsError::NoAnswer(format!("zts's check in the box did not answer ({why})")));
+        }
         if !problems.is_empty() {
             return Err(gate_failure("the in-box probe reached something it must not (or failed at its own folders)", &problems));
         }
@@ -1247,86 +1337,9 @@ impl SandboxieBackend {
 const BOX_DELETE_TRIES: u32 = 20;
 const BOX_DELETE_PAUSE: Duration = Duration::from_millis(500);
 
-impl SandboxBackend for SandboxieBackend {
-    fn name(&self) -> &'static str {
-        "sandboxie"
-    }
-
-    /// `zts remove`: delete the title's `[zts_<id>]` section from `Sandboxie.ini` and reload. Every launch writes
-    /// that section and nothing else ever removes it, so without this the machine-wide file grows with every
-    /// title ever added (a 3.9 MB file made `SbieApi_ReloadConf` fail with 0xc000000d). Refuses, changing nothing,
-    /// while the box has a process or a Sandboxie helper of this title may still run; the store keeps the title's
-    /// id until this has succeeded, so a refusal can be retried. The box FOLDER (`C:\Sandbox\<user>\zts_<id>`,
-    /// with the saves) is not touched.
-    fn release_title(&self, store: &Store, app: &str) -> Result<()> {
-        // Every refusal up to the first call that can change `Sandboxie.ini` says so (`NothingChanged`): the store
-        // then takes its removal marker back. From `remove_box` on (the SbieIni set, the reload, the read-back) an
-        // error leaves it uncertain what changed, and the marker stays.
-        let before = |r: Result<()>| r.map_err(|e| ZtsError::NothingChanged(Box::new(e)));
-        let tid = store.title_id(app).map_err(|e| ZtsError::NothingChanged(Box::new(e)))?;
-        let box_name = boxcfg::box_name(&tid);
-        let sbie = self.plat.sbie();
-        let in_box = sbie.box_processes(&box_name).map_err(|e| ZtsError::NothingChanged(Box::new(refuse(format!("cannot tell whether {box_name} is empty ({e}); {app} is not removed")))))?;
-        before(if in_box.is_empty() {
-            Ok(())
-        } else {
-            Err(ZtsError::Usage(format!("{box_name} still has {} process(es) ({}); `zts kill {app}` first", in_box.len(), in_box.iter().map(u32::to_string).collect::<Vec<_>>().join(", "))))
-        })?;
-        let pending = helpers::blocking(store, app, &*self.plat.procs()).map_err(|e| ZtsError::NothingChanged(Box::new(e)))?;
-        before(if pending.is_empty() { Ok(()) } else { Err(refuse(helpers::blocked_message(app, &pending))) })?;
-        // The name check is the first thing `remove_box` does, before any SbieIni call: made here too, so that a name
-        // that is not a zts box counts as a refusal that changed nothing.
-        crate::ctl::check_removable_box(&box_name).map_err(|e| ZtsError::NothingChanged(Box::new(ZtsError::io(format!("removing the section [{box_name}] from Sandboxie.ini"), e))))?;
-        let log = TitleHelperLog::new(store, app);
-        sbie.remove_box(&box_name, &log).map_err(|e| ZtsError::io(format!("removing the section [{box_name}] from Sandboxie.ini (nothing was removed from the store)"), e))
-    }
-
-    fn title_box(&self, store: &Store, app: &str) -> Result<Option<zts_core::backend::TitleBox>> {
-        let tid = store.title_id(app)?;
-        let path = boxcfg::box_root(&self.plat.host()?, &tid);
-        let local = self.plat.local(&path);
-        Ok(Some(zts_core::backend::TitleBox { path, delete: Box::new(move || cleanup::delete_box(&local, &tid, BOX_DELETE_TRIES, BOX_DELETE_PAUSE).map(|_| ())) }))
-    }
-
-    fn installed_programs(&self, store: &Store, profile: &Profile) -> Result<Vec<String>> {
-        let ctx = self.context(store, profile)?;
-        Ok(programs::find(self.plat.fs(), &ctx.place(&boxcfg::box_root(&ctx.host, &ctx.tid))))
-    }
-
-    fn check_program(&self, store: &Store, profile: &Profile, program: &str) -> Result<()> {
-        let ctx = self.context(store, profile)?;
-        programs::check(self.plat.fs(), &ctx.place(&boxcfg::box_root(&ctx.host, &ctx.tid)), program).map_err(ZtsError::Usage)
-    }
-
-    fn required_tools(&self, _: &Profile) -> Vec<ToolRequirement> {
-        Vec::new()
-    }
-
-    fn plan(&self, req: &LaunchRequest<'_>) -> Result<LaunchPlan> {
-        let mut notes = self.check_profile(req.profile)?;
-        let ctx = self.context(req.store, req.profile)?;
-        self.check_chosen_program(&ctx, req.profile)?;
-        let cfg = boxcfg::generate(&ctx.input(ctx.siblings.clone()), self.plat.fs())?;
-        let spec = self.launch_spec(&ctx, req.profile)?;
-        let mut argv = vec!["Start.exe".to_string()];
-        argv.extend(spec.start_args());
-        if ctx.siblings.is_empty() {
-            notes.push("probe: no other title is installed, so the launch adds a temporary sibling to prove isolation".into());
-        }
-        notes.push(format!("box root {} (kept between sessions: saves stay in its copy of home\\; its copy of app\\ is deleted before each launch)", cfg.box_root));
-        Ok(LaunchPlan {
-            backend: self.name().into(),
-            instance_id: req.instance_id.clone(),
-            argv,
-            sandbox_env: spec.env,
-            mounts: cfg.settings.iter().map(|(k, v)| format!("{k}={v}")).collect(),
-            control: ctx.handle.format(),
-            monitors: Self::monitor_names(req.profile),
-            notes,
-        })
-    }
-
-    fn run(&self, req: &LaunchRequest<'_>, plan: LaunchPlan, alerts: &AlertLog) -> Result<LaunchOutcome> {
+impl SandboxieBackend {
+    /// One try of [`SandboxBackend::run`].
+    fn run_once(&self, req: &LaunchRequest<'_>, plan: &LaunchPlan, alerts: &AlertLog) -> Result<LaunchOutcome> {
         let profile = req.profile;
         let app = profile.app.name.clone();
         let id = req.instance_id.clone();
@@ -1336,6 +1349,7 @@ impl SandboxBackend for SandboxieBackend {
         // releases the box and deletes saves). A remove holds the exclusive lock for all of that, so what is seen
         // here, under the shared lock, is settled: a title marked as being removed is never started.
         req.store.ensure_not_removing(&app)?;
+        self.go_first();
         // Held until this function returns: no second launch of the title can
         // touch its box settings or box root, even before the instance record
         // and the control pipe exist.
@@ -1379,6 +1393,11 @@ impl SandboxBackend for SandboxieBackend {
         if !problems.is_empty() {
             return Err(gate_failure("the store has unexpected contents", &problems));
         }
+        // A store of an older zts holds files without the write right; all of them, so the program's own says it.
+        let entry = req.store.files_dir(&app)?.join(profile.app.executable.replace('\\', "/"));
+        if fs::metadata(&entry).is_ok_and(|m| m.permissions().readonly()) {
+            req.store.unlock_files(&app)?;
+        }
         let another_runs = self.stop_leftover_traces(req.store, &app)?;
         let sbie = self.plat.sbie();
         let procs = self.plat.procs();
@@ -1420,11 +1439,13 @@ impl SandboxBackend for SandboxieBackend {
             top_dir: &top_dir,
             chain_folders,
             extra_closed_dirs: Vec::new(),
+            hidden: Vec::new(),
             sandboxie_inis: Vec::new(),
             box_name: &box_name,
             job_name: &job_name,
             pipe_name: &pipe_name,
             junction: winpath::join(&ctx.home, &format!("{top_dir}-j")),
+            app_changes: ctx.app_changes,
         };
         for d in setup.pre_generation_dirs() {
             g.create_dir(&d).map_err(|e| ZtsError::io(format!("creating probe folder {d}"), e))?;
@@ -1443,7 +1464,11 @@ impl SandboxBackend for SandboxieBackend {
         // check: an entry that cannot be queried (the kernel holds
         // `pagefile.sys` and its like) and that the folder listing reports as a
         // plain file, which never has a list check.
-        for p in boxcfg::level_rules(&input, &ctx.chain, self.plat.fs())?.closed.into_iter().filter(|p| chain_levels.iter().any(|l| winpath::eq(&parent_of(p), l))) {
+        let levels = boxcfg::level_rules(&input, &ctx.chain, self.plat.fs())?;
+        for d in &levels.write_only {
+            setup.hidden.extend(self.something_hidden_in(&ctx, d)?);
+        }
+        for p in levels.closed.into_iter().filter(|p| chain_levels.iter().any(|l| winpath::eq(&parent_of(p), l))) {
             match self.plat.fs().stat(&p) {
                 Ok(e) if e.is_dir => setup.extra_closed_dirs.push(p),
                 Ok(_) => {}
@@ -1462,7 +1487,7 @@ impl SandboxBackend for SandboxieBackend {
             }
         }
         let cfg = boxcfg::generate(&input, self.plat.fs())?;
-        sbie.write_box(&cfg, &|k, w, r| reads_back_as(k, w, r, &ctx.host), &*log).map_err(|e| ZtsError::io("writing the box settings (SbieIni)", e))?;
+        sbie.write_box(&cfg, &|k, w, r| reads_back_as(k, w, r, &ctx.host), &*log).map_err(|e| ZtsError::io("writing the box settings", e))?;
         sbie.reload().map_err(|e| ZtsError::io("reloading Sandboxie's configuration", e))?;
         let applied = sbie.read_applied(&box_name).map_err(|e| ZtsError::io("reading back the applied box settings", e))?;
         let problems = audit_applied(&cfg, &applied, &input, self.plat.fs());
@@ -1474,7 +1499,7 @@ impl SandboxBackend for SandboxieBackend {
         let store_copy = self.box_copy(&ctx, &ctx.store_root).ok_or_else(|| refuse("store root is not a drive path"))?;
         let auto_delete = applied.box_section.iter().rev().find(|(k, _)| k.eq_ignore_ascii_case("AutoDelete")).map(|(_, v)| v.as_str());
         let box_root = self.plat.local(&cfg.box_root);
-        let cleanup_in = CleanupInput { box_root: &box_root, store_in_box: &self.plat.local(&store_copy), tid: &ctx.tid, auto_delete };
+        let cleanup_in = CleanupInput { box_root: &box_root, store_in_box: &self.plat.local(&store_copy), tid: &ctx.tid, auto_delete, app_changes: ctx.app_changes };
         prelaunch_cleanup(&cleanup_in)?;
         // A title that IS a known program gets none of that program's own decoys. A copy that an older build's decoy
         // left in the box (the program opened it for writing) is taken back too, if it is still exactly ours.
@@ -1520,11 +1545,14 @@ impl SandboxBackend for SandboxieBackend {
         }
         let reg = winpath::join(&ctx.home, &format!("{top_dir}-folders.reg"));
         let helper = self.plat.probe_exe().map_err(|e| ZtsError::io("finding zts-probe.exe", e))?;
-        g.write_file(&reg, (folders::reg_file(&ctx.home, &ctx.host.sid) + &folders::link_reg(&ctx.host, &helper)).as_bytes()).map_err(|e| ZtsError::io("writing the known-folder settings", e))?;
+        g.write_file(&reg, (folders::reg_file(&ctx.home, &ctx.host.sid) + &folders::link_reg(&ctx.host, &helper) + &folders::temp_reg(&title_env(&ctx, profile))).as_bytes()).map_err(|e| ZtsError::io("writing the known-folder settings", e))?;
         // What runs in the box from here to the title's start fills Sandboxie's trace log, which an earlier run left on.
         // A title that is running reads the log itself, and a record read here would be missing there.
         let reader = if another_runs { None } else { self.plat.drain_trace_log() };
-        self.plat.import_box_registry(&box_name, &*job, &reg).map_err(|e| ZtsError::io("importing the known folders into the box registry", e))?;
+        self.plat.import_box_registry(&box_name, &*job, &reg).map_err(|e| match e.kind() {
+            io::ErrorKind::TimedOut => ZtsError::NoAnswer(format!("Sandboxie did not get the box ready ({e})")),
+            _ => ZtsError::io("importing the known folders into the box registry", e),
+        })?;
 
         // The control pipe exists before the probe, so the probe proves it is closed.
         // Until the supervisor is about to start the title, a host request is answered at once with a refusal:
@@ -1554,7 +1582,7 @@ impl SandboxBackend for SandboxieBackend {
         }
 
         let exec_allow = self.exec_allow(&ctx, profile);
-        let mut engine = PolicyEngine::new(profile.policy.clone()).with_syscall_gating(false);
+        let mut engine = PolicyEngine::for_run(profile).with_syscall_gating(false);
         for (_, label) in &exec_allow {
             engine.allow_exec(label.clone());
         }
@@ -1619,6 +1647,7 @@ impl SandboxBackend for SandboxieBackend {
         }
         let spec = self.launch_spec(&ctx, profile)?;
         let root: ProcId = self.plat.launch(&spec, &*job).map_err(|e| ZtsError::io(format!("starting {} in box {box_name}", spec.exe), e))?;
+        let went = Instant::now();
         // The title runs and the record names this launch: a kill that arrives later finds it and may act.
         drop(g.control.take());
         for n in notes.drain(..) {
@@ -1632,6 +1661,7 @@ impl SandboxBackend for SandboxieBackend {
         let mut alert_count = 0usize;
         let mut tally = Tally::default();
         let silent = profile.policy.silent;
+        let mut repeats = Repeats::default();
         let mut term = Termination::None;
         let mut retrier: Option<KillRetrier> = None;
         // Every persistence entry a check reported in this run: only these (and the previous baseline) may go into the
@@ -1678,6 +1708,13 @@ impl SandboxBackend for SandboxieBackend {
                 },
             };
             strongest = strongest.max(Some(effective));
+            alert_count += 1;
+            let Some(applied) = repeats.applied(&event, &d, &applied) else {
+                if !(silent && after_kill) {
+                    tally.record(&d);
+                }
+                return Ok(());
+            };
             // Said before it is logged: a log that cannot be written must not hide which threat fired.
             announce(
                 &mut tally,
@@ -1688,7 +1725,6 @@ impl SandboxBackend for SandboxieBackend {
                 &mut say_stderr,
                 || alerts.append(NewAlert { sandbox_id: &id, app: &app, source, event: &event, decision: &d, applied: &applied }),
             )?;
-            alert_count += 1;
             Ok(())
         };
 
@@ -1729,6 +1765,7 @@ impl SandboxBackend for SandboxieBackend {
                 break code;
             }
         };
+        let ran_ms = u64::try_from(went.elapsed().as_millis()).unwrap_or(u64::MAX);
         drop(retrier.take()); // cancels and joins the worker
         monitor_threads.stop_and_join();
         drain(&rx, |source, event| handle_event(&source, event, &mut freezer, &mut term))?;
@@ -1759,7 +1796,103 @@ impl SandboxBackend for SandboxieBackend {
         if !pending.is_empty() {
             return Err(ZtsError::Sandbox(format!("teardown is incomplete, the instance record was kept: {}", helpers::blocked_message(&app, &pending))));
         }
-        Ok(LaunchOutcome { exit_code, signal: None, strongest_action: strongest, alerts: alert_count, tally })
+        let clue = exit_code.and_then(|code| self.why_it_ended(&ctx, req.store, &app, code));
+        Ok(LaunchOutcome { exit_code, signal: None, strongest_action: strongest, alerts: alert_count, tally, ran_ms, clue, hint: self.only_basic_graphics().then(|| NO_GRAPHICS_DRIVER.to_string()) })
+    }
+}
+
+impl SandboxBackend for SandboxieBackend {
+    fn name(&self) -> &'static str {
+        "sandboxie"
+    }
+
+    /// `zts remove`: delete the title's `[zts_<id>]` section from `Sandboxie.ini` and reload. Every launch writes
+    /// that section and nothing else ever removes it, so without this the machine-wide file grows with every
+    /// title ever added (a 3.9 MB file made `SbieApi_ReloadConf` fail with 0xc000000d). Refuses, changing nothing,
+    /// while the box has a process or a Sandboxie helper of this title may still run; the store keeps the title's
+    /// id until this has succeeded, so a refusal can be retried. The box FOLDER (`C:\Sandbox\<user>\zts_<id>`,
+    /// with the saves) is not touched.
+    fn release_title(&self, store: &Store, app: &str) -> Result<()> {
+        // Every refusal up to the first call that can change `Sandboxie.ini` says so (`NothingChanged`): the store
+        // then takes its removal marker back. From `remove_box` on (the SbieIni set, the reload, the read-back) an
+        // error leaves it uncertain what changed, and the marker stays.
+        let before = |r: Result<()>| r.map_err(|e| ZtsError::NothingChanged(Box::new(e)));
+        let tid = store.title_id(app).map_err(|e| ZtsError::NothingChanged(Box::new(e)))?;
+        let box_name = boxcfg::box_name(&tid);
+        let sbie = self.plat.sbie();
+        let in_box = sbie.box_processes(&box_name).map_err(|e| ZtsError::NothingChanged(Box::new(refuse(format!("cannot tell whether {box_name} is empty ({e}); {app} is not removed")))))?;
+        before(if in_box.is_empty() {
+            Ok(())
+        } else {
+            Err(ZtsError::Usage(format!("{box_name} still has {} process(es) ({}); `zts kill {app}` first", in_box.len(), in_box.iter().map(u32::to_string).collect::<Vec<_>>().join(", "))))
+        })?;
+        let pending = helpers::blocking(store, app, &*self.plat.procs()).map_err(|e| ZtsError::NothingChanged(Box::new(e)))?;
+        before(if pending.is_empty() { Ok(()) } else { Err(refuse(helpers::blocked_message(app, &pending))) })?;
+        // The name check is the first thing `remove_box` does, before any SbieIni call: made here too, so that a name
+        // that is not a zts box counts as a refusal that changed nothing.
+        crate::ctl::check_removable_box(&box_name).map_err(|e| ZtsError::NothingChanged(Box::new(ZtsError::io(format!("removing the section [{box_name}] from Sandboxie.ini"), e))))?;
+        let log = TitleHelperLog::new(store, app);
+        sbie.remove_box(&box_name, &log).map_err(|e| ZtsError::io(format!("removing the section [{box_name}] from Sandboxie.ini (nothing was removed from the store)"), e))
+    }
+
+    fn title_box(&self, store: &Store, app: &str) -> Result<Option<zts_core::backend::TitleBox<'_>>> {
+        let tid = store.title_id(app)?;
+        let path = boxcfg::box_root(&self.plat.host()?, &tid);
+        let local = self.plat.local(&path);
+        Ok(Some(zts_core::backend::TitleBox { path, delete: Box::new(move || cleanup::delete_box(&local, &tid, BOX_DELETE_TRIES, BOX_DELETE_PAUSE).map(|_| ())) }))
+    }
+
+    fn installed_programs(&self, store: &Store, profile: &Profile) -> Result<Vec<String>> {
+        let ctx = self.context(store, profile)?;
+        Ok(programs::find(self.plat.fs(), &ctx.place(&boxcfg::box_root(&ctx.host, &ctx.tid))))
+    }
+
+    fn check_program(&self, store: &Store, profile: &Profile, program: &str) -> Result<()> {
+        let ctx = self.context(store, profile)?;
+        programs::check(self.plat.fs(), &ctx.place(&boxcfg::box_root(&ctx.host, &ctx.tid)), program).map_err(ZtsError::Usage)
+    }
+
+    fn required_tools(&self, _: &Profile) -> Vec<ToolRequirement> {
+        Vec::new()
+    }
+
+    fn plan(&self, req: &LaunchRequest<'_>) -> Result<LaunchPlan> {
+        let mut notes = self.check_profile(req.profile)?;
+        let ctx = self.context(req.store, req.profile)?;
+        self.check_chosen_program(&ctx, req.profile)?;
+        let cfg = boxcfg::generate(&ctx.input(ctx.siblings.clone()), self.plat.fs())?;
+        let spec = self.launch_spec(&ctx, req.profile)?;
+        let mut argv = vec!["Start.exe".to_string()];
+        argv.extend(spec.start_args());
+        if ctx.siblings.is_empty() {
+            notes.push("probe: no other title is installed, so the launch adds a temporary sibling to prove isolation".into());
+        }
+        notes.push(format!("box root {} (kept between sessions: saves stay in its copy of home\\; its copy of app\\ is deleted before each launch)", cfg.box_root));
+        Ok(LaunchPlan {
+            backend: self.name().into(),
+            instance_id: req.instance_id.clone(),
+            argv,
+            sandbox_env: spec.env,
+            mounts: cfg.settings.iter().map(|(k, v)| format!("{k}={v}")).collect(),
+            control: ctx.handle.format(),
+            monitors: Self::monitor_names(req.profile),
+            notes,
+        })
+    }
+
+    fn run(&self, req: &LaunchRequest<'_>, plan: LaunchPlan, alerts: &AlertLog) -> Result<LaunchOutcome> {
+        match self.run_once(req, &plan, alerts) {
+            Err(ZtsError::NoAnswer(why)) => {
+                if !req.profile.policy.silent {
+                    emit_note(&format!("{why}; trying once more"));
+                }
+                self.run_once(req, &plan, alerts).map_err(|e| match e {
+                    ZtsError::NoAnswer(why) => ZtsError::NoAnswer(format!("{why}, twice: Sandboxie did not start zts's check, so the app was not started. Restart this PC and try again. If that does not help, an antivirus may stop it: allow the folders of zts and of Sandboxie-Plus there")),
+                    e => e,
+                })
+            }
+            done => done,
+        }
     }
 
     fn freeze(&self, inst: &InstanceRecord) -> Result<()> {
@@ -1862,6 +1995,9 @@ impl SandboxBackend for SandboxieBackend {
             Err(e) => (false, e.to_string()),
         };
         v.push(Diagnostic { check: "zts store".into(), ok, required: true, detail });
+        let basic = self.only_basic_graphics();
+        let detail = if basic { report::sentence(NO_GRAPHICS_DRIVER) } else { "from the maker of the graphics card".into() };
+        v.push(Diagnostic { check: "graphics driver".into(), ok: !basic, required: false, detail });
         v
     }
 
@@ -1908,7 +2044,12 @@ fn drain(rx: &Receiver<MonitorMessage>, mut f: impl FnMut(String, BehaviorEvent)
 }
 
 #[cfg(test)]
+#[path = "../../zts-core/tests/support/pe.rs"]
+mod sample;
+
+#[cfg(test)]
 mod tests {
+    use super::sample::pe;
     use super::*;
     use crate::ctl::{MockProc, NoHelperLog, ProcessCtl, SbieCtl};
     use crate::pipe::PipeRequest;
@@ -1922,7 +2063,7 @@ mod tests {
     use std::sync::Mutex;
     use zts_core::monitor::BehaviorEvent;
     use zts_core::policy::Action;
-    use zts_core::profile::{AppKind, AudioMode, DisplayMode, GpuMode};
+    use zts_core::profile::{AppChanges, AppKind, AudioMode, DisplayMode, GpuMode};
 
     #[test]
     fn a_lost_monitor_is_named_with_its_reason_on_the_alert_line() {
@@ -2025,12 +2166,52 @@ mod tests {
         assert_eq!(t.plat.with(|s| s.launches.len()), 1);
     }
 
+    /// A folder the box may have its own copy of: whatever the PC keeps in it must stay invisible, so the probe asks for
+    /// something that is really there. What the box itself has under that name proves nothing.
+    #[test]
+    fn the_probe_asks_for_something_the_pc_keeps_in_every_write_only_folder() {
+        let t = setup();
+        let host = |p: &str| {
+            let p = t.plat.local(p);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, b"the user's own").unwrap();
+        };
+        host("C:\\Games\\Demo\\demo.exe");
+        host("C:\\Games\\saves.zip");
+        host("C:\\Backup\\photo.jpg");
+        host("C:\\ProgramData\\Studio\\settings.ini");
+        fs::create_dir_all(t.plat.local("C:\\Empty")).unwrap();
+        // The title was installed in a folder of the same name.
+        fs::create_dir_all(t.box_copy("C:\\Games\\Demo")).unwrap();
+        t.launch(&t.profile()).unwrap();
+        let plan = t.plat.with(|s| s.probe_plans.last().cloned().unwrap());
+        let asked: Vec<&str> = plan.lines().filter(|l| l.starts_with("hidden:")).map(|l| l.split_once('\t').unwrap().1).collect();
+        for want in ["read\tC:\\Games\\saves.zip", "read\tC:\\Backup\\photo.jpg", "read\tC:\\ProgramData\\Studio\\settings.ini"] {
+            assert!(asked.contains(&want), "{want}: {asked:?}");
+        }
+        assert!(!plan.contains("C:\\Games\\Demo") && !plan.contains("C:\\Empty"), "{asked:?}");
+
+        fs::remove_file(t.plat.local("C:\\Backup\\photo.jpg")).unwrap();
+        fs::create_dir_all(t.plat.local("C:\\Backup\\2019")).unwrap();
+        t.launch(&t.profile()).unwrap();
+        let plan = t.plat.with(|s| s.probe_plans.last().cloned().unwrap());
+        let line = plan.lines().find(|l| l.ends_with("\tlist\tC:\\Backup\\2019")).unwrap_or_else(|| panic!("{plan}"));
+        let id = line.split('\t').next().unwrap().to_string();
+        let before = t.plat.with(|s| {
+            s.probe_leaks.push(id.clone());
+            s.launches.len()
+        });
+        let e = t.launch(&t.profile()).unwrap_err();
+        assert!(e.to_string().contains(&id), "{e}");
+        assert_eq!(t.plat.with(|s| s.launches.len()), before, "the title never started");
+    }
+
     #[cfg(unix)]
     #[test]
     fn probe_lists_closed_chain_entries_and_skips_files_it_could_not_plant() {
         use std::os::unix::fs::PermissionsExt;
         let t = setup();
-        fs::create_dir_all(t.plat.local("C:\\Backup")).unwrap();
+        fs::create_dir_all(t.plat.local("C:\\$Backup")).unwrap();
         fs::create_dir_all(t.plat.local("C:\\zts\\S-1-5-21-2000")).unwrap();
         // C:\zts is admin-made: the user cannot create the chain test file there.
         let zts = t.plat.local("C:\\zts");
@@ -2039,7 +2220,7 @@ mod tests {
         fs::set_permissions(&zts, fs::Permissions::from_mode(0o755)).unwrap();
         r.unwrap();
         let plan = t.plat.with(|s| s.probe_plans.last().cloned().unwrap());
-        for dir in ["C:\\Backup", "C:\\zts\\S-1-5-21-2000", "C:\\$Recycle.Bin"] {
+        for dir in ["C:\\$Backup", "C:\\zts\\S-1-5-21-2000", "C:\\$Recycle.Bin"] {
             assert!(plan.lines().any(|l| l.ends_with(&format!("\tlist\t{dir}"))), "{dir} not listed:\n{plan}");
         }
         assert!(!plan.lines().any(|l| l.starts_with("read:chain-")), "no read check for a file that was never planted:\n{plan}");
@@ -2086,11 +2267,11 @@ mod tests {
     #[test]
     fn a_closed_chain_entry_that_cannot_be_checked_refuses_instead_of_going_unlisted() {
         let t = setup();
-        fs::create_dir_all(t.plat.local("C:\\Backup")).unwrap();
-        t.plat.with(|s| s.stat_denied.push("C:\\Backup".into()));
+        fs::create_dir_all(t.plat.local("C:\\$Backup")).unwrap();
+        t.plat.with(|s| s.stat_denied.push("C:\\$Backup".into()));
         let e = t.launch(&t.profile()).unwrap_err();
         assert_eq!(e.exit_code(), zts_core::EX_UNAVAILABLE);
-        assert!(e.to_string().contains("C:\\Backup"), "{e}");
+        assert!(e.to_string().contains("C:\\$Backup"), "{e}");
         assert!(t.plat.with(|s| s.launches.is_empty()), "the title never started");
     }
 
@@ -2115,12 +2296,12 @@ mod tests {
     #[test]
     fn an_unqueried_entry_whose_name_differs_only_by_case_from_another_refuses() {
         let t = setup();
-        fs::create_dir_all(t.plat.local("C:\\Data")).unwrap();
-        fs::write(t.plat.local("C:\\data"), b"a plain sibling").unwrap();
-        t.plat.with(|s| s.stat_denied.push("C:\\Data".into()));
+        fs::create_dir_all(t.plat.local("C:\\$Data")).unwrap();
+        fs::write(t.plat.local("C:\\$data"), b"a plain sibling").unwrap();
+        t.plat.with(|s| s.stat_denied.push("C:\\$Data".into()));
         let e = t.launch(&t.profile()).unwrap_err();
         assert_eq!(e.exit_code(), zts_core::EX_UNAVAILABLE);
-        assert!(e.to_string().contains("cannot check the closed entry C:\\Data"), "{e}");
+        assert!(e.to_string().contains("cannot check the closed entry C:\\$Data"), "{e}");
         assert!(t.plat.with(|s| s.launches.is_empty()), "the title never started");
     }
 
@@ -2294,7 +2475,7 @@ mod tests {
     fn a_probe_run_removes_its_host_fixtures_and_never_deletes_a_file_in_the_box_copy() {
         // zts never deletes a file the probe wrote into the box copy (see `cleanup`'s module comment): NTFS share
         // modes are per stream, so nothing short of an already-issued delete disposition could keep a named stream
-        // from being added before the delete. The own-home write-check file is verified and RETAINED; the own-app one
+        // from being added before the delete. The own-home write-check file is verified and RETAINED; the private one
         // is never created (that write is denied). The host-side fixtures (plan, test files, junction) go.
         let t = setup();
         t.launch(&t.profile()).unwrap();
@@ -2455,7 +2636,7 @@ mod tests {
 
     #[test]
     fn a_created_file_whose_write_failed_is_a_gate_failure_and_is_kept() {
-        for id in ["write:own-home", "write:own-app"] {
+        for id in ["write:own-home", "write:private"] {
             let t = setup();
             t.plat.with(|s| {
                 s.probe_write_fails = vec![id.into()];
@@ -2473,17 +2654,33 @@ mod tests {
 
     #[test]
     fn a_denied_write_that_got_through_is_kept_and_goes_with_the_app_copy_at_the_next_launch() {
-        // The only write check that must be denied targets the box copy of app\files. If it gets through, the file
-        // is checked and kept like any probe file (the gate fails on the violation); the next launch's pre-launch
-        // cleanup deletes the whole box copy of app\ anyway, so it does not pile up or block anything.
+        // Where the profile keeps app\ read-only, a write there must be denied. If it gets through, the file is checked
+        // and kept like any probe file (the gate fails on the violation); the next launch's pre-launch cleanup deletes
+        // the whole box copy of app\ anyway, so it does not pile up or block anything.
         let t = setup();
+        let mut p = t.profile();
+        p.sandbox.app_changes = AppChanges::Refuse;
         t.plat.with(|s| s.probe_leaks = vec!["write:own-app".into()]);
-        let e = t.launch(&t.profile()).unwrap_err().to_string();
+        let e = t.launch(&p).unwrap_err().to_string();
         assert!(e.contains("write:own-app") && e.contains("must be denied"), "{e}");
         assert_eq!(box_files_ending(&t, "-write.txt").len(), 1, "{:?}", t.plat.all_files());
         t.plat.with(|s| s.probe_leaks.clear());
-        t.launch(&t.profile()).unwrap();
+        t.launch(&p).unwrap();
         assert!(box_files_ending(&t, "-write.txt").is_empty(), "{:?}", t.plat.all_files());
+    }
+
+    /// A write into the store's private folder is the one that must fail for every title. Should it ever get through, what
+    /// it left stops every later launch too, until somebody has looked at it.
+    #[test]
+    fn a_write_into_the_private_folder_that_got_through_refuses_this_launch_and_the_next() {
+        let t = setup();
+        t.plat.with(|s| s.probe_leaks = vec!["write:private".into()]);
+        let e = t.launch(&t.profile()).unwrap_err().to_string();
+        assert!(e.contains("write:private") && e.contains("must be denied"), "{e}");
+        t.plat.with(|s| s.probe_leaks.clear());
+        let e = t.launch(&t.profile()).unwrap_err().to_string();
+        assert!(e.contains("copies of closed store paths"), "{e}");
+        assert!(t.plat.with(|s| s.launches.is_empty()));
     }
 
     #[test]
@@ -2550,9 +2747,9 @@ mod tests {
             assert_eq!(home.len(), 1, "{kind:?}: {:?}", t.plat.all_files());
             assert!(e.contains("possible leftovers"), "{kind:?}: {e}");
             assert!(winpath::fold(&e).contains(&winpath::fold(&home[0])), "{kind:?}: the file that is there is named: {e}");
-            // The own-app write is denied, so it left nothing; its destination is still named (zts cannot know that).
-            let own_app = e.split(", ").chain(e.split(": ")).any(|s| s.contains("Sandbox") && s.contains("-write.txt"));
-            assert!(own_app, "{kind:?}: the own-app destination is named too: {e}");
+            // The private write is denied, so it left nothing; its destination is still named (zts cannot know that).
+            let private = e.split(", ").chain(e.split(": ")).any(|s| s.contains("Sandbox") && s.contains("-write.txt"));
+            assert!(private, "{kind:?}: the private destination is named too: {e}");
         }
     }
 
@@ -3018,19 +3215,19 @@ mod tests {
     }
 
     #[test]
-    fn saves_persist_across_launches_and_app_writes_do_not() {
+    fn saves_persist_across_launches() {
         let t = setup();
         let p = t.profile();
         let token = zts_core::canary::random_token();
         let home = t.home();
         let app = t.app();
         let save = format!("{home}\\AppData\\Roaming\\Demo\\save1.dat");
-        let stray = format!("{app}\\files\\cheat.txt");
+        let stray = format!("{app}\\files\\settings.ini");
         let (save2, stray2, tok) = (save.clone(), stray.clone(), token.clone());
         t.plat.set_game(move |g| {
             assert_eq!(g.env("APPDATA"), format!("{}\\AppData\\Roaming", g.env("USERPROFILE")));
             g.write(&save2, tok.as_bytes()).unwrap();
-            g.write(&stray2, b"should never survive").unwrap();
+            g.write(&stray2, b"next to the program").unwrap();
         });
         let out = t.launch(&p).expect("launch 1");
         assert_eq!(out.exit_code, Some(0));
@@ -3045,13 +3242,15 @@ mod tests {
         t.launch(&p).expect("launch 2");
         assert_eq!(seen.lock().unwrap().as_deref(), Some(token.as_bytes()), "launch 2 reads launch 1's save");
         assert_eq!(fs::read(t.box_copy(&save)).unwrap(), token.as_bytes(), "unchanged");
-        assert!(!t.box_copy(&stray).exists(), "the box copy of app\\ is deleted before each launch");
+        assert_eq!(fs::read(t.box_copy(&stray)).unwrap(), b"next to the program", "many games save there");
+        assert!(!t.plat.local(&stray).exists(), "the imported files stay as they were checked");
 
         // Each launch: rules written, reloaded, known folders imported in the box, nothing left running.
         let launches = t.plat.with(|s| s.launches.clone());
         assert_eq!(launches.len(), 2);
         assert!(launches[0].exe.ends_with("\\app\\files\\bin\\Game.exe"), "{}", launches[0].exe);
         assert!(t.plat.with(|s| s.reg_imports.len()) == 2);
+        assert!(t.plat.with(|s| s.reg_imports.iter().all(|(_, text)| text.contains("\\Session Manager\\Environment]\r\n\"TEMP\"="))), "the title's temp folder");
         assert!(t.plat.sys.with(|s| s.reloads) >= 2);
         assert!(t.store.list_instances().unwrap().is_empty(), "instance record removed");
         assert!(t.alerts().iter().any(|a| matches!(a.body.event, BehaviorEvent::SandboxExited { .. })));
@@ -3061,6 +3260,35 @@ mod tests {
         assert!(left.len() == 2 && left.iter().all(|f| f.contains("Sandbox") && f.ends_with("-home.txt")), "{left:#?}");
         assert_eq!(t.store.title_map().unwrap().len(), 1);
         assert!(crate::layout::audit_store(&t.store).unwrap().is_empty(), "store still passes its audit");
+
+        // A profile can keep the folder as it was imported: then nothing a run left there is used by the next.
+        let mut fixed = p.clone();
+        fixed.sandbox.app_changes = AppChanges::Refuse;
+        t.launch(&fixed).expect("launch 3");
+        assert!(!t.box_copy(&stray).exists() && t.box_copy(&save).is_file());
+    }
+
+    /// A store of an older zts holds read-only files, and Sandboxie's copy of one is read-only too.
+    #[test]
+    fn a_launch_gives_old_stored_files_their_write_right_back() {
+        let t = setup();
+        let exe = t.store.files_dir("demo").unwrap().join("bin").join("Game.exe");
+        let locked = || fs::metadata(&exe).unwrap().permissions().readonly();
+        let mut perm = fs::metadata(&exe).unwrap().permissions();
+        perm.set_readonly(true);
+        fs::set_permissions(&exe, perm).unwrap();
+        t.launch(&t.profile()).unwrap();
+        assert!(!locked());
+    }
+
+    /// The added program can replace itself (an update): that file is still the title's own program.
+    #[test]
+    fn an_added_program_that_changed_itself_is_no_unknown_program() {
+        let t = setup();
+        t.launch(&t.profile()).unwrap();
+        let own = winpath::box_copy_path(&t.box_root(), &format!("{}\\files\\bin\\Game.exe", t.app())).unwrap();
+        let allow = t.plat.with(|s| s.monitor_exec_allow.clone());
+        assert!(allow.iter().any(|(p, label)| winpath::eq(p, &own) && label == "{app}\\bin\\Game.exe"), "{own}: {allow:#?}");
     }
 
     #[test]
@@ -3143,6 +3371,31 @@ mod tests {
         }
     }
 
+    /// Seen once on a real PC, never again in many launches: Sandboxie started nothing for the check. Nothing of the
+    /// title runs before the check has passed, so asking once more costs only time.
+    #[test]
+    fn a_check_that_does_not_answer_is_asked_once_more() {
+        for (silent, slow) in [(1, 0), (0, 1)] {
+            let t = setup();
+            t.plat.with(|s| (s.silent_probes, s.slow_imports) = (silent, slow));
+            t.launch(&t.profile()).unwrap();
+            assert_eq!(t.plat.with(|s| (s.launches.len(), s.probe_runs)), (1, 1));
+            assert!(EMITTED.with(|e| e.borrow().iter().any(|n| n.contains("trying once more"))));
+            assert!(t.store.list_instances().unwrap().is_empty());
+        }
+        let t = setup();
+        t.plat.with(|s| s.silent_probes = 2);
+        let e = t.launch(&t.profile()).unwrap_err();
+        assert_eq!(e.exit_code(), zts_core::EX_UNAVAILABLE);
+        assert!(e.to_string().contains("never connected") && e.to_string().contains("antivirus"), "{e}");
+        assert_eq!(t.plat.with(|s| (s.launches.len(), s.silent_probes)), (0, 0), "twice, no more");
+        // An answer that is not good enough is an answer.
+        let t = setup();
+        t.plat.with(|s| s.probe_client = crate::testplat::ProbeClient::OtherProgram);
+        t.launch(&t.profile()).unwrap_err();
+        assert_eq!(t.plat.with(|s| s.report_pipes.len()), 1, "asked once");
+    }
+
     #[test]
     fn a_probe_run_that_failed_early_ends_the_job_before_anything_is_revoked_or_removed() {
         use crate::testplat::ProbeClient;
@@ -3158,8 +3411,8 @@ mod tests {
         assert!(e.contains("never connected"), "{e}");
         let alive = t.plat.sys.with(|s| s.launcher_alive_at_write.clone());
         // writes: 0 = the generated config, 1 = the report grant, 2 = the revoke.
-        assert_eq!(alive.len(), 3, "{alive:?}");
-        assert_eq!(alive, [false, false, false], "the launcher was still alive when the grant was revoked: {alive:?}");
+        assert_eq!(alive.len(), 6, "asked twice: {alive:?}");
+        assert!(alive.iter().all(|a| !a), "the launcher was still alive when the grant was revoked: {alive:?}");
         assert!(t.plat.sys.with(|s| !s.terminated_boxes.is_empty()), "the box was ended too");
     }
 
@@ -3441,6 +3694,21 @@ mod tests {
         assert_eq!(out.strongest_action, Some(Action::Log), "nothing was frozen: {out:?}");
         assert_eq!(out.tally, zts_core::policy::Tally { critical: 0, blocked: 2, other: 0 });
         assert!(t.alerts().iter().all(|a| a.body.applied == "logged"), "{:?}", t.alerts().iter().map(|a| a.body.applied.clone()).collect::<Vec<_>>());
+    }
+
+    /// A game that tries its server again and again must not fill the disk: all tries are counted, few are written.
+    #[test]
+    fn a_title_that_tries_the_network_all_the_time_leaves_a_short_log_that_says_how_often() {
+        let blocked = BehaviorEvent::Connect { pid: 1, family: zts_core::monitor::AddressFamily::Inet, addr: Some("1.1.1.1:443".into()), loopback: false };
+        let t = setup();
+        t.plat.with(|s| s.monitor_events = vec![blocked; 400]);
+        let mut p = t.profile();
+        p.policy.on_external_connect = Action::Log;
+        let out = t.launch(&p).unwrap();
+        assert_eq!(out.tally.blocked, 400, "every one is counted: {out:?}");
+        let alerts = t.alerts();
+        assert_eq!(alerts.iter().filter(|a| matches!(a.body.event, BehaviorEvent::Connect { .. })).count(), 5);
+        assert!(alerts.last().unwrap().body.applied.contains("395 repeated events"), "{}", alerts.last().unwrap().body.applied);
     }
 
     /// A freeze that cannot be verified is escalated to a kill: what is in effect then is a kill, so the run ends as a
@@ -4302,7 +4570,7 @@ mod tests {
         assert!(plan.control.starts_with(&format!("sbie:zts_{tid}|job:zts_{tid}_")), "{}", plan.control);
         assert!(plan.argv.iter().any(|a| a == &format!("/box:zts_{tid}")));
         assert!(plan.mounts.iter().any(|m| m == "ClosedFilePath=C:\\Users\\*"), "{:#?}", plan.mounts);
-        assert!(plan.mounts.iter().any(|m| m.starts_with("ReadFilePath=") && m.ends_with("\\app")));
+        assert!(!plan.mounts.iter().any(|m| m.starts_with("ReadFilePath=")), "the title may change its own folder, in the box");
         assert!(plan.sandbox_env.iter().any(|(k, _)| k == "USERPROFILE"));
         assert!(plan.monitors.iter().any(|m| m.contains("ETW")));
     }
@@ -4468,6 +4736,21 @@ mod tests {
         t.launch(&t.profile()).unwrap();
         drop(supervisor);
         assert_eq!(t.plat.with(|s| s.drained_at.clone()), [("registry import", false), ("probe", false), ("monitors", false)]);
+    }
+
+    /// A game that keeps every core busy at high priority left the monitors waiting for up to 7 s at a time, while the
+    /// logs they read filled up. A full ETW buffer is a lost monitor, which ends the title.
+    #[test]
+    fn the_supervisor_and_its_watchdog_go_before_the_programs_they_watch() {
+        let t = setup();
+        t.launch(&t.profile()).unwrap();
+        assert_eq!(t.plat.with(|s| std::mem::take(&mut s.goes_first)), ["before anything ran in the box"]);
+        let rec = stale_instance(&t, "demo-w11", 1);
+        t.backend.watch_supervisor(&rec.id).unwrap();
+        assert_eq!(t.plat.with(|s| s.goes_first.len()), 1, "the watchdog");
+        // Without it a launch is only as slow as it was.
+        t.plat.with(|s| s.fail_goes_first = true);
+        t.launch(&t.profile()).unwrap();
     }
 
     #[test]
@@ -4942,6 +5225,20 @@ mod tests {
         let d = t.backend.probe();
         assert!(d.iter().any(|x| x.check == "test platform"));
         assert!(d.iter().any(|x| x.check.contains("store") && x.ok), "{d:#?}");
+        assert!(d.iter().any(|x| x.check == "graphics driver" && x.ok && !x.required), "{d:#?}");
+    }
+
+    /// Without the driver of a graphics card, Windows has OpenGL 1.1 and no fast Direct3D: most games end at once, with a
+    /// crash or a message of their own, and nothing says why.
+    #[test]
+    fn a_pc_without_a_graphics_driver_is_told_as_such() {
+        let t = setup();
+        assert_eq!(t.launch(&t.profile()).unwrap().hint, None);
+        t.plat.with(|s| s.basic_graphics = true);
+        let hint = t.launch(&t.profile()).unwrap().hint.unwrap();
+        assert!(hint.contains("graphics card") && hint.contains("virtual machine"), "{hint}");
+        let doctor = t.backend.probe().into_iter().find(|x| x.check == "graphics driver").unwrap();
+        assert!(!doctor.ok && !doctor.required && doctor.detail.contains("AMD"), "{doctor:?}");
     }
 
     /// `zts add` copies the program into a new folder and registers it last. A look in between (the launcher looks
@@ -5024,6 +5321,91 @@ mod tests {
         let inside = winpath::box_copy_path(&t.box_root(), game).unwrap();
         let allow = t.plat.with(|s| s.monitor_exec_allow.clone());
         assert!(allow.iter().any(|(p, l)| winpath::eq(p, &inside) && l == game), "{allow:#?}");
+    }
+
+    /// Windows ends a program with a number when a `.dll` is not there; the report says which one and what brings it.
+    #[test]
+    fn a_missing_dll_is_named_with_the_setup_that_brings_it() {
+        const DLL_NOT_FOUND: i32 = 0xC000_0135_u32 as i32;
+        let t = setup();
+        let src = t.plat.root.join("src-game");
+        fs::create_dir_all(src.join("_CommonRedist/2022")).unwrap();
+        fs::write(src.join("game.exe"), pe(true, &["KERNEL32.dll", "engine.dll", "VCRUNTIME140.dll"])).unwrap();
+        fs::write(src.join("engine.dll"), pe(true, &["kernel32.dll", "MSVCP140.dll"])).unwrap();
+        fs::write(src.join("_CommonRedist/2022/VC_redist.x64.exe"), pe(true, &[])).unwrap();
+        t.store.add_app("game", &src, Some("game.exe"), AppKind::Windows).unwrap();
+        let system32 = t.plat.local("C:\\Windows\\System32");
+        fs::create_dir_all(&system32).unwrap();
+        fs::write(system32.join("kernel32.dll"), pe(true, &[])).unwrap();
+        // (A 32-bit file of that name is no help to a 64-bit program.)
+        fs::create_dir_all(t.plat.local("C:\\Windows\\SysWOW64")).unwrap();
+        fs::write(t.plat.local("C:\\Windows\\SysWOW64\\vcruntime140.dll"), pe(false, &[])).unwrap();
+        let mut p = t.store.load_profile("game").unwrap();
+        p.display.mode = DisplayMode::Native;
+
+        assert_eq!(t.launch(&p).unwrap().clue, None, "it ended well");
+        t.plat.with(|s| s.ends_with = 1);
+        assert_eq!(t.launch(&p).unwrap().clue, None, "an error of its own");
+        t.plat.with(|s| s.ends_with = DLL_NOT_FOUND);
+        let clue = t.launch(&p).unwrap().clue.unwrap();
+        assert!(clue.starts_with("VCRUNTIME140.dll and MSVCP140.dll are missing") && clue.contains("_CommonRedist/2022/VC_redist.x64.exe"), "{clue}");
+
+        // The setup put them into the box, in the box's own copy of the system folder.
+        let tid = t.store.title_id("game").unwrap();
+        for dll in ["vcruntime140.dll", "msvcp140.dll"] {
+            let copy = t.plat.local(&winpath::box_copy_path(&format!("C:\\Sandbox\\alice\\zts_{tid}"), &format!("C:\\Windows\\System32\\{dll}")).unwrap());
+            fs::create_dir_all(copy.parent().unwrap()).unwrap();
+            fs::write(copy, pe(true, &[])).unwrap();
+        }
+        assert_eq!(t.launch(&p).unwrap().clue, None, "nothing is missing any more: the code is all that is known");
+    }
+
+    /// A game too big for the system drive: the store, the box and what an installer unpacks are all on the other one.
+    #[test]
+    fn a_title_on_another_drive_runs_with_its_box_there() {
+        let plat = TestPlatform::new();
+        plat.with(|s| {
+            s.more_drives = true;
+            s.store_drive = Some('D');
+        });
+        let root = crate::drives::root_on(&plat.host().unwrap(), 'D');
+        fs::create_dir_all(plat.local(&root)).unwrap();
+        fs::create_dir_all(plat.local("D:\\Big Games")).unwrap();
+        fs::write(plat.local("D:\\Big Games\\save.dat"), b"the user's own").unwrap();
+        let backend = SandboxieBackend::new(plat.clone()).with_zts_home(Some(root.clone()));
+        let store = backend.open_store(Some(&root), StoreAccess::Mutating).unwrap();
+        let src = plat.root.join("src-demo");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("Game.exe"), b"MZ").unwrap();
+        store.add_app("demo", &src, Some("Game.exe"), AppKind::Windows).unwrap();
+        let t = T { plat, backend, store };
+        let tid = t.store.title_id("demo").unwrap();
+        t.launch(&t.profile()).unwrap();
+        let cfg = t.plat.sys.with(|s| s.written.clone()).unwrap();
+        assert_eq!(cfg.value("FileRootPath"), Some(format!("D:\\Sandbox\\alice\\zts_{tid}").as_str()));
+        assert!(cfg.values("WriteFilePath").any(|v| v == "D:\\Big Games"), "{:#?}", cfg.settings);
+        let spec = t.plat.with(|s| s.launches.last().cloned()).unwrap();
+        assert_eq!(spec.exe, format!("{root}\\apps\\{tid}\\app\\files\\Game.exe"));
+        assert_eq!(boxcfg::box_root(&t.plat.host().unwrap(), &tid), cfg.box_root);
+    }
+
+    /// A setup writes start-up entries while it works; frozen there, it leaves half a game. What is played is stopped.
+    #[test]
+    fn a_start_up_entry_stops_a_game_but_not_an_installer() {
+        let applied = |file: &str| {
+            let t = setup();
+            fs::create_dir_all(t.box_copy(file).parent().unwrap()).unwrap();
+            fs::write(t.box_copy(file), b"MZ").unwrap();
+            let mut p = t.profile();
+            p.app.program = Some(file.into());
+            p.policy.on_exec = Action::Log;
+            t.plat.with(|s| s.monitor_events = vec![BehaviorEvent::PersistenceWrite { path: "machine\\Run: tool = C:\\tool.exe".into(), location: "box-run-key".into() }]);
+            t.launch(&p).unwrap();
+            let entry = t.alerts().into_iter().find(|r| matches!(r.body.event, BehaviorEvent::PersistenceWrite { .. })).unwrap();
+            entry.body.applied
+        };
+        assert_eq!(applied("C:\\Game\\_CommonRedist\\VC_redist.x64.exe"), "logged");
+        assert!(applied("C:\\Game\\game.exe").contains("frozen"));
     }
 
     /// Start.exe cannot hand on a folder of more than 125 characters: it stops with a message and the game never starts.

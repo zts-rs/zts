@@ -66,12 +66,27 @@ pub struct HostInfo {
     /// What the user's Windows starts for `http` and `https` links (`...\UrlAssociations\http\UserChoice`), as checked
     /// by [`link_class_from_registry`].
     pub link_classes: Vec<String>,
+    /// The programs of the browsers installed here (`...\Clients\StartMenuInternet`), as checked by
+    /// [`browser_from_registry`].
+    pub browsers: Vec<String>,
 }
 
 /// A program id (`MSEdgeHTM`) that may name a key below `HKCU\Software\Classes`, or `None` for anything else.
 pub fn link_class_from_registry(raw: &str) -> Option<String> {
     let ok = !raw.is_empty() && raw.len() <= 128 && raw.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b));
     ok.then(|| raw.to_string())
+}
+
+/// The program that the command a browser registered for itself starts, as a drive path, or `None` for anything else.
+pub fn browser_from_registry(raw: &str) -> Option<String> {
+    let raw = raw.trim();
+    let end = |s: &str| s.to_ascii_lowercase().find(".exe").map(|i| i + 4);
+    let program = match raw.strip_prefix('"') {
+        Some(quoted) => quoted.split('"').next()?,
+        None => &raw[..end(raw)?],
+    };
+    zts_core::profile::validate_windows_path(program).ok()?;
+    (end(program) == Some(program.len())).then(|| program.to_string())
 }
 
 /// The folder a `SteamPath` value names, as a drive path with backslashes, or `None` when the value is no folder
@@ -336,6 +351,17 @@ mod tests {
         // A drive root would close the whole drive; anything that is not a drive path names no folder zts can close.
         for bad in ["", "C:/", "C:\\", "steam", "\\\\server\\share\\Steam", "C:/Steam/../Windows", "C:Steam", "\\\\?\\C:\\Steam"] {
             assert_eq!(steam_dir_from_registry(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_browser_is_found_by_the_command_it_registered() {
+        let edge = "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe";
+        for ok in [format!("\"{edge}\""), edge.to_string(), format!("\"{edge}\" --single-argument %1"), format!(" {edge} -new")] {
+            assert_eq!(browser_from_registry(&ok).as_deref(), Some(edge), "{ok}");
+        }
+        for bad in ["", "msedge.exe", "\"\"", "C:\\Program Files\\Browser", "\\\\server\\b.exe", "C:\\a\\..\\b.exe", "C:\\a*.exe", "\"C:\\Program Files\\b.exe.dll\""] {
+            assert_eq!(browser_from_registry(bad), None, "{bad}");
         }
     }
 

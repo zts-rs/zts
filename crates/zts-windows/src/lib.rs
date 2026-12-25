@@ -10,6 +10,7 @@ pub mod capture;
 pub mod cleanup;
 pub mod control;
 pub mod ctl;
+pub mod drives;
 pub mod folders;
 pub mod freeze;
 pub mod helpers;

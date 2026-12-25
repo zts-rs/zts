@@ -18,6 +18,22 @@ pub fn norm(p: &str) -> String {
     s
 }
 
+/// The spelling Windows opens `p` by: `\Device\…` through `\\?\GLOBALROOT`, and a path that is too long for the usual
+/// spelling with `\\?\` before it.
+pub fn openable(p: &str) -> String {
+    /// 260 with the NUL, 12 less for a folder that is to hold an 8.3 name, and a few for what a caller adds (`\*`).
+    const USUAL: usize = 240;
+    if p.starts_with("\\Device\\") {
+        return format!("\\\\?\\GLOBALROOT{p}");
+    }
+    let b = p.as_bytes();
+    let on_a_drive = b.len() > 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'\\' | b'/');
+    if on_a_drive && p.encode_utf16().count() >= USUAL && !p.split(['\\', '/']).any(|part| part == "." || part == "..") {
+        return format!("\\\\?\\{}", p.replace('/', "\\"));
+    }
+    p.to_string()
+}
+
 fn is_drive_root(p: &str) -> bool {
     let b = p.as_bytes();
     b.len() == 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\'
@@ -119,5 +135,22 @@ mod tests {
         );
         assert_eq!(norm("C:\\"), "C:\\");
         assert_eq!(norm("C:\\a\\"), "C:\\a");
+    }
+
+    /// Games have folders in folders, and the store's own path comes before them. Windows refuses a path of 260 characters
+    /// (248 for a folder) unless it is spelled `\\?\`, and then takes it exactly as written.
+    #[test]
+    fn a_long_path_is_spelled_so_that_windows_takes_it() {
+        let deep = |n: usize| format!("C:\\zts\\{}", "x".repeat(n - 7));
+        assert_eq!(openable("C:\\zts\\app"), "C:\\zts\\app");
+        assert_eq!(openable(&deep(239)), deep(239));
+        assert_eq!(openable(&deep(240)), format!("\\\\?\\{}", deep(240)));
+        let mixed = format!("C:\\zts/{}\\a/b.dat", "x".repeat(300));
+        assert_eq!(openable(&mixed), format!("\\\\?\\{}", mixed.replace('/', "\\")));
+        assert_eq!(openable("\\Device\\HarddiskVolume3\\x"), "\\\\?\\GLOBALROOT\\Device\\HarddiskVolume3\\x");
+        // spelled already, not on a drive, or with a part that only the usual spelling resolves: left alone
+        for other in [format!("\\\\?\\{}", deep(300)), format!("\\\\server\\{}", "x".repeat(300)), format!("C:\\a\\..\\{}", "x".repeat(300))] {
+            assert_eq!(openable(&other), other);
+        }
     }
 }

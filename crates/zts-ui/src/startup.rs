@@ -63,7 +63,7 @@ fn target_for(args: impl IntoIterator<Item = OsString>, windows: bool) -> Target
     let Ok(metadata) = std::fs::symlink_metadata(&path) else {
         return Target::Refused(format!("{} was not found, so it was not added.", path.display()));
     };
-    if metadata.is_dir() {
+    if metadata.is_dir() || metadata.is_symlink() {
         return Target::Open(path);
     }
     if !metadata.is_file() {
@@ -158,6 +158,19 @@ mod tests {
             out.push(part);
         }
         out.to_str().unwrap().to_owned()
+    }
+
+    /// What it leads to is the import's to find and to judge.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_is_passed_on() {
+        let dir = scratch("link");
+        std::os::unix::fs::symlink(dir.join("other drive"), dir.join("Game")).unwrap();
+        let link = dir.join("Game");
+        for windows in [true, false] {
+            assert_eq!(target_for(args(&[link.to_str().unwrap()]), windows), Target::Open(link.clone()));
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

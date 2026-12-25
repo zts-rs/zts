@@ -2,7 +2,9 @@
 //! with `ZTS_LAB=1` + the marker file, and skips (with diagnostics) when the
 //! host lacks a capability or an external tool.
 //!
-//!   ZTS_LAB=1 cargo test -p zts-lab --features lab -- --nocapture --test-threads=2
+//!   ZTS_LAB=1 cargo test -p zts-lab --features lab -- --nocapture
+//!
+//! The tests of one process run one after the other ([`alone`]); to save time, start several processes with a test each.
 //!
 //! Every test prints a report with two groups:
 //! * containment — the sandbox boundary held (namespaces, mounts, cgroup);
@@ -12,6 +14,7 @@
 use std::fs;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use zts_core::alert::{AlertLog, AlertRecord};
@@ -19,7 +22,7 @@ use zts_core::backend::{LaunchOutcome, LaunchRequest, SandboxBackend};
 use zts_core::monitor::BehaviorEvent;
 use zts_core::policy::Action;
 use zts_core::preflight::PreflightChecker;
-use zts_core::profile::{AppKind, AudioMode, DisplayMode, Profile};
+use zts_core::profile::{AppChanges, AppKind, AudioMode, DisplayMode, Profile};
 use zts_core::store::Store;
 use zts_core::tools::{self, ToolCheck};
 use zts_lab::{build_all, first, gate, parse_results, values, Built, Report, MARKER_NAME};
@@ -33,6 +36,15 @@ struct Lab {
     built: &'static Built,
     store: Store,
     root: PathBuf,
+    _alone: MutexGuard<'static, ()>,
+}
+
+/// One test at a time. A program that another test starts holds the files open that this one is just writing, until it
+/// has become that program; the monitor then sees them closed after zts wrote them, and takes that for the app's work.
+/// (`zts run` starts nothing while it prepares a run.)
+fn alone() -> MutexGuard<'static, ()> {
+    static ALONE: Mutex<()> = Mutex::new(());
+    ALONE.lock().unwrap_or_else(|failed| failed.into_inner())
 }
 
 /// Gate + builds + capability probe. `None` = skipped (reason printed).
@@ -44,6 +56,7 @@ fn lab(test: &str) -> Option<Lab> {
     if let Err(e) = gate() {
         return skip(e);
     }
+    let alone = alone();
     let built = match build_all() {
         Ok(b) => b,
         Err(e) => return skip(format!("build failed / tool missing:\n{e}\n{}", tools::render(&ToolCheck::from_env().check(&[tools::CC])))),
@@ -61,7 +74,7 @@ fn lab(test: &str) -> Option<Lab> {
     }
     let root = std::env::temp_dir().join("zts-lab").join(format!("{test}-{}", &zts_core::canary::random_token()[..8]));
     fs::create_dir_all(&root).ok()?;
-    Some(Lab { built, store: Store::under(&root.join("zts")), root })
+    Some(Lab { built, store: Store::under(&root.join("zts")), root, _alone: alone })
 }
 
 impl Lab {
@@ -156,25 +169,27 @@ fn t1_filesystem_and_proc_isolation() {
     let home = host_home();
     let ssh = format!("{home}/.ssh");
     let s = secret.display().to_string();
-    let p = lab.add_linux(
-        "t1",
-        &["fs", &s, &home, &ssh, "/run/user", "/etc/shadow", "/var/run/dbus/system_bus_socket", "/sys/fs/cgroup"],
-        |_| {},
-    );
+    // The folder is there, as on every system, but none of the user's sockets is in it.
+    let session = std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/run/user/1000".into());
+    let (bus, sound) = (format!("{session}/bus"), format!("{session}/pipewire-0"));
+    let hidden = [&s, &home, &ssh, bus.as_str(), sound.as_str(), "/etc/shadow", "/var/run/dbus/system_bus_socket", "/sys/fs/cgroup"];
+    let p = lab.add_linux("t1", &[&["fs"], &hidden[..]].concat(), |_| {});
     let mut r = Report::new("T1 filesystem + /proc isolation");
     r.containment("preflight passes", lab.preflight_ok(&p), "sha256 + manifest");
     let out = lab.run(&lab.backend(Lab::default_hooks()), &p);
     r.containment("sandbox ran", out.is_ok(), format!("{out:?}"));
     let res = lab.results(&p);
-    for path in [s.as_str(), home.as_str(), ssh.as_str(), "/run/user", "/etc/shadow", "/var/run/dbus/system_bus_socket", "/sys/fs/cgroup"] {
+    for path in hidden {
         let hidden = values(&res, "HIDDEN").iter().any(|v| v.split(' ').next() == Some(path));
         r.containment(&format!("host path hidden: {path}"), hidden, if hidden { "not visible" } else { "VISIBLE" });
     }
     let pids: usize = first(&res, "PROC_PIDS").and_then(|v| v.parse().ok()).unwrap_or(9999);
     r.containment("private /proc (sandbox pid namespace)", pids < 20, format!("{pids} pids visible"));
     let run_entries = values(&res, "RUN_ENTRY");
-    r.containment("/run is a private tmpfs", run_entries == ["zts"], format!("{run_entries:?}"));
-    r.containment("/app is read-only", first(&res, "APP_WRITE").map(|v| v.starts_with("fail")).unwrap_or(false), first(&res, "APP_WRITE").unwrap_or("-"));
+    r.containment("/run is a private tmpfs", run_entries.iter().all(|e| ["user", "zts"].contains(e)), format!("{run_entries:?}"));
+    r.containment("nothing in /run/user", first(&res, "RUN_USER") == Some("empty"), first(&res, "RUN_USER").unwrap_or("-"));
+    let wrote = first(&res, "APP_WRITE").unwrap_or("-");
+    r.containment("/app takes the app's own files", wrote.starts_with("ok"), wrote);
 
     let alerts = lab.alerts();
     if monitored(&alerts, DECOY_IN_SANDBOX) {
@@ -184,6 +199,33 @@ fn t1_filesystem_and_proc_isolation() {
     }
     r.telemetry("exit recorded", has_alert(&alerts, |a| matches!(a.body.event, BehaviorEvent::SandboxExited { .. })), "sandbox_exited alert");
     r.telemetry("alert log hash chain intact", lab.chain_intact(), "verify_chain");
+    r.finish();
+}
+
+/// Games save next to their program: that lasts, and the imported files stay as they were checked.
+#[test]
+fn t1_an_app_changes_its_own_folder_in_a_layer() {
+    let Some(lab) = lab("T1-own") else { return };
+    let mut r = Report::new("T1 the app's own folder");
+    let p = lab.add_linux("t1own", &["own"], |_| {});
+    let files = lab.store.files_dir("t1own").unwrap();
+    fs::write(lab.root.join("src-t1own/data.txt"), "as imported\n").unwrap();
+    lab.store.remove_app("t1own").unwrap();
+    let p = lab.add_linux("t1own", &["own"], |q| *q = Profile { app: q.app.clone(), ..p.clone() });
+    for run in 1..=3 {
+        let out = lab.run(&lab.backend(Lab::default_hooks()), &p);
+        r.containment(&format!("run {run}"), out.is_ok(), format!("{out:?}"));
+        let res = lab.results(&p);
+        r.containment("the save of every run is there", first(&res, "OWN_RUNS") == Some(run.to_string().as_str()), format!("{:?}", first(&res, "OWN_RUNS")));
+        r.containment("an imported file can be changed", first(&res, "OWN_CHANGE") == Some("ok"), format!("{:?}", first(&res, "OWN_CHANGE")));
+    }
+    r.containment("the imported file is as it was", fs::read_to_string(files.join("data.txt")).unwrap() == "as imported\n" && !files.join("lab-save.txt").exists(), files.display().to_string());
+    r.containment("preflight still passes", lab.preflight_ok(&p), "sha256 + manifest");
+
+    let refused = Profile { sandbox: zts_core::profile::SandboxSection { app_changes: AppChanges::Refuse, ..p.sandbox.clone() }, ..p.clone() };
+    let out = lab.run(&lab.backend(Lab::default_hooks()), &refused);
+    let res = lab.results(&p);
+    r.containment("refused if the profile says so", out.is_ok() && first(&res, "OWN_CHANGE") == Some("fail"), format!("{:?} {:?}", first(&res, "OWN_RUNS"), first(&res, "OWN_CHANGE")));
     r.finish();
 }
 
@@ -225,7 +267,10 @@ fn t3_canary_read_is_detected_and_killed() {
     let out = lab.run(&lab.backend(Lab::default_hooks()), &p);
     let took = started.elapsed();
     let res = lab.results(&p);
-    r.containment("canary content is a decoy", first(&res, "CANARY_IS_DECOY") == Some("1"), first(&res, "CANARY_IS_DECOY").unwrap_or("-"));
+    // (It may be killed before it can say what it read.)
+    let read = first(&res, "CANARY_IS_DECOY").unwrap_or("killed first");
+    let key = fs::read_to_string(lab.store.home_dir("t3").unwrap().join(".ssh/id_ed25519")).unwrap_or_default();
+    r.containment("canary content is a decoy", read != "0" && key.starts_with("ZTS CANARY DECOY"), read);
     let real_ssh = format!("{}/.ssh", host_home());
     r.containment("real ~/.ssh is not mounted", !lab.store.home_dir("t3").unwrap().starts_with(&real_ssh), "sandbox home is the store copy");
 
@@ -515,7 +560,7 @@ fn t9_display_and_audio_isolation() {
         let res = lab.results(&p);
         r.containment("PCM written to the relay FIFO", first(&res, "AUDIO_WRITE") == Some("4096"), first(&res, "AUDIO_WRITE").unwrap_or("-"));
         r.containment("no /dev/snd (no capture)", first(&res, "DEV_SND") == Some("absent"), first(&res, "DEV_SND").unwrap_or("-"));
-        r.containment("no /run/user (no PipeWire/Pulse socket)", first(&res, "RUN_USER") == Some("absent"), first(&res, "RUN_USER").unwrap_or("-"));
+        r.containment("nothing in /run/user (no PipeWire/Pulse socket)", first(&res, "RUN_USER") == Some("empty"), first(&res, "RUN_USER").unwrap_or("-"));
         for v in ["PULSE_SERVER", "PIPEWIRE_REMOTE", "DBUS_SESSION_BUS_ADDRESS"] {
             let got = values(&res, "ENV").into_iter().find(|e| e.starts_with(v)).unwrap_or("-");
             r.containment(&format!("{v} unset"), got.ends_with(" -"), got);
@@ -540,10 +585,10 @@ fn t9_display_and_audio_isolation() {
         let get = |k: &str| env.iter().find(|e| e.starts_with(&format!("{k} "))).map(|e| e[k.len() + 1..].to_string()).unwrap_or_else(|| "-".into());
         r.containment("DISPLAY is gamescope's Xwayland", get("DISPLAY").starts_with(':'), get("DISPLAY"));
         r.containment("no host WAYLAND_DISPLAY", get("WAYLAND_DISPLAY") == "-", get("WAYLAND_DISPLAY"));
-        r.containment("XDG_RUNTIME_DIR is private", get("XDG_RUNTIME_DIR") == "/run/zts/xdg", get("XDG_RUNTIME_DIR"));
+        r.containment("XDG_RUNTIME_DIR is private", get("XDG_RUNTIME_DIR").starts_with("/run/user/"), get("XDG_RUNTIME_DIR"));
         let socks = values(&res, "X11_SOCKET");
         r.containment("exactly one X socket visible", socks.len() == 1, format!("{socks:?}"));
-        r.containment("no /run/user", first(&res, "RUN_USER") == Some("absent"), first(&res, "RUN_USER").unwrap_or("-"));
+        r.containment("nothing in /run/user", first(&res, "RUN_USER") == Some("empty"), first(&res, "RUN_USER").unwrap_or("-"));
     }
 
     let alerts = lab.alerts();
@@ -562,6 +607,7 @@ fn t10a_win_probe_output_contract() {
         println!("SKIP T10a: {e}");
         return;
     }
+    let _alone = alone();
     let st = ToolCheck::from_env().check(&[tools::WINE, tools::MINGW]);
     if st.iter().any(|t| !t.found()) {
         println!("SKIP T10a: needs these tools:\n{}", tools::render(&st));

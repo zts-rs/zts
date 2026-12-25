@@ -96,3 +96,12 @@ fn the_linux_button_does_not_lead_to_the_windows_zip() {
     let button = page.lines().find(|l| l.contains("#i-linux") && l.contains("class=\"btn")).expect("a Linux button");
     assert!(!button.contains("/releases/"), "{button}");
 }
+
+/// systemd-run names a scope after its own process. `systemd-run --scope zts run app` keeps that process, so the scope
+/// of `zts` got the name of the one it was already in: "Unit run-p….scope was already loaded".
+#[test]
+fn the_linux_command_names_its_scope_itself() {
+    let script = read("scripts/zts-linux");
+    let call = script.lines().find(|l| l.contains("systemd-run")).expect("a systemd-run call");
+    assert!(call.contains("--unit=\"zts-run-$$-$RANDOM$RANDOM\""), "{call}");
+}

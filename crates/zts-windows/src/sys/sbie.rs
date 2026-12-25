@@ -1,6 +1,6 @@
 //! Sandboxie-Plus: install folder (from the `SbieSvc` service entry, which only
 //! admins can change), Authenticode check, `SbieDll.dll` loaded by full path,
-//! box settings written with `SbieIni.exe` and read back from the driver.
+//! box settings written through Sandboxie's service (or `SbieIni.exe`) and read back from the driver.
 //!
 //! The `SbieApi_*` signatures, the `CONF_GET_*` flags and the monitor record
 //! layout follow the Sandboxie-Plus 1.19.1 sources (`core/dll/sbieapi.c`,
@@ -27,7 +27,7 @@ use windows_sys::Win32::System::Services::{CloseServiceHandle, OpenSCManagerW, O
 
 use super::{from_wide, wide};
 use crate::audit::AppliedConfig;
-use crate::boxcfg::BoxConfig;
+use crate::boxcfg::{BoxConfig, IniOp};
 use crate::ctl::SbieCtl;
 use crate::monitors::{SbieTraceSource, TraceRecord};
 use crate::wire;
@@ -42,6 +42,9 @@ type QueryConf = unsafe extern "system" fn(*const u16, *const u16, u32, *mut c_v
 type ReloadConf = unsafe extern "system" fn(u32, u32) -> i32;
 type EnumProcessEx = unsafe extern "system" fn(*const u16, u8, u32, *mut u32, *mut u32) -> i32;
 type QueryProcess = unsafe extern "system" fn(HANDLEISH, *mut u16, *mut u16, *mut u16, *mut u32) -> i32;
+/// `MSG_HEADER *SbieDll_CallServer(MSG_HEADER *req)`: length and status first, the answer is freed with `SbieDll_FreeMem`.
+type CallServer = unsafe extern "system" fn(*const u32) -> *mut u32;
+type FreeMem = unsafe extern "system" fn(*mut c_void);
 /// `SbieApi_MonitorGetEx(ULONG *Type, ULONG *Pid, ULONG *Tid, WCHAR Name[256])`.
 type MonitorGetEx = unsafe extern "system" fn(*mut u32, *mut u32, *mut u32, *mut u16) -> i32;
 /// `SbieApi_MonitorControl(ULONG *NewState, ULONG *OldState)`.
@@ -178,6 +181,7 @@ pub struct Sbie {
     query_process: QueryProcess,
     monitor_get: Option<MonitorGetEx>,
     monitor_control: Option<MonitorControl>,
+    call_server: Option<(CallServer, FreeMem)>,
     /// One trace read at a time (the log itself is shared by the whole session).
     monitor_lock: Mutex<()>,
     _dll: HMODULE,
@@ -217,6 +221,7 @@ impl Sbie {
             query_process: proc_addr(dll, "SbieApi_QueryProcess")?,
             monitor_get: proc_addr(dll, "SbieApi_MonitorGetEx").ok(),
             monitor_control: proc_addr(dll, "SbieApi_MonitorControl").ok(),
+            call_server: proc_addr(dll, "SbieDll_CallServer").ok().zip(proc_addr(dll, "SbieDll_FreeMem").ok()),
             monitor_lock: Mutex::new(()),
             dir,
             _dll: dll,
@@ -239,6 +244,40 @@ impl Sbie {
         match run_tool(&self.sbieini_exe(), &args, Duration::from_secs(30), &std::sync::atomic::AtomicBool::new(false), log)? {
             0 => Ok(()),
             c => Err(io::Error::other(format!("SbieIni {} exited with {c}", args.join(" ")))),
+        }
+    }
+
+    /// Send `ops` to Sandboxie's service itself (what `SbieIni.exe` does with one of them), so that it saves
+    /// `Sandboxie.ini` and reloads the driver once, after the last. The calls have no time limit of their own: they run on
+    /// a thread that is left behind if the service does not answer, and the launch is refused.
+    fn send_changes(&self, (call, free): (CallServer, FreeMem), box_name: &str, ops: &[IniOp]) -> io::Result<()> {
+        let requests = ops
+            .iter()
+            .enumerate()
+            .map(|(i, op)| wire::ini_request(box_name, op, i + 1 == ops.len()))
+            .collect::<Result<Vec<_>, String>>()
+            .map_err(io::Error::other)?;
+        let send = move || {
+            requests.iter().try_for_each(|r| {
+                // SAFETY: `r` is a whole message whose first word is its length; the answer starts with its length and
+                // status, and is freed the way the DLL asks for.
+                let status = unsafe {
+                    let answer = call(r.as_ptr());
+                    if answer.is_null() {
+                        return Err("Sandboxie's service did not take a box setting (is it running?)".to_string());
+                    }
+                    let status = *answer.add(1);
+                    free(answer as *mut c_void);
+                    status
+                };
+                wire::ini_answer(status)
+            })
+        };
+        let deadline = Instant::now() + SETTINGS_WAIT;
+        match crate::capture::bounded(send, || Instant::now() >= deadline, Duration::from_millis(50)) {
+            Ok(r) => r.map_err(io::Error::other),
+            Err(crate::capture::BoundedEnd::Cancelled) => Err(io::Error::new(io::ErrorKind::TimedOut, format!("Sandboxie's service did not save the box settings in {} s", SETTINGS_WAIT.as_secs()))),
+            Err(crate::capture::BoundedEnd::Panicked) => Err(io::Error::other("the thread that writes the box settings ended")),
         }
     }
 
@@ -327,16 +366,14 @@ impl SbieCtl for Sbie {
     fn write_box(&self, cfg: &BoxConfig, same: &dyn Fn(&str, &str, &str) -> bool, log: &dyn crate::ctl::HelperLog) -> io::Result<()> {
         // Read raw unexpanded INI values so incremental `delete` matches exact stored lines; after `reload`,
         // `read_applied` reads the expanded driver view and audits every single rule.
-        let old = self.raw_section(&cfg.name)?;
-        for op in crate::boxcfg::plan_box_write(&old, cfg, same) {
-            match &op {
-                crate::boxcfg::IniOp::Set(k, v) => self.sbieini(&["set", &cfg.name, k, v], log)?,
-                crate::boxcfg::IniOp::Append(k, v) => self.sbieini(&["append", &cfg.name, k, v], log)?,
-                crate::boxcfg::IniOp::Delete(k, v) => self.sbieini(&["delete", &cfg.name, k, v], log)?,
-                crate::boxcfg::IniOp::Clear(k) => self.sbieini(&["set", &cfg.name, k, ""], log)?,
-            }
-        }
-        Ok(())
+        let left = || Ok(crate::boxcfg::plan_box_write(&self.raw_section(&cfg.name)?, cfg, same));
+        let together = self.call_server.map(|c| move |ops: &[IniOp]| self.send_changes(c, &cfg.name, ops));
+        crate::boxcfg::write_changes(left, together.as_ref().map(|t| t as crate::boxcfg::SendAll<'_>), |op| match op {
+            IniOp::Set(k, v) => self.sbieini(&["set", &cfg.name, k, v], log),
+            IniOp::Append(k, v) => self.sbieini(&["append", &cfg.name, k, v], log),
+            IniOp::Delete(k, v) => self.sbieini(&["delete", &cfg.name, k, v], log),
+            IniOp::Clear(k) => self.sbieini(&["set", &cfg.name, k, ""], log),
+        })
     }
 
     fn reload(&self) -> io::Result<()> {
@@ -410,6 +447,9 @@ impl SbieCtl for Sbie {
         super::proc::end_pinned(pid, box_name, || self.process_box(pid))
     }
 }
+
+/// How long Sandboxie's service gets for all settings of a box (one save and one reload; a tenth of a second is usual).
+const SETTINGS_WAIT: Duration = Duration::from_secs(60);
 
 /// How long Sandboxie's control program gets to come up when none runs.
 const CONTROL_PROGRAM_WAIT: Duration = Duration::from_secs(20);

@@ -129,6 +129,8 @@ button:disabled { cursor: default; color: #c1bec1; background: #343438; border-c
 }
 .heading .primary { min-height: 42px; padding-inline: 18px; }
 .heading .icon { stroke-width: 2.25; }
+.drive { display: flex; align-items: center; gap: 10px; margin-bottom: 18px; }
+.drive select { width: auto; }
 .cards {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(min(280px, 100%), 1fr));
@@ -298,10 +300,12 @@ input[type="checkbox"]:checked::before {
 #app-executable, #import:has(form:not([hidden])) #selection, #timeline time {
   font: 13px/1.5 var(--mono);
 }
-#app-executable:read-only { color: var(--muted); }
+fieldset { display: grid; gap: 8px; min-width: 0; margin: 0; padding: 0; border: 0; }
+legend { padding: 0 0 5px; font-size: 14px; color: var(--muted); }
+#start-choices { max-height: min(264px, 32vh); }
 #add-app { margin-top: 4px; min-height: 40px; }
 .feedback[data-tone="good"] { color: var(--ice); }
-.feedback[data-tone="bad"] { color: var(--warning); }
+.feedback[data-tone="bad"], .feedback[data-tone="warn"] { color: var(--warning); }
 #recheck { margin-top: 20px; }
 .card-program { font: 13px/1.5 var(--mono); overflow-wrap: anywhere; }
 

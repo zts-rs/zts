@@ -234,7 +234,8 @@ impl CaptureThread {
             if left.is_zero() {
                 return match self.rx.try_recv() {
                     Ok(r) => r,
-                    Err(_) => self.finish(Duration::ZERO),
+                    // (The reader is cancelled and joined first: nobody can connect after this was said.)
+                    Err(_) => self.finish(Duration::ZERO).map_err(|e| if state.connected() { e } else { io::Error::new(io::ErrorKind::NotConnected, "the probe never connected") }),
                 };
             }
             match self.rx.recv_timeout(left.min(Duration::from_millis(10))) {
@@ -671,7 +672,7 @@ mod tests {
         let (ct, cancelled) = slow(Duration::from_secs(30));
         let started = Instant::now();
         let e = ct.finish_after_launcher(&deadline, Instant::now(), &state).unwrap_err();
-        assert_eq!(e.kind(), io::ErrorKind::TimedOut, "{e}");
+        assert_eq!(e.kind(), io::ErrorKind::NotConnected, "{e}");
         assert!(started.elapsed() < Duration::from_secs(5), "only the grace was waited: {:?}", started.elapsed());
         assert!(cancelled.load(Ordering::SeqCst), "the reader was cancelled");
     }

@@ -66,6 +66,14 @@ fn run(cmd: &mut Command) -> Result<(), String> {
     }
 }
 
+/// Let `make` write a program somewhere, and put it at `to` in one step: another process of the lab
+/// may be copying or starting the one that is there now.
+fn put(to: &Path, make: impl FnOnce(&Path) -> Result<(), String>) -> Result<(), String> {
+    let new = to.with_extension(format!("{}.new", std::process::id()));
+    make(&new)?;
+    std::fs::rename(&new, to).map_err(|e| format!("{}: {e}", to.display()))
+}
+
 /// Build `zts`, `zts-init` (separate target dir, so it never waits on the
 /// lock held by the running `cargo test`) and the Linux decoy. Once per process.
 pub fn build_all() -> Result<&'static Built, String> {
@@ -83,7 +91,7 @@ pub fn build_all() -> Result<&'static Built, String> {
             .find("cc")
             .ok_or("cc not found (install gcc) — needed to build the lab decoy")?;
         let decoy = work.join("zts-decoy");
-        run(Command::new(cc).args(["-O2", "-Wall", "-o"]).arg(&decoy).arg(lab_dir().join("decoys/decoy.c")))?;
+        put(&decoy, |new| run(Command::new(cc).args(["-O2", "-Wall", "-o"]).arg(new).arg(lab_dir().join("decoys/decoy.c"))))?;
         Ok(Built { zts: bins.join("debug/zts"), zts_init: bins.join("debug/zts-init"), decoy })
     })
     .as_ref()
@@ -96,7 +104,7 @@ pub fn build_win_decoy() -> Result<PathBuf, String> {
         .find(zts_core::tools::MINGW.binary)
         .ok_or("x86_64-w64-mingw32-gcc not found")?;
     let out = work_dir().join("win_decoy.exe");
-    run(Command::new(gcc).args(["-O2", "-o"]).arg(&out).arg(lab_dir().join("decoys/win_decoy.c")).arg("-lws2_32"))?;
+    put(&out, |new| run(Command::new(gcc).args(["-O2", "-o"]).arg(new).arg(lab_dir().join("decoys/win_decoy.c")).arg("-lws2_32")))?;
     Ok(out)
 }
 
@@ -107,11 +115,13 @@ pub fn build_win_probe() -> Result<PathBuf, String> {
         .ok_or("x86_64-w64-mingw32-gcc not found")?;
     std::fs::create_dir_all(work_dir()).map_err(|e| e.to_string())?;
     let out = work_dir().join("zts-probe.exe");
-    run(Command::new(gcc)
-        .args(["-O2", "-Wall", "-Wextra", "-Werror", "-municode", "-o"])
-        .arg(&out)
-        .arg(lab_dir().join("decoys/win_probe.c"))
-        .arg("-lws2_32"))?;
+    put(&out, |new| {
+        run(Command::new(gcc)
+            .args(["-O2", "-Wall", "-Wextra", "-Werror", "-municode", "-o"])
+            .arg(new)
+            .arg(lab_dir().join("decoys/win_probe.c"))
+            .arg("-lws2_32"))
+    })?;
     Ok(out)
 }
 
@@ -235,5 +245,22 @@ mod tests {
             assert!(gate().is_err());
         }
         assert!(marker_path().is_file(), "marker file must ship with the lab");
+    }
+
+    #[test]
+    fn a_program_being_built_again_can_still_be_copied_whole() {
+        let dir = std::env::temp_dir().join(format!("zts-lab-put-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let program = dir.join("program.exe");
+        std::fs::write(&program, "old").unwrap();
+        put(&program, |new| {
+            std::fs::write(new, "").unwrap();
+            assert_eq!(std::fs::read_to_string(&program).unwrap(), "old", "still whole while the new one is written");
+            std::fs::write(new, "new").map_err(|e| e.to_string())
+        })
+        .unwrap();
+        assert_eq!(std::fs::read_to_string(&program).unwrap(), "new");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

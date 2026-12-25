@@ -1,20 +1,103 @@
-//! Isolated display through a nested gamescope.
+//! Isolated display through a nested gamescope, or through an X server of the app's own where there is no gamescope
+//! ([`screens`]).
 //!
 //! gamescope runs *outside* the sandbox as a trusted host client; it starts
 //! `zts __display-child <spec>`, which looks up gamescope's own Xwayland
 //! display, binds only that one X socket into the sandbox and execs bwrap.
 //! The sandbox never sees the host Wayland socket, the host X server or
 //! anything else under `/run/user`. Abstract X sockets are unreachable
-//! because the sandbox has its own network namespace.
+//! because the sandbox has its own network namespace. That Xwayland is
+//! started without MIT-SHM, through which it would map the shared memory
+//! of the user's own programs for a client that names its number.
 
+use std::ffi::OsString;
+use std::io::{Read, Write};
+use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::fs::FileTypeExt;
+use std::os::unix::net::UnixStream;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use zts_core::profile::DisplaySection;
+use zts_core::tools::{self, ToolRequirement};
 use zts_core::{Result, ZtsError};
 
 pub const SUBCOMMAND: &str = "__display-child";
+pub const SERVER_SUBCOMMAND: &str = "__display-server";
+
+/// What the user's session can show windows of.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Session {
+    pub wayland: bool,
+    pub x11: bool,
+}
+
+impl Session {
+    pub fn from_env() -> Session {
+        let set = |name: &str| std::env::var_os(name).is_some_and(|v| !v.is_empty());
+        Session { wayland: set("WAYLAND_DISPLAY"), x11: set("DISPLAY") }
+    }
+}
+
+/// A program that shows the app on a display of its own, in one window of the user's session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Screen {
+    /// Scales the picture and gives the app a window manager: the best one for games.
+    Gamescope(PathBuf),
+    /// Xwayland or Xephyr as a plain X server ("rootful"). Several distributions have no gamescope package.
+    XServer(PathBuf),
+}
+
+/// What can be used on this computer, the best one first.
+pub fn screens(find: impl Fn(&str) -> Option<PathBuf>, session: Session) -> Vec<Screen> {
+    let server = |usable: bool, name: &str| usable.then(|| find(name)).flatten().map(Screen::XServer);
+    let all = [find("gamescope").map(Screen::Gamescope), server(session.wayland, "Xwayland"), server(session.x11, "Xephyr")];
+    all.into_iter().flatten().collect()
+}
+
+/// What to install where nothing of it is there. (gamescope is not everywhere to be had.)
+pub fn to_install(session: Session) -> ToolRequirement {
+    match session {
+        Session { wayland: true, .. } => tools::XWAYLAND,
+        Session { x11: true, .. } => tools::XEPHYR,
+        _ => tools::GAMESCOPE,
+    }
+}
+
+/// For `zts doctor`: whether an app can have a window here, and what shows it.
+pub fn check(screens: &[Screen], session: Session) -> (bool, String) {
+    match screens.first().map(Screen::name) {
+        Some("Xephyr") => (true, XEPHYR_IS_SLOW.into()),
+        Some("gamescope") => (true, "gamescope".into()),
+        Some(other) => (true, format!("{other} (gamescope is better for games, on systems that have it)")),
+        None if session == (Session { wayland: false, x11: false }) => (false, "no desktop here to show them on".into()),
+        None => (false, format!("nothing to show them with; install: {}", to_install(session).install_hint())),
+    }
+}
+
+pub const XEPHYR_IS_SLOW: &str = "Xephyr: 3D is slow in it; gamescope or signing in to a Wayland session is better for games";
+
+impl Screen {
+    pub fn name(&self) -> &str {
+        let (Screen::Gamescope(program) | Screen::XServer(program)) = self;
+        program.file_name().and_then(|n| n.to_str()).unwrap_or("?")
+    }
+
+    /// The command that opens it and has `zts` start what `spec_path` says in it.
+    pub fn argv(&self, d: &DisplaySection, zts: &Path, spec_path: &Path) -> Vec<String> {
+        let (zts, spec) = (zts.display().to_string(), spec_path.display().to_string());
+        match self {
+            Screen::Gamescope(program) => gamescope_argv(program, d, vec![zts, SUBCOMMAND.into(), spec]),
+            Screen::XServer(program) => {
+                let shape = if d.fullscreen { "fullscreen" } else { "window" };
+                vec![zts, SERVER_SUBCOMMAND.into(), spec, program.display().to_string(), d.width.to_string(), d.height.to_string(), shape.into()]
+            }
+        }
+    }
+}
 
 pub fn gamescope_argv(gamescope: &Path, d: &DisplaySection, child: Vec<String>) -> Vec<String> {
     let mut v = vec![
@@ -82,6 +165,171 @@ pub fn display_child_argv(spec: &DisplayChildSpec, display: &str) -> Result<Vec<
     Ok(argv)
 }
 
+/// The variable that tells gamescope (wlroots) which program to start as its X server; zts names itself.
+pub const XWAYLAND_VARIABLE: &str = "WLR_XWAYLAND";
+
+/// Whether this process was started by gamescope as its X server.
+pub fn is_xwayland_start(arg0: Option<OsString>, variable: Option<OsString>) -> bool {
+    variable.is_some() && arg0.is_some_and(|name| name == "Xwayland")
+}
+
+/// Becomes the real Xwayland, without the extension [`without_shared_memory`] is about. Returns only if it cannot.
+pub fn xwayland_main(args: impl IntoIterator<Item = OsString>) -> std::io::Error {
+    Command::new("Xwayland").args(xwayland_args(args)).env_remove(XWAYLAND_VARIABLE).exec()
+}
+
+fn xwayland_args(given: impl IntoIterator<Item = OsString>) -> Vec<OsString> {
+    given.into_iter().chain(["-extension", SHARED_MEMORY].map(Into::into)).collect()
+}
+
+const SHARED_MEMORY: &str = "MIT-SHM";
+
+/// How [`start_x_server`] starts `program`, whose `-help` is `help`: an option it does not know keeps it from starting.
+fn x_server_args(program: &Path, help: &str, width: u32, height: u32, fullscreen: bool, number_to: RawFd) -> Vec<String> {
+    let knows = |option: &str| help.lines().any(|l| l.split_whitespace().next() == Some(option));
+    let size = format!("{width}x{height}");
+    let mut args: Vec<String> = Vec::new();
+    if program.ends_with("Xephyr") {
+        args.extend(if fullscreen { vec!["-fullscreen".into()] } else { vec!["-screen".into(), size] });
+    } else {
+        if knows("-geometry") {
+            args.extend(["-geometry".into(), size]);
+        }
+        // A desktop that leaves the frame to the program (GNOME) shows none otherwise: no way to move or close it.
+        args.extend([if fullscreen { "-fullscreen" } else { "-decorate" }].into_iter().filter(|o| knows(o)).map(String::from));
+    }
+    args.extend(["-displayfd".into(), number_to.to_string()]);
+    args.extend(["-noreset", "-nolisten", "tcp", "-extension", SHARED_MEMORY].map(String::from));
+    args
+}
+
+/// How long an X server may take to start.
+const SERVER_STARTS: Duration = Duration::from_secs(20);
+
+/// What `program -help` says: at most 64 KB of it, and what came within two seconds.
+fn help_of(program: &Path) -> std::io::Result<String> {
+    let (mut said, theirs) = std::io::pipe()?;
+    let mut help = Command::new(program).arg("-help").stdin(Stdio::null()).stdout(theirs.try_clone()?).stderr(theirs).spawn()?;
+    let (mut text, mut part, began) = (Vec::new(), [0u8; 4096], Instant::now());
+    while text.len() < 64 << 10 {
+        let left = Duration::from_secs(2).saturating_sub(began.elapsed());
+        if crate::sys::poll_one(&said, libc::POLLIN, left)? == 0 {
+            break;
+        }
+        match said.read(&mut part)? {
+            0 => break,
+            n => text.extend_from_slice(&part[..n]),
+        }
+    }
+    let _ = help.kill();
+    help.wait()?;
+    Ok(String::from_utf8_lossy(&text).into_owned())
+}
+
+/// Starts the X server `program` in a window of the user's session: the server, and the `DISPLAY` it chose.
+fn start_x_server(program: &Path, width: u32, height: u32, fullscreen: bool) -> Result<(Child, String)> {
+    let name = program.display();
+    let help = help_of(program).map_err(|e| ZtsError::io(format!("starting {name}"), e))?;
+    let (mut number, theirs) = std::io::pipe().map_err(|e| ZtsError::io("making a pipe", e))?;
+    let (words, its_words) = std::io::pipe().map_err(|e| ZtsError::io("making a pipe", e))?;
+    let fd = theirs.as_raw_fd();
+    let mut server = Command::new(program);
+    server.args(x_server_args(program, &help, width, height, fullscreen, fd)).stdin(Stdio::null()).stderr(its_words);
+    // SAFETY: only fcntl(2) between fork and exec: the server gets this one end of the pipe.
+    unsafe {
+        server.pre_exec(move || crate::sys::cvt(libc::fcntl(fd, libc::F_SETFD, 0)).map(|_| ()));
+    }
+    let started = server.spawn().map_err(|e| ZtsError::io(format!("starting {name}"), e));
+    // (The command holds the other end of its pipe.)
+    drop((server, theirs));
+    let mut server = started?;
+    let words = last_words(words);
+    let mut said = String::new();
+    let began = Instant::now();
+    while !said.ends_with('\n') {
+        let left = SERVER_STARTS.saturating_sub(began.elapsed());
+        let ready = crate::sys::poll_one(&number, libc::POLLIN, left).map_err(|e| ZtsError::io(format!("waiting for {name}"), e))?;
+        let mut byte = [0u8; 1];
+        // (The end of the pipe: it closed its side without a number.)
+        if ready == 0 || number.read(&mut byte).map_err(|e| ZtsError::io(format!("waiting for {name}"), e))? == 0 {
+            let _ = server.kill();
+            let how = server.wait().map(|s| s.to_string()).unwrap_or_default();
+            let what = if ready == 0 { "did not start in time".to_string() } else { format!("ended before it could show a window ({how})") };
+            let words = words.recv_timeout(Duration::from_secs(1)).unwrap_or_default();
+            return Err(ZtsError::Sandbox(format!("{name} {what}\n{words}").trim_end().into()));
+        }
+        said.push(byte[0] as char);
+    }
+    Ok((server, format!(":{}", said.trim())))
+}
+
+/// The end of what comes through `pipe`, once that is over. An X server says a lot that means nothing, among it what
+/// kept it from starting.
+fn last_words(mut pipe: std::io::PipeReader) -> std::sync::mpsc::Receiver<String> {
+    let (tell, told) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let (mut text, mut part) = (Vec::new(), [0u8; 4096]);
+        while let Ok(n @ 1..) = pipe.read(&mut part) {
+            text.extend_from_slice(&part[..n]);
+            text.drain(..text.len().saturating_sub(part.len()));
+        }
+        let _ = tell.send(String::from_utf8_lossy(&text).into_owned());
+    });
+    told
+}
+
+/// Entry point of `zts __display-server <spec.json> <program> <width> <height> <fullscreen|window>`; answers the app's
+/// exit code.
+pub fn display_server_main(args: &[String]) -> Result<i32> {
+    let [spec, program, width, height, shape] = args else { return Err(ZtsError::Usage("internal".into())) };
+    let size = |n: &str| n.parse().map_err(|_| ZtsError::Usage("internal: size".into()));
+    let (mut server, display) = start_x_server(Path::new(program), size(width)?, size(height)?, shape == "fullscreen")?;
+    let ended = run_and_say(Path::new(spec), &display, Some(&mut server));
+    let _ = server.kill();
+    let _ = server.wait();
+    ended
+}
+
+/// Asks the X server at `sock` whether it has MIT-SHM, and refuses it if it does: the server runs outside the sandbox, and
+/// with this extension a client has it map any System V shared memory of the user by its number.
+fn without_shared_memory(sock: &Path) -> Result<()> {
+    let ask = || -> std::io::Result<bool> {
+        let mut x = UnixStream::connect(sock)?;
+        x.set_read_timeout(Some(X_ANSWERS))?;
+        x.set_write_timeout(Some(X_ANSWERS))?;
+        // Little-endian, protocol 11.0, no authorization data.
+        x.write_all(&[b'l', 0, 11, 0, 0, 0, 0, 0, 0, 0, 0, 0])?;
+        let mut head = [0u8; 8];
+        x.read_exact(&mut head)?;
+        let more = u64::from(u16::from_le_bytes([head[6], head[7]])) * 4;
+        std::io::copy(&mut (&mut x).take(more), &mut std::io::sink())?;
+        if head[0] != 1 {
+            return Err(std::io::Error::other("it refused the connection"));
+        }
+        // QueryExtension: opcode, length in words, length of the name, the name padded to a word.
+        let mut query = vec![98, 0, 4, 0, SHARED_MEMORY.len() as u8, 0, 0, 0];
+        query.extend_from_slice(SHARED_MEMORY.as_bytes());
+        query.resize(16, 0);
+        x.write_all(&query)?;
+        let mut answer = [0u8; 32];
+        x.read_exact(&mut answer)?;
+        if answer[0] != 1 {
+            return Err(std::io::Error::other("it gave no answer"));
+        }
+        Ok(answer[8] != 0)
+    };
+    match ask() {
+        Ok(false) => Ok(()),
+        Ok(true) => Err(ZtsError::Sandbox(
+            "the X server for the app's window shares the memory of this computer's programs (MIT-SHM) and could not be started without that, so no app is started in it; update gamescope or Xwayland".into(),
+        )),
+        Err(e) => Err(ZtsError::io(format!("asking the X server {} about shared memory", sock.display()), e)),
+    }
+}
+
+/// How long the X server may take for one answer.
+const X_ANSWERS: Duration = Duration::from_secs(10);
+
 /// Where the display child leaves the app's exit code, next to its spec (outside the sandbox).
 fn exit_file(spec_path: &Path) -> PathBuf {
     spec_path.with_extension("exit")
@@ -93,31 +341,60 @@ pub fn app_exit_code(spec_path: &Path) -> Option<i32> {
     std::fs::read_to_string(exit_file(spec_path)).ok()?.trim().parse().ok()
 }
 
-/// Entry point of `zts __display-child <spec.json>`; answers the app's exit code.
-pub fn display_child_main(spec_path: &Path) -> Result<i32> {
-    let r = run_app(spec_path);
-    // An app that could not be started did not end well either.
-    std::fs::write(exit_file(spec_path), r.as_ref().map_or(125, |code| *code).to_string()).map_err(|e| ZtsError::io("writing the exit code", e))?;
-    r
+/// Before each start, so that the code is that of this one.
+pub fn forget_exit_code(spec_path: &Path) {
+    let _ = std::fs::remove_file(exit_file(spec_path));
 }
 
-fn run_app(spec_path: &Path) -> Result<i32> {
+/// Entry point of `zts __display-child <spec.json>`; answers the app's exit code.
+pub fn display_child_main(spec_path: &Path) -> Result<i32> {
+    let display = std::env::var("DISPLAY").map_err(|_| ZtsError::Sandbox("gamescope did not provide DISPLAY".into()))?;
+    run_and_say(spec_path, &display, None)
+}
+
+/// Runs the app and leaves its exit code for [`app_exit_code`]. `server`: the X server it is shown by, if gamescope does
+/// not look after that. Closing the window ends the server, and then the app ends too, without a code of its own.
+fn run_and_say(spec_path: &Path, display: &str, server: Option<&mut Child>) -> Result<i32> {
+    let r = run_app(spec_path, display, server);
+    // An app that could not be started did not end well either.
+    if let Some(code) = r.as_ref().map_or(Some(125), |code| *code) {
+        std::fs::write(exit_file(spec_path), code.to_string()).map_err(|e| ZtsError::io("writing the exit code", e))?;
+    }
+    r.map(|code| code.unwrap_or(0))
+}
+
+/// The app's exit code; `None`: its window was closed.
+fn run_app(spec_path: &Path, display: &str, mut server: Option<&mut Child>) -> Result<Option<i32>> {
     use std::os::unix::process::ExitStatusExt;
     let s = std::fs::read_to_string(spec_path).map_err(|e| ZtsError::io("reading display spec", e))?;
     let spec: DisplayChildSpec =
         serde_json::from_str(&s).map_err(|e| ZtsError::Sandbox(format!("display spec: {e}")))?;
-    let display = std::env::var("DISPLAY")
-        .map_err(|_| ZtsError::Sandbox("gamescope did not provide DISPLAY".into()))?;
-    let (_, sock) = x11_socket_for(&display)?;
+    let (_, sock) = x11_socket_for(display)?;
     let ft = std::fs::symlink_metadata(&sock).map_err(|e| ZtsError::io(format!("{}", sock.display()), e))?;
     if !ft.file_type().is_socket() {
         return Err(ZtsError::Sandbox(format!("{} is not a socket", sock.display())));
     }
-    let argv = display_child_argv(&spec, &display)?;
+    without_shared_memory(&sock)?;
+    let argv = display_child_argv(&spec, display)?;
     let (prog, args) = argv.split_first().ok_or_else(|| ZtsError::Sandbox("empty argv".into()))?;
     // bwrap --clearenv drops gamescope's environment inside the sandbox; it dies with this process.
-    let status = std::process::Command::new(prog).args(args).status().map_err(|e| ZtsError::io(format!("exec {prog}"), e))?;
-    Ok(status.code().unwrap_or_else(|| 128 + status.signal().unwrap_or(0)))
+    let mut app = Command::new(prog).args(args).spawn().map_err(|e| ZtsError::io(format!("exec {prog}"), e))?;
+    let failed = |e| ZtsError::io("waiting for the app", e);
+    let status = match &mut server {
+        None => app.wait().map_err(failed)?,
+        Some(server) => loop {
+            if let Some(status) = app.try_wait().map_err(failed)? {
+                break status;
+            }
+            if server.try_wait().map_err(failed)?.is_some() {
+                let _ = app.kill();
+                let _ = app.wait();
+                return Ok(None);
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        },
+    };
+    Ok(Some(status.code().unwrap_or_else(|| 128 + status.signal().unwrap_or(0))))
 }
 
 #[cfg(test)]
@@ -151,6 +428,128 @@ mod tests {
         std::fs::write(exit_file(&spec), "125").unwrap();
         assert_eq!(app_exit_code(&spec), Some(125));
         std::fs::remove_file(exit_file(&spec)).unwrap();
+    }
+
+    /// An X server that answers one client: the setup, then whether it has the extension that was asked for.
+    fn x_server(tag: &str, has_it: bool) -> PathBuf {
+        use std::io::{Read, Write};
+        let sock = std::env::temp_dir().join(format!("zts-x-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_file(&sock);
+        let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        std::thread::spawn(move || {
+            let (mut client, _) = listener.accept().unwrap();
+            let mut hello = [0u8; 12];
+            client.read_exact(&mut hello).unwrap();
+            assert_eq!(hello, [b'l', 0, 11, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+            // Accepted, with 5 words of what a client needs to know.
+            client.write_all(&[1, 0, 11, 0, 0, 0, 5, 0]).unwrap();
+            client.write_all(&[7; 20]).unwrap();
+            let mut ask = [0u8; 16];
+            client.read_exact(&mut ask).unwrap();
+            assert_eq!(ask, *b"\x62\0\x04\0\x07\0\0\0MIT-SHM\0");
+            let mut answer = [0u8; 32];
+            (answer[0], answer[8]) = (1, u8::from(has_it));
+            client.write_all(&answer).unwrap();
+        });
+        sock
+    }
+
+    /// With MIT-SHM a program hands the X server the number of a System V segment and has its content drawn. The server is
+    /// outside the sandbox, so the number means a segment of the user's own programs: a boxed program could read and
+    /// write them. The app starts only on a server that does not have it, whatever started that server.
+    #[test]
+    fn an_x_server_that_maps_the_hosts_shared_memory_is_refused() {
+        let refused = without_shared_memory(&x_server("shm", true)).unwrap_err().to_string();
+        assert!(refused.contains("MIT-SHM"), "{refused}");
+        without_shared_memory(&x_server("plain", false)).unwrap();
+        assert!(without_shared_memory(Path::new("/nonexistent/X0")).is_err(), "not asked is not answered");
+    }
+
+    #[test]
+    fn xwayland_is_started_without_shared_memory() {
+        let given = [":1", "-rootless", "-wm", "36"].map(Into::into);
+        assert_eq!(xwayland_args(given), [":1", "-rootless", "-wm", "36", "-extension", "MIT-SHM"].map(std::ffi::OsString::from));
+        assert!(is_xwayland_start(Some("Xwayland".into()), Some("/x/zts".into())));
+        assert!(!is_xwayland_start(Some("/usr/bin/zts".into()), Some("/x/zts".into())), "a user who has WLR_XWAYLAND set still gets zts");
+        assert!(!is_xwayland_start(Some("Xwayland".into()), None));
+    }
+
+    /// Ubuntu 24.04, Mint 22 and Debian 13 have no gamescope to install. The X servers they do have can show an app in a
+    /// window of its own as well.
+    #[test]
+    fn an_app_gets_its_window_without_gamescope_too() {
+        let found = |have: &'static [&'static str]| move |name: &str| have.contains(&name).then(|| PathBuf::from("/usr/bin").join(name));
+        let names = |have, session| screens(found(have), session).iter().map(|s| s.name().to_string()).collect::<Vec<_>>();
+        let (wayland, x11, both, none) = (Session { wayland: true, x11: false }, Session { wayland: false, x11: true }, Session { wayland: true, x11: true }, Session { wayland: false, x11: false });
+        assert_eq!(names(&["gamescope", "Xwayland", "Xephyr"], both), ["gamescope", "Xwayland", "Xephyr"], "the best one first");
+        assert_eq!(names(&["Xwayland", "Xephyr"], wayland), ["Xwayland"], "Xephyr draws on an X server");
+        assert_eq!(names(&["Xwayland", "Xephyr"], x11), ["Xephyr"], "Xwayland draws on a Wayland one");
+        assert!(names(&["Xwayland", "Xephyr"], none).is_empty());
+        assert!(names(&[], both).is_empty());
+
+        assert_eq!(to_install(wayland).binary, "Xwayland");
+        assert_eq!(to_install(x11).binary, "Xephyr");
+        assert_eq!(to_install(none).binary, "gamescope", "the only one that needs no session");
+    }
+
+    #[test]
+    fn doctor_says_what_shows_the_windows() {
+        let on = |have: &[&str], wayland, x11| {
+            let session = Session { wayland, x11 };
+            check(&screens(|name| have.contains(&name).then(|| PathBuf::from("/usr/bin").join(name)), session), session)
+        };
+        assert_eq!(on(&["gamescope", "Xwayland"], true, true), (true, "gamescope".into()));
+        let (ok, xwayland) = on(&["Xwayland"], true, true);
+        assert!(ok && xwayland.starts_with("Xwayland") && xwayland.contains("gamescope"), "{xwayland}");
+        let (ok, xephyr) = on(&["Xephyr"], false, true);
+        assert!(ok && xephyr.contains("3D") && xephyr.contains("Wayland"), "{xephyr}");
+        let (ok, none) = on(&[], true, false);
+        assert!(!ok && none.contains("install") && none.contains("wayland"), "{none}");
+        let (ok, console) = on(&["Xwayland"], false, false);
+        assert!(!ok && console.contains("desktop"), "{console}");
+    }
+
+    #[test]
+    fn an_x_server_of_its_own_is_started_with_what_it_knows() {
+        let args = |program: &str, help: &str, fullscreen| x_server_args(Path::new(program), help, 1280, 720, fullscreen, 5).join(" ");
+        let always = "-displayfd 5 -noreset -nolisten tcp -extension MIT-SHM";
+        let new = "-fullscreen  run fullscreen when rootful\n-geometry WxH  set size\n-decorate  add decorations\n";
+        assert_eq!(args("/usr/bin/Xwayland", new, false), format!("-geometry 1280x720 -decorate {always}"));
+        assert_eq!(args("/usr/bin/Xwayland", new, true), format!("-geometry 1280x720 -fullscreen {always}"));
+        assert_eq!(args("/usr/bin/Xwayland", "-displayfd fd\n", false), always, "an old one is not given what it refuses to start with");
+        assert_eq!(args("/usr/bin/Xephyr", "-screen WIDTHxHEIGHT\n-fullscreen\n-title\n", false), format!("-screen 1280x720 {always}"));
+        assert_eq!(args("/usr/bin/Xephyr", "-screen WIDTHxHEIGHT\n-fullscreen\n-title\n", true), format!("-fullscreen {always}"));
+    }
+
+    /// (Written by a program of its own: this process never has it open for writing, so no other test's program can
+    /// hold it like that when it is to be started, "Text file busy".)
+    fn script(tag: &str, text: &str) -> PathBuf {
+        let path = std::env::temp_dir().join(format!("zts-server-{tag}-{}", std::process::id()));
+        let write = Command::new("/bin/sh").args(["-c", "printf '%s\\n' '#!/bin/sh' \"$2\" > \"$1\" && chmod 755 \"$1\"", "sh"]).arg(&path).arg(text).status();
+        assert!(write.unwrap().success());
+        path
+    }
+
+    /// The server says its number when it can be used. One that ends instead must not be waited for.
+    #[test]
+    fn a_server_is_used_when_it_says_its_number() {
+        let says = script("says", r#"[ "$1" = -help ] && exit; while [ "$1" != -displayfd ]; do shift; done; eval "echo 7 >&$2"; sleep 5"#);
+        let (mut server, display) = start_x_server(&says, 640, 480, false).unwrap();
+        assert_eq!(display, ":7");
+        server.kill().unwrap();
+        server.wait().unwrap();
+        let ends = script("ends", r#"[ "$1" = -help ] && exit; echo "Fatal server error: no screen" >&2; exit 3"#);
+        let began = std::time::Instant::now();
+        let e = start_x_server(&ends, 640, 480, false).unwrap_err().to_string();
+        assert!(e.contains("ended") && e.contains("zts-server-ends") && e.contains("Fatal server error: no screen"), "{e}");
+        assert!(began.elapsed() < Duration::from_secs(5));
+        // One whose answer to `-help` never ends must not fill the memory either (this very test once did, with 8 GB).
+        let talks = script("talks", r#"[ "$1" = -help ] && while :; do echo more; done; exit 3"#);
+        let e = start_x_server(&talks, 640, 480, false).unwrap_err().to_string();
+        assert!(e.contains("ended"), "{e}");
+        for f in [says, ends, talks] {
+            std::fs::remove_file(f).unwrap();
+        }
     }
 
     #[test]

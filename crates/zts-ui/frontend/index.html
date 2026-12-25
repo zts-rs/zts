@@ -31,6 +31,7 @@
         Add app
       </button>
     </div>
+    <label id="drive-row" class="drive" hidden title="Your apps, their saves and what they install are kept on this drive. Each drive has its own apps.">Keep apps on <select id="drive"></select></label>
     <p id="notice" class="notice" role="status" hidden></p>
     <section id="frozen" aria-label="Apps needing action"></section>
     <section id="cards" class="cards" aria-label="App library"></section>
@@ -61,13 +62,18 @@
     </div>
     <form id="import-form" hidden>
       <label class="check" id="whole-folder-row" hidden><input id="app-whole-folder" type="checkbox"> <span id="whole-folder-text"></span></label>
+      <label class="check" id="parts-row" hidden><input id="app-parts" type="checkbox"> <span id="parts-text"></span></label>
       <label>App name <input id="app-name" maxlength="64" required spellcheck="false"></label>
-      <label>Executable <input id="app-executable" list="executables" required spellcheck="false"></label>
-      <datalist id="executables"></datalist>
+      <fieldset id="start-row">
+        <legend>Which file should zts start?</legend>
+        <div id="start-choices" class="choices"></div>
+        <label id="other-file" hidden>File inside the folder <input id="app-executable" spellcheck="false" placeholder="for example bin/game.exe"></label>
+      </fieldset>
       <label>Platform <select id="app-platform"><option value="linux">Linux</option><option value="windows">Windows</option></select></label>
       <label class="check"><input id="app-quiet" type="checkbox"> <span>Quiet mode: only a critical alert interrupts this app; everything else is logged</span></label>
       <label class="check" id="app-gpu-row" hidden><input id="app-gpu" type="checkbox" checked> <span>Use the graphics card. 3D games need it; turn it off for an app you do not trust at all</span></label>
       <button type="submit" class="primary" id="add-app">Add &amp; check</button>
+      <button type="button" class="quiet" id="cancel-add" hidden>Cancel</button>
     </form>
     <p id="import-result" class="feedback" role="status" hidden></p>
   </dialog>

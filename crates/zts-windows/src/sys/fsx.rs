@@ -98,7 +98,7 @@ impl HostFs for WinFs {
     }
 
     fn security(&self, path: &str) -> io::Result<SecurityInfo> {
-        let w = wide(path);
+        let w = wide(&openable(path));
         let mut owner: PSID = null_mut();
         let mut dacl: *mut ACL = null_mut();
         let mut sd: PSECURITY_DESCRIPTOR = null_mut();
@@ -222,7 +222,7 @@ impl FileProbe for WinFs {
 
     fn alternate_streams(&self, p: &Path) -> io::Result<Vec<String>> {
         let s = p.to_str().ok_or_else(|| io::Error::other("path is not UTF-8"))?;
-        let w = wide(s);
+        let w = wide(&openable(s));
         // SAFETY: zeroed POD out-parameter.
         let mut d: WIN32_FIND_STREAM_DATA = unsafe { std::mem::zeroed() };
         // SAFETY: valid path and out-buffer.
@@ -266,11 +266,11 @@ impl FileIdentity for WinFs {
 
 impl AliasSource for WinFs {
     fn short_path(&self, path: &str) -> Option<String> {
-        let w = wide(path);
+        let w = wide(&openable(path));
         let mut buf = vec![0u16; 1024];
         // SAFETY: valid buffers.
         let n = unsafe { GetShortPathNameW(w.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) };
-        (n > 0 && (n as usize) < buf.len()).then(|| from_wide(&buf))
+        (n > 0 && (n as usize) < buf.len()).then(|| from_wide(&buf).trim_start_matches(r"\\?\").to_string())
     }
 
     fn volume_guid(&self, mount: &str) -> Option<String> {
@@ -391,6 +391,34 @@ pub fn check_probe_file(path: &str, body: &[u8], mode: crate::probe::BodyMatch) 
     Ok(true)
 }
 
+/// A new folder for stores with the access list the installer gives `C:\zts` and the store in it; `sid` is this account.
+pub fn create_store_folder(path: &str, folder: crate::drives::Folder, sid: &str) -> io::Result<()> {
+    let sddl = match folder {
+        // (Users: look, and make a folder of their own.)
+        crate::drives::Folder::OfAllAccounts => format!("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;FA;;;{sid})(A;;0x1200ad;;;BU)"),
+        crate::drives::Folder::OfThisAccount => format!("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{sid})"),
+    };
+    let (_sd, sa) = attributes(&sddl)?;
+    // SAFETY: NUL-terminated path and a valid descriptor that outlives the call.
+    if unsafe { CreateDirectoryW(wide(path).as_ptr(), &sa) } == 0 {
+        return Err(last_error(&format!("creating {path}")));
+    }
+    Ok(())
+}
+
+/// The security descriptor `sddl` describes (kept alive by the returned `Local`) and the attributes that name it.
+fn attributes(sddl: &str) -> io::Result<(Local, SECURITY_ATTRIBUTES)> {
+    let sddl = wide(sddl);
+    let mut sd: PSECURITY_DESCRIPTOR = null_mut();
+    // SAFETY: valid SDDL string; `sd` is freed by `Local`.
+    if unsafe { ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.as_ptr(), SDDL_REVISION_1, &mut sd, null_mut()) } == 0 {
+        return Err(last_error("building the access list"));
+    }
+    let owner = Local(sd);
+    let sa = SECURITY_ATTRIBUTES { nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32, lpSecurityDescriptor: sd, bInheritHandle: 0 };
+    Ok((owner, sa))
+}
+
 /// A directory junction `link` → `target` (`FSCTL_SET_REPARSE_POINT`).
 pub fn create_junction(link: &str, target: &str) -> io::Result<()> {
     std::fs::create_dir(link)?;
@@ -411,7 +439,7 @@ pub fn create_junction(link: &str, target: &str) -> io::Result<()> {
         for c in subst.iter().chain(&[0]).chain(&print).chain(&[0]) {
             buf.extend_from_slice(&c.to_le_bytes());
         }
-        let w = wide(link);
+        let w = wide(&openable(link));
         // SAFETY: valid path.
         let h = unsafe { CreateFileW(w.as_ptr(), GENERIC_WRITE, 0, null(), OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, null_mut()) };
         let h = Handle::new(h, "opening the junction folder")?;
@@ -445,18 +473,9 @@ impl WinPrivate {
         WinPrivate { store_root: store_root.to_string(), sid: sid.to_string() }
     }
 
-    /// The descriptor (kept alive by the returned `Local`) and attributes.
     fn attributes(&self, dir: bool) -> io::Result<(Local, SECURITY_ATTRIBUTES)> {
         let flags = if dir { "OICI" } else { "" };
-        let sddl = wide(&format!("D:P(A;{flags};FA;;;SY)(A;{flags};FA;;;{})", self.sid));
-        let mut sd: PSECURITY_DESCRIPTOR = null_mut();
-        // SAFETY: valid SDDL string; `sd` is freed by `Local`.
-        if unsafe { ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.as_ptr(), SDDL_REVISION_1, &mut sd, null_mut()) } == 0 {
-            return Err(last_error("building the private access list"));
-        }
-        let owner = Local(sd);
-        let sa = SECURITY_ATTRIBUTES { nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32, lpSecurityDescriptor: sd, bInheritHandle: 0 };
-        Ok((owner, sa))
+        attributes(&format!("D:P(A;{flags};FA;;;SY)(A;{flags};FA;;;{})", self.sid))
     }
 
     fn owns(&self, path: &Path) -> io::Result<Option<String>> {

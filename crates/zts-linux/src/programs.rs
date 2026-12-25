@@ -1,7 +1,8 @@
-//! Programs that a Windows title's own installer put inside its Wine prefix (`<home>/.wine/drive_c`): finding them and
-//! checking the one the user chose. The title sees them as `C:\…`, and that is how they are named here.
+//! Programs that a Windows title's own installer put inside its Wine prefix (`<home>/.wine/drive_c`), or unpacked into the
+//! title's own folder: finding them and checking the one the user chose. The title sees them as `C:\…` and `Z:\app\…`, and
+//! that is how they are named here.
 //!
-//! The prefix is the title's to write, so its links are never followed: a program is a plain file reached through real
+//! Both places are the title's to write, so its links are never followed: a program is a plain file reached through real
 //! folders. (A title that swaps one afterwards only changes what runs inside its own sandbox.)
 
 use std::collections::VecDeque;
@@ -13,6 +14,8 @@ use zts_core::programs::{is_program_name, is_skipped_folder, MAX_DEPTH, MAX_ENTR
 
 /// The prefix's drive C, below the title's home.
 pub const DRIVE_C: &str = ".wine/drive_c";
+/// The title's own folder as Wine names it: `/app` in the sandbox.
+pub const APP_FOLDER: &str = "Z:\\app";
 
 /// Programs Wine itself puts in every prefix, below `Program Files` and `Program Files (x86)`.
 const WINE_OWN: &[&str] = &["internet explorer", "windows media player", "windows nt"];
@@ -32,12 +35,36 @@ fn skips(folder: &[String]) -> bool {
 /// The programs in the prefix, nearest to the drive root first. A folder that cannot be listed, and a name that is not
 /// UTF-8, is passed over: this is a list to choose from, and [`check`] judges the choice.
 pub fn find(home: &Path) -> Vec<String> {
+    if real_folder(home, DRIVE_C) {
+        find_below(&home.join(DRIVE_C), "C:", skips)
+    } else {
+        Vec::new()
+    }
+}
+
+/// [`find`], and what the title added to its own folder (`changes`, seen by Wine as [`APP_FOLDER`]): a self-extracting
+/// archive unpacks next to itself.
+pub fn find_all(home: &Path, changes: &Path) -> Vec<String> {
+    let mut found = find(home);
+    if fs::symlink_metadata(changes).is_ok_and(|m| m.is_dir()) {
+        found.extend(find_below(changes, APP_FOLDER, |f| f.last().is_some_and(|name| is_skipped_folder(name))));
+    }
+    found
+}
+
+/// `named`: what the title calls `root`.
+fn find_below(root: &Path, named: &str, skips: impl Fn(&[String]) -> bool) -> Vec<String> {
+    let found = walk(root, skips, |_, name| is_program_name(name));
+    // A name Windows could not have (Wine shows it mangled) cannot be chosen, so it is not offered either.
+    found.into_iter().map(|p| format!("{named}\\{}", p.join("\\"))).filter(|p| zts_core::profile::validate_windows_program(p).is_ok()).collect()
+}
+
+/// The plain files below `root` that are `wanted` (by their path and name), nearest to the root first, each as its names
+/// from there down. No link is followed.
+pub(crate) fn walk(root: &Path, skips: impl Fn(&[String]) -> bool, wanted: impl Fn(&Path, &str) -> bool) -> Vec<Vec<String>> {
     let mut found: Vec<Vec<String>> = Vec::new();
     let mut looked = 0usize;
-    let mut queue: VecDeque<(PathBuf, Vec<String>)> = VecDeque::new();
-    if real_folder(home, DRIVE_C) {
-        queue.push_back((home.join(DRIVE_C), Vec::new()));
-    }
+    let mut queue: VecDeque<(PathBuf, Vec<String>)> = VecDeque::from([(root.to_path_buf(), Vec::new())]);
     'search: while let Some((dir, seen)) = queue.pop_front() {
         for e in fs::read_dir(&dir).into_iter().flatten().flatten() {
             looked += 1;
@@ -52,14 +79,13 @@ pub fn find(home: &Path) -> Vec<String> {
                 if path.len() < MAX_DEPTH && !skips(&path) {
                     queue.push_back((e.path(), path));
                 }
-            } else if kind.is_file() && is_program_name(&name) {
+            } else if kind.is_file() && wanted(&e.path(), &name) {
                 found.push(path);
             }
         }
     }
     found.sort_by_key(|p| (p.len(), p.join("\\").to_lowercase()));
-    // A name Windows could not have (Wine shows it mangled) cannot be chosen, so it is not offered either.
-    found.into_iter().map(|p| format!("C:\\{}", p.join("\\"))).filter(|p| zts_core::profile::validate_windows_program(p).is_ok()).collect()
+    found
 }
 
 /// Every part of `below` under `root` is a real folder (no link).
@@ -71,35 +97,56 @@ fn real_folder(root: &Path, below: &str) -> bool {
     })
 }
 
+/// The part of `program` below `folder` (`C:`, `Z:\\app`), compared as Windows does.
+fn below<'a>(program: &'a str, folder: &str) -> Option<&'a str> {
+    let (head, rest) = program.split_at_checked(folder.len())?;
+    rest.strip_prefix('\\').filter(|r| !r.is_empty() && head.eq_ignore_ascii_case(folder))
+}
+
+/// Where the sandbox finds `program`: in the prefix (`C:\\…`) or among what the title added to its own folder.
+pub fn place(home: &Path, changes: &Path, program: &str) -> Result<String, String> {
+    match below(program, APP_FOLDER) {
+        Some(rest) => {
+            zts_core::profile::validate_windows_program(program).map_err(|e| format!("{program}: {e}"))?;
+            Ok(format!("/app/{}", check_below(changes, rest, program)?.display()))
+        }
+        None => Ok(format!("/home/zts/{}", check(home, program)?.display())),
+    }
+}
+
 /// Whether `program` can be started from the prefix: a plain file there, reached through real folders only. Answers the
 /// path below the title's home. Names are compared as Wine does, without case, if there is no exact one.
 pub fn check(home: &Path, program: &str) -> Result<PathBuf, String> {
     zts_core::profile::validate_windows_program(program).map_err(|e| format!("{program}: {e}"))?;
-    let gone = || format!("{program} is not in this app's box");
-    let below = match program.split_at(3) {
-        (drive, rest) if drive.eq_ignore_ascii_case("c:\\") => rest,
-        _ => return Err(gone()),
-    };
-    if !real_folder(home, DRIVE_C) {
-        return Err(gone());
+    let rest = below(program, "C:").filter(|_| real_folder(home, DRIVE_C)).ok_or_else(|| gone(program))?;
+    check_below(&home.join(DRIVE_C), rest, program).map(|p| Path::new(DRIVE_C).join(p))
+}
+
+pub(crate) fn gone(program: &str) -> String {
+    format!("{program} is not in this app's box")
+}
+
+fn check_below(root: &Path, below: &str, program: &str) -> Result<PathBuf, String> {
+    if !fs::symlink_metadata(root).is_ok_and(|m| m.is_dir()) {
+        return Err(gone(program));
     }
-    let mut rel = PathBuf::from(DRIVE_C);
+    let mut rel = PathBuf::new();
     let parts: Vec<&str> = below.split('\\').collect();
     for (i, part) in parts.iter().enumerate() {
-        let dir = home.join(&rel);
+        let dir = root.join(&rel);
         let name = match fs::symlink_metadata(dir.join(part)) {
             Ok(_) => part.to_string(),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => same_name(&dir, part).ok_or_else(gone)?,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => same_name(&dir, part).ok_or_else(|| gone(program))?,
             Err(e) => return Err(format!("{program}: {e}")),
         };
         rel.push(name);
-        let m = fs::symlink_metadata(home.join(&rel)).map_err(|e| format!("{program}: {e}"))?;
+        let m = fs::symlink_metadata(root.join(&rel)).map_err(|e| format!("{program}: {e}"))?;
         if m.is_symlink() {
             return Err(format!("{program} is reached through a link in the box"));
         }
         if i + 1 < parts.len() {
             if !m.is_dir() {
-                return Err(gone());
+                return Err(gone(program));
             }
         } else if !m.is_file() {
             return Err(format!("{program} is not a file"));
@@ -117,6 +164,26 @@ fn same_name(dir: &Path, name: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A self-extracting archive unpacks next to itself: Wine calls that folder `Z:\\app`, and what it holds beyond the
+    /// added files is in the title's changes.
+    #[test]
+    fn finds_what_an_archive_unpacked_next_to_itself() {
+        let h = Home::with(&["Games/G/game.exe"]);
+        let changes = Home::with(&[]);
+        let unpacked = changes.0.join("My Game/bin");
+        fs::create_dir_all(&unpacked).unwrap();
+        fs::write(unpacked.join("Play.exe"), b"MZ").unwrap();
+        std::os::unix::fs::symlink("/usr/bin", changes.0.join("link")).unwrap();
+        assert_eq!(find_all(&h.0, &changes.0), ["C:\\Games\\G\\game.exe", "Z:\\app\\My Game\\bin\\Play.exe"]);
+        assert_eq!(place(&h.0, &changes.0, "z:\\app\\my game\\bin\\play.exe"), Ok("/app/My Game/bin/Play.exe".into()));
+        assert_eq!(place(&h.0, &changes.0, "C:\\Games\\G\\game.exe"), Ok("/home/zts/.wine/drive_c/Games/G/game.exe".into()));
+        for bad in ["Z:\\app\\gone.exe", "Z:\\app\\link\\x.exe", "Z:\\usr\\bin\\x.exe", "Z:\\app", "Z:\\application\\Play.exe"] {
+            assert!(place(&h.0, &changes.0, bad).is_err(), "{bad}");
+        }
+        // Nothing was unpacked, or the title never ran: only the drive is looked at.
+        assert_eq!(find_all(&h.0, &changes.0.join("none")), ["C:\\Games\\G\\game.exe"]);
+    }
 
     struct Home(PathBuf);
 

@@ -19,11 +19,41 @@ zts alerts --app demo --verify
 
 `zts add` copies the application into the store and prints the path to its TOML
 profile. If the executable needs adjacent files, import the directory instead,
-for example `zts add demo ./Demo --exe bin/Demo.exe`. Import untrusted installers
-the same way. Running an installer on the host first defeats the sandbox.
-After an installer has run, `zts programs demo` lists what it put in the box and
-`zts programs demo --use <path>` makes `zts run` start that program from now on.
-The desktop launcher offers the same choice.
+for example `zts add demo ./Demo --exe bin/Demo.exe`. Running an installer on the host first defeats the sandbox, so import that too:
+
+```sh
+zts add demo ./Demo --exe setup.exe
+zts run demo
+zts programs demo
+zts programs demo --use 'C:\Games\Demo\Demo.exe'
+zts run demo
+```
+
+The first run installs inside the sandbox. `zts programs` lists what the installer
+put there, and `--use` picks the program that `zts run` starts from then on. An
+installer that comes with data files (`setup-1.bin`, `data.cab`) needs them: import
+its folder as above, or name each one with `--with <file>` if the folder holds other
+things. The desktop launcher does the same with **Install**, **Choose the game** and
+**Play**. If the program that starts is the wrong one of the added files,
+`zts programs demo --use-file bin/Demo.exe` picks another without a new import.
+
+What can be added:
+
+| | |
+| --- | --- |
+| Windows | `.exe`, `.msi`, `.bat` and `.cmd`; on Linux they start through Wine |
+| Linux | programs, AppImages, scripts, installers (`.run`, `.sh`), and Java (`.jar`), LÖVE (`.love`) and Python (`.py`) games if the computer has what runs them |
+| Not directly | archives (`.zip`, `.rar`, `.7z`) and disc images (`.iso`): unpack or open them, then add the folder. Desktop shortcuts: add the app they start |
+
+Extract an archive outside the sandbox as usual, but do not start anything in it there.
+The app may lie on any drive, a USB disk or a shared folder; zts makes its own copy. If
+the folder you choose is a link, what it leads to is added.
+An installer that asks its questions in text needs a terminal: use `zts run` or
+**Install in a terminal** in the launcher.
+
+If an app closes at once, the launcher and `zts run` say why when they can tell: a
+missing library and the setup that brings it, a missing graphics driver, or something
+that no sandbox can give it. `zts run --report <file>` writes the same as JSON.
 
 Use `zts run demo --silent` for Quiet Mode. Routine blocks go to the log and
 critical stops still show up. From another terminal, use `zts list` to check
@@ -37,14 +67,27 @@ after investigating the alert.
 Use Linux 5.14 or later with bubblewrap, unprivileged user namespaces,
 seccomp user notification and cgroup v2 delegation. The supplied launcher uses
 `systemd-run --user` to request a delegated scope. [Build and install from source](#building-from-source)
-and put `~/.local/bin` on your `PATH`.
+and put `~/.local/bin` on your `PATH`. Then `zts doctor` makes a real sandbox and names
+what is missing, with the command that installs it on your distribution.
+
+Ubuntu 23.10 and later let only programs they know make a sandbox. Allow zts there, once:
+
+```sh
+zts apparmor | sudo tee /etc/apparmor.d/zts && sudo apparmor_parser -r /etc/apparmor.d/zts
+```
 
 A title added in the desktop launcher gets a window, sound and the graphics card.
 From a terminal they are off until you ask for them, with
 `zts add <name> <file> --window --sound --gpu` or later with `zts settings <name>`.
-`zts settings` also chooses the card on a PC with two of them. The window needs
-gamescope, sound needs PipeWire (`pw-cat`), and Windows programs need Wine.
-AppImages work; they unpack themselves into the app's private home.
+`zts settings` also chooses the card on a PC with two of them.
+
+| For | zts uses |
+| --- | --- |
+| The window | gamescope, or else Xwayland (in a Wayland session) or Xephyr (in an X11 session, where 3D is slow) |
+| Sound | `pw-cat` from PipeWire, or `pacat` where PulseAudio plays the sound |
+| Windows programs | Wine, from your distribution or from WineHQ |
+
+AppImages unpack themselves into the app's private home.
 
 ### Windows setup
 
@@ -93,6 +136,9 @@ Windows testing used Windows 11 with Sandboxie-Plus 1.19.2.
   access and exit, the file was denied every time. Only one attempt produced an
   alert. Sandboxie's asynchronous trace can arrive too late to record a policy kill.
   Registry changes reverted between polls can also go unseen.
+- **Folders an installer may use.** An app may put things of its own into a plain folder
+  that the PC already has, such as `C:\Games`. Its files go to the box. The files that are
+  really there answer "not found", and a read of them mostly raises no alert.
 - **Copy-on-write (CoW).** A write to `C:\Program Files\zts\zts.exe` succeeded
   inside the box. Sandboxie redirected it to a private copy, and the host file
   stayed byte-identical. `Sandboxie.ini`, which lists every box and its rules, is
@@ -103,6 +149,33 @@ Windows testing used Windows 11 with Sandboxie-Plus 1.19.2.
 - **Saved data.** Saves live in the Sandboxie box. Deleting the box deletes
   them. `zts remove` leaves the box data in place unless you add `--delete-box`;
   Remove in the launcher deletes it.
+
+On Linux, saves are below `~/.local/share/zts/apps/<name>`: the app's private home in
+`home`, and what it changes in its own folder in `changes`. The imported files stay as they
+were checked. `zts remove` deletes all of it.
+
+Programs with a browser engine inside (Electron, NW.js, Chromium) try io_uring at their
+start. zts refuses it, and for these programs alone that is no reason to end them.
+
+### Big games
+
+`zts add` copies the app, so it needs the size of the app in free space, and an installer
+needs room for what it unpacks as well. zts looks at the free space before it copies.
+
+- **Windows:** `zts drive D:`, or **Keep apps on** in the launcher, keeps new apps, their
+  saves and what they install on another drive. It has to be a fixed NTFS drive. Each drive
+  has its own apps.
+- **Linux:** set `ZTS_HOME` to a folder on the other disk, or move `~/.local/share/zts`
+  there and leave a link in its place. The disk needs a Linux file system.
+
+### What does not work
+
+No sandbox without the internet can run these, and zts says so when it recognises one:
+
+- online games, and games that sign in to a store or a launcher of their maker;
+- games that need Steam to be running. A copy that needs no store works;
+- games whose anti-cheat installs a driver (Easy Anti-Cheat, BattlEye and others);
+- on a PC or a virtual machine without a driver for its graphics card: most 3D games.
 
 See [SECURITY.md](SECURITY.md) to report a vulnerability.
 
@@ -116,6 +189,18 @@ The desktop shell has its own Cargo workspace and lockfile.
 The desktop build needs GTK 3, WebKitGTK 4.1, librsvg and pkg-config development files.
 The sound plugin needs a C compiler and the ALSA headers, and their 32-bit versions
 for the sound of 32-bit Windows games.
+
+```sh
+# Arch
+sudo pacman -S --needed base-devel rust gtk3 webkit2gtk-4.1 librsvg alsa-lib lib32-alsa-lib bubblewrap
+# Ubuntu 24.04 or later, Debian 13
+sudo apt install build-essential pkg-config rustup libgtk-3-dev libwebkit2gtk-4.1-dev librsvg2-dev libasound2-dev bubblewrap
+rustup default stable
+# Fedora
+sudo dnf install gcc pkgconf-pkg-config cargo gtk3-devel webkit2gtk4.1-devel librsvg2-devel alsa-lib-devel bubblewrap
+```
+
+Then, in the folder of the source:
 
 ```sh
 cargo build --release --locked -p zts-cli -p zts-linux --bins

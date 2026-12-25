@@ -15,6 +15,10 @@ let removing = null;
 // The title whose program is being chosen, and the titles seen running at the last look (to notice an installer's end).
 let choosing = null;
 let wasRunning = new Set();
+const justEnded = new Set();
+// What was found in the box of a title without a chosen program (app name -> program paths).
+const installed = new Map();
+let lookingForPrograms = false;
 // The title whose window, sound and graphics card are being changed.
 let configuring = null;
 let library = null;
@@ -100,6 +104,15 @@ function appCard(app, instances, leftovers) {
   node.append(head, meta);
   const note = library.notices[app.name] || (rating && !rating.ok ? rating.message : "");
   if (note) node.append(make("p", note, "card-note"));
+  // An installer without a chosen program is still to be run (`toInstall`), or it has been and the game is to be chosen (`ready`).
+  const toInstall = Boolean(app.installer) && !app.program && canChooseProgram(app);
+  const ready = toInstall && Boolean(installed.get(app.name)?.length);
+  const inTerminal = toInstall && Boolean(library.terminal) && app.kind === "linux";
+  if (toInstall && !instances.length && !library.pending.includes(app.name)) {
+    node.append(make("p", ready
+      ? "Installed inside the sandbox. Choose the game, then Play starts it there."
+      : `This is an installer. It installs inside the sandbox; nothing is installed on this computer.${inTerminal ? " If nothing appears after Install, press Stop and use the terminal: some installers ask their questions in text." : ""}`, "card-note"));
+  }
   // What zts says about a run that needs the user (not supervised, unknown, or a stale leftover), each once.
   const shown = instances.length ? instances : library.pending.includes(app.name) ? [] : leftovers;
   for (const why of new Set(shown.map((instance) => instance.status?.note).filter(Boolean))) node.append(make("p", why, "card-note"));
@@ -128,7 +141,7 @@ function appCard(app, instances, leftovers) {
       controls.append(button(stale.status?.action || "Clean up", "quiet", () => action(stale.id, "stop", { instance: stale.id }), busy.has(stale.id)));
     }
     if (rating && !rating.ok) controls.append(button("Check again", "quiet", () => verifyApp(app.name, true)));
-    if (canChooseProgram(app)) controls.append(button("Programs", "quiet", () => openPrograms(app.name), busy.has(app.name)));
+    if (canChooseProgram(app) && !toInstall) controls.append(button("Programs", "quiet", () => openPrograms(app.name), busy.has(app.name)));
     if (library.settings && app.kind) controls.append(button("Settings", "quiet", () => openSettings(app.name), busy.has(app.name)));
     controls.append(button("Remove", "quiet remove-app", () => askRemove(app.name), busy.has(app.name)));
     if (!app.silent && app.kind) {
@@ -144,7 +157,14 @@ function appCard(app, instances, leftovers) {
       meta.append(toggle);
     }
     const quiet = quietRuns.has(app.name);
-    controls.append(button("▶  Play", "primary", () => action(app.name, "play", { name: app.name, quiet }), !rating?.ok || !readiness?.ready || busy.has(app.name)));
+    const play = () => action(app.name, "play", { name: app.name, quiet });
+    const blocked = !rating?.ok || !readiness?.ready || busy.has(app.name);
+    // Install -> choose the game -> Play, all in the same sandbox.
+    if (ready) controls.append(button("Run installer again", "quiet", play, blocked), button("Choose the game", "primary", () => openPrograms(app.name), busy.has(app.name)));
+    else {
+      if (inTerminal) controls.append(button("Install in a terminal", "quiet", () => action(app.name, "play_in_terminal", { name: app.name }), blocked));
+      controls.append(button(toInstall ? "Install" : "▶  Play", "primary", play, blocked));
+    }
   }
   node.append(controls);
   return node;
@@ -166,7 +186,7 @@ function frozenBanner(instance) {
 
 function renderLibrary() {
   if (!library) return;
-  const signature = JSON.stringify([library, [...ratings], [...busy], [...quietRuns], readiness?.ready]);
+  const signature = JSON.stringify([library, [...ratings], [...busy], [...quietRuns], [...installed], readiness?.ready]);
   if (signature === rendered) return;
   rendered = signature;
   const grouped = new Map();
@@ -228,6 +248,38 @@ async function refreshLibrary() {
   }
 }
 
+// Windows: the drive that holds the apps. Shown when there is more than one to choose from, or none is in use (the chosen
+// one is not connected).
+async function refreshDrives() {
+  const select = byId("drive");
+  if (select.disabled || document.activeElement === select) return;
+  const drives = await call("drives").catch(() => []);
+  const current = drives.find((drive) => drive.current);
+  byId("drive-row").hidden = !(drives.length > 1 || (drives.length && !current));
+  select.replaceChildren(...drives.map((drive) => new Option(drive.label, drive.drive)));
+  if (!current) select.prepend(new Option("Not connected", ""));
+  select.value = current?.drive || "";
+}
+
+async function chooseDrive() {
+  const select = byId("drive");
+  if (!select.value) return;
+  select.disabled = true;
+  message("notice", "");
+  try {
+    await call("use_drive", { drive: select.value });
+    ratings.clear();
+    installed.clear();
+    wasRunning = new Set();
+  } catch (error) {
+    message("notice", String(error), "bad");
+  }
+  select.disabled = false;
+  select.blur();
+  await refreshDrives();
+  await refreshLibrary();
+}
+
 async function checkProtection() {
   const control = byId("protection");
   control.dataset.status = "checking";
@@ -253,7 +305,8 @@ async function selectSource(path, onlyFile = false, keepChoices = false) {
   show("import");
   message("import-result", "");
   try {
-    selected = await call("inspect_source", { path, onlyFile });
+    selected = await call("inspect_source", { path, onlyFile, taken: (library?.apps || []).map((app) => app.name) });
+    if (selected.warning) message("import-result", selected.warning, "warn");
     byId("selection").textContent = selected.label;
     // A game picked by its .exe: add its whole folder (DLLs, data) unless the user wants the file alone.
     const whole = selected.whole_folder;
@@ -263,9 +316,12 @@ async function selectSource(path, onlyFile = false, keepChoices = false) {
       const others = whole.others === 1 ? "1 other file or folder" : `${whole.others} other files and folders`;
       byId("whole-folder-text").textContent = `Copy the whole game folder (${others} next to the .exe). Without it most games do not start.`;
     }
+    // An installer added alone cannot unpack anything without the archives next to it.
+    byId("parts-row").hidden = !selected.parts.length;
+    byId("app-parts").checked = selected.parts.length > 0;
+    byId("parts-text").textContent = partsText(selected.parts);
     byId("app-name").value = selected.name;
-    byId("app-executable").value = selected.executable;
-    byId("app-executable").readOnly = !selected.directory;
+    showStartChoices();
     // Only the platforms this computer runs (no Linux on Windows); one choice needs no question.
     const kinds = Array.isArray(selected.kinds) && selected.kinds.length ? selected.kinds : ["linux", "windows"];
     byId("app-platform").replaceChildren(...kinds.map((kind) => {
@@ -280,21 +336,55 @@ async function selectSource(path, onlyFile = false, keepChoices = false) {
       byId("app-quiet").checked = false;
       byId("app-gpu").checked = true;
     }
-    byId("executables").replaceChildren(...selected.choices.map((path) => {
-      const option = make("option");
-      option.value = path;
-      return option;
-    }));
     byId("import-form").hidden = false;
     byId(selected.executable ? "app-name" : "app-executable").focus();
   } catch (error) {
+    // The dialog is about what was chosen now, not about the choice before it.
+    selected = null;
+    byId("import-form").hidden = true;
+    byId("selection").textContent = fileName(path) || path;
     message("import-result", String(error), "bad");
   }
 }
 
-// An .exe is a Windows program, also when its name is typed after the folder was picked.
+function partsText(parts) {
+  const names = parts.length > 4 ? `${parts.slice(0, 3).join(", ")} and ${parts.length - 3} more` : parts.join(", ");
+  return parts.length === 1
+    ? `Copy the installer's data file too (${names}). Without it the installation fails.`
+    : `Copy the installer's ${parts.length} data files too (${names}). Without them the installation fails.`;
+}
+
+const ROLES = {
+  installer: "Installer: runs inside the sandbox, then you choose the installed game",
+  program: "Program",
+  tool: "Helper tool, not the app itself",
+};
+
+// Every file of the folder that can start is shown with what it is; anything else can be typed.
+function showStartChoices() {
+  byId("start-row").hidden = !selected.directory;
+  byId("app-executable").value = selected.executable;
+  const rows = selected.choices.map((choice) => {
+    const folder = choice.path.includes("/") ? ` · in ${choice.path.slice(0, choice.path.lastIndexOf("/"))}` : "";
+    return radioChoice("start", choice.path, fileName(choice.path), `${ROLES[choice.role]}${folder}`, choice.path === selected.executable);
+  });
+  rows.push(radioChoice("start", "", "Another file…", "Type its name", !selected.executable));
+  byId("start-choices").replaceChildren(...rows);
+  byId("start-choices").scrollTop = 0;
+  byId("other-file").hidden = Boolean(selected.executable);
+}
+
+function pickStart(event) {
+  const other = !event.target.value;
+  byId("other-file").hidden = !other;
+  byId("app-executable").value = event.target.value;
+  if (other) byId("app-executable").focus();
+  matchPlatform();
+}
+
+// An .exe (.msi, .bat) is for Windows, also when its name is typed after the folder was picked.
 function matchPlatform() {
-  if (/\.exe$/i.test(byId("app-executable").value.trim())) byId("app-platform").value = "windows";
+  if (/\.(exe|msi|bat|cmd)$/i.test(byId("app-executable").value.trim())) byId("app-platform").value = "windows";
 }
 
 async function pick(directory) {
@@ -307,32 +397,50 @@ async function pick(directory) {
   }
 }
 
+function showProgress({ step, percent }) {
+  if (!importBusy || byId("cancel-add").disabled) return;
+  message("import-result", step === "copying" ? `Step 1 of 2: copying the app's files into zts… ${percent}%` : `Step 2 of 2: checking the copy… ${percent}%`);
+}
+
+async function cancelAdd() {
+  byId("cancel-add").disabled = true;
+  message("import-result", "Cancelling…");
+  await call("cancel_add").catch(() => {});
+}
+
 async function addApp(event) {
   event.preventDefault();
   if (!selected || importBusy) return;
   importBusy = true;
   byId("add-app").disabled = true;
+  byId("cancel-add").disabled = false;
+  byId("cancel-add").hidden = false;
   message("import-result", "Copying and checking app files…");
-  const name = byId("app-name").value.trim();
   try {
     const result = await call("add_app", {
       path: selected.path,
-      name,
+      name: byId("app-name").value.trim(),
       executable: byId("app-executable").value.trim(),
       kind: byId("app-platform").value,
       silent: byId("app-quiet").checked,
       gpu: byId("app-gpu").checked,
+      parts: byId("app-parts").checked ? selected.parts : [],
     });
+    // (zts makes a name it takes of what was typed.)
+    const name = result.name;
     ratings.set(name, result);
+    installed.delete(name);
     await refreshLibrary();
     renderLibrary();
-    message("import-result", result.ok ? "App added. Security checks passed." : `App added. ${result.message}`, result.ok ? "good" : "bad");
+    const next = library?.apps.find((app) => app.name === name)?.installer ? " Now press Install on its card." : "";
+    message("import-result", result.ok ? `App added. Security checks passed.${next}` : `App added. ${result.message}`, result.ok ? "good" : "bad");
     byId("import-form").hidden = true;
     selected = null;
   } catch (error) {
     message("import-result", String(error), "bad");
   } finally {
     importBusy = false;
+    byId("cancel-add").hidden = true;
     byId("add-app").disabled = false;
   }
 }
@@ -342,14 +450,14 @@ function fileName(path) {
 }
 
 function canChooseProgram(app) {
-  return Boolean(library.installed_programs) && app.kind === "windows" && app.listed !== false;
+  return Boolean(library.installed_programs) && Boolean(app.kind) && app.listed !== false;
 }
 
-function programChoice(value, title, detail, checked) {
+function radioChoice(group, value, title, detail, checked) {
   const row = make("label", "", "choice");
   const input = make("input");
   input.type = "radio";
-  input.name = "program";
+  input.name = group;
   input.value = value;
   input.checked = checked;
   const text = make("span");
@@ -361,24 +469,38 @@ function programChoice(value, title, detail, checked) {
 // `found`: the answer of `programs`, when the caller already has it (after an installer ended).
 async function openPrograms(name, found = null) {
   choosing = name;
-  byId("programs-title").textContent = found ? `${readable(name)} finished. What should Play start?` : "What should Play start?";
+  const installer = Boolean(library.apps.find((app) => app.name === name)?.installer);
+  byId("programs-title").textContent = !found ? "What should Play start?" : installer ? "Installed. What should Play start?" : `${readable(name)} finished. What should Play start?`;
   byId("programs-form").hidden = true;
   message("programs-error", "");
-  byId("programs-text").textContent = "Looking for installed programs…";
+  byId("programs-text").textContent = "Looking for programs…";
   show("programs");
   try {
     found = found || (await call("programs", { name }));
     if (choosing !== name) return;
     const paths = [...found.programs];
     if (found.chosen && !paths.includes(found.chosen)) paths.unshift(found.chosen);
+    // The wrong program picked at Add is changed here, without adding the app again.
+    const files = (found.files || []).filter((path) => path !== found.added);
     byId("programs-text").textContent = paths.length
       ? "These programs were installed inside this app's sandbox. The one you choose runs there too, with the same protection."
-      : "No installed program was found in this app's sandbox. If this app is an installer, play it, finish the installation, then come back here.";
+      : installer
+        ? "Nothing is installed in this app's sandbox yet. Press Install, finish the installation, then choose here what to play."
+        : files.length
+          ? "These programs are in the folder you added. If Play opens the wrong one, choose the game here."
+          : "No other program was found in this app. If this app is an installer, play it, finish the installation, then come back here.";
+    // zts lists the likeliest game first. After an installation that is the answer, not the installer again.
+    const preset = found.chosen || (installer && paths[0]) || "";
     byId("program-choices").replaceChildren(
-      ...paths.map((path) => programChoice(path, fileName(path), path, path === found.chosen)),
-      programChoice("", fileName(found.added), "The file you added", !found.chosen)
+      ...paths.map((path) => radioChoice("program", path, fileName(path), path, path === preset)),
+      radioChoice("program", "", fileName(found.added), installer ? "The installer you added: choose it to run it again" : "The file you added", !preset),
+      ...files.map((path) => {
+        const row = radioChoice("program", path, fileName(path), `In the added folder: ${path}`, false);
+        row.firstChild.dataset.added = "yes";
+        return row;
+      })
     );
-    byId("programs-form").hidden = !paths.length;
+    byId("programs-form").hidden = !paths.length && !files.length;
   } catch (error) {
     byId("programs-text").textContent = "";
     message("programs-error", String(error), "bad");
@@ -393,7 +515,8 @@ async function savePrograms(event) {
   byId("programs-save").disabled = true;
   message("programs-error", "");
   try {
-    await call("choose_program", { name, program: picked.value || null });
+    const added = Boolean(picked.dataset.added);
+    await call("choose_program", { name, program: added ? null : picked.value || null, file: added ? picked.value : null });
     byId("programs").close();
     await refreshLibrary();
     renderLibrary();
@@ -404,8 +527,8 @@ async function savePrograms(event) {
   }
 }
 
-// What was offered after a run is remembered, so a title that is no installer (or a "not now") is not asked about
-// again until something else was installed.
+// What was offered after a run is remembered, so a title that is no installer by its name is not asked about again
+// until something else was installed.
 function offeredBefore(name, programs) {
   const key = `zts-offered-${name}`;
   const value = JSON.stringify(programs);
@@ -418,21 +541,35 @@ function offeredBefore(name, programs) {
   return false;
 }
 
-// A title that just ended without a chosen program may have been an installer: offer what it put in its box.
+// A title that just ended without a chosen program may have been an installer: offer what it put in its box. A known
+// installer is also looked at once when the launcher starts: its run may have ended while the launcher was closed.
 async function offerInstalledPrograms() {
   const running = new Set([...library.instances.filter((i) => i.state !== "stale").map((i) => i.app), ...library.pending]);
-  const ended = [...wasRunning].filter((name) => !running.has(name));
+  for (const name of wasRunning) if (!running.has(name)) justEnded.add(name);
   wasRunning = running;
-  for (const name of ended) {
-    const app = library.apps.find((item) => item.name === name);
-    if (!app || app.program || !canChooseProgram(app)) continue;
-    try {
-      const found = await call("programs", { name });
-      if (!found.programs.length || offeredBefore(name, found.programs)) continue;
-      if (!document.querySelector("dialog[open]")) return void openPrograms(name, found);
-    } catch {
-      // The Programs button on the card still works and says what is wrong.
+  if (lookingForPrograms) return;
+  lookingForPrograms = true;
+  try {
+    for (const app of library.apps) {
+      const { name } = app;
+      if (running.has(name) || app.program || !canChooseProgram(app)) continue;
+      const ended = justEnded.delete(name);
+      if (!ended && !(app.installer && !installed.has(name))) continue;
+      let programs = [];
+      try {
+        const found = await call("programs", { name });
+        programs = found.programs;
+        installed.set(name, programs);
+        renderLibrary();
+        if (!ended || !programs.length || (!app.installer && offeredBefore(name, programs))) continue;
+        if (!document.querySelector("dialog[open]")) return void openPrograms(name, found);
+      } catch {
+        // The card still has a button that asks again and says what is wrong.
+        installed.set(name, programs);
+      }
     }
+  } finally {
+    lookingForPrograms = false;
   }
 }
 
@@ -515,6 +652,7 @@ async function confirmRemove() {
     await call("remove_app", { name });
     ratings.delete(name);
     quietRuns.delete(name);
+    installed.delete(name);
     removing = null;
     byId("remove").close();
   } catch (error) {
@@ -585,7 +723,9 @@ byId("open-import").addEventListener("click", () => show("import"));
 byId("pick-file").addEventListener("click", () => pick(false));
 byId("pick-folder").addEventListener("click", () => pick(true));
 byId("import-form").addEventListener("submit", addApp);
+byId("cancel-add").addEventListener("click", cancelAdd);
 byId("app-executable").addEventListener("input", matchPlatform);
+byId("start-choices").addEventListener("change", pickStart);
 byId("app-whole-folder").addEventListener("change", (event) => {
   const whole = selected?.whole_folder;
   if (whole) void selectSource(whole.file, !event.target.checked, true);
@@ -593,6 +733,7 @@ byId("app-whole-folder").addEventListener("change", (event) => {
 byId("open-alerts").addEventListener("click", () => openAlerts());
 byId("protection").addEventListener("click", () => show("readiness"));
 byId("recheck").addEventListener("click", checkProtection);
+byId("drive").addEventListener("change", chooseDrive);
 byId("remove-confirm").addEventListener("click", confirmRemove);
 byId("programs-form").addEventListener("submit", savePrograms);
 byId("settings-form").addEventListener("submit", saveSettings);
@@ -611,6 +752,7 @@ async function openStartupTarget() {
 }
 
 if (bridge) {
+  bridge.event.listen("zts-adding", ({ payload }) => showProgress(payload)).catch(() => {});
   bridge.event.listen("zts-import", ({ payload }) => selectSource(payload)).catch((error) => message("notice", String(error), "bad"));
   // A later "Run in zts" whose argument could not be taken (see `zts_ui::single`) says why here.
   bridge.event.listen("zts-notice", ({ payload }) => message("notice", String(payload), "bad")).catch((error) => message("notice", String(error), "bad"));
@@ -620,8 +762,10 @@ if (bridge) {
   }).catch((error) => message("notice", String(error), "bad"));
   void openStartupTarget();
   void refreshLibrary();
+  void refreshDrives();
   void checkProtection();
   setInterval(refreshLibrary, 2500);
+  setInterval(refreshDrives, 30000);
 } else {
   message("notice", "Open the zts desktop app to manage protected apps.");
   void checkProtection();

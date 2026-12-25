@@ -739,6 +739,10 @@ static int open_link(const wchar_t *address) {
 int wmain(int argc, wchar_t **argv) {
     if (argc == 3 && wcscmp(argv[1], L"link") == 0) return open_link(argv[2]);
     if (argc >= 4 && wcscmp(argv[1], L"start") == 0) return start_program(argv[2], argv[3]);
+    /* A browser started by its name (folders.rs link_reg): the address is one of its arguments. */
+    for (int i = 1; i < argc; i++) {
+        if (_wcsnicmp(argv[i], L"http://", 7) == 0 || _wcsnicmp(argv[i], L"https://", 8) == 0) return open_link(argv[i]);
+    }
     if (argc != 5 && argc != 6) {
         fprintf(stderr, "usage: win_probe <plan file> <SbieIni.exe> <nonce> <plan sha256> [<report pipe>]\n");
         return 64;

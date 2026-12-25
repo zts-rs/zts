@@ -22,7 +22,7 @@ use windows_sys::Win32::System::JobObjects::{
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows_sys::Win32::System::Threading::{
     CreateEventW, CreateProcessW, DeleteProcThreadAttributeList, GetCurrentProcess, GetCurrentProcessId, GetExitCodeProcess, GetProcessTimes, InitializeProcThreadAttributeList, OpenProcess,
-    OpenEventW, OpenThread, ResetEvent, ResumeThread, SetEvent, SuspendThread, TerminateProcess, UpdateProcThreadAttribute, WaitForMultipleObjects, WaitForSingleObject, INFINITE, CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT, EXTENDED_STARTUPINFO_PRESENT,
+    OpenEventW, OpenThread, ResetEvent, ResumeThread, SetEvent, SetPriorityClass, SuspendThread, TerminateProcess, UpdateProcThreadAttribute, WaitForMultipleObjects, WaitForSingleObject, INFINITE, CREATE_NO_WINDOW, HIGH_PRIORITY_CLASS, CREATE_UNICODE_ENVIRONMENT, EXTENDED_STARTUPINFO_PRESENT,
     PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SUSPEND_RESUME, PROC_THREAD_ATTRIBUTE_JOB_LIST, QueryFullProcessImageNameW, STARTUPINFOEXW,
     THREAD_SUSPEND_RESUME, CREATE_BREAKAWAY_FROM_JOB, CREATE_NEW_PROCESS_GROUP, STARTF_USESTDHANDLES, STARTUPINFOW,
 };
@@ -97,6 +97,16 @@ pub fn current() -> ProcId {
     let pid = unsafe { GetCurrentProcessId() };
     let created = handle_creation_time(unsafe { GetCurrentProcess() }).unwrap_or(0);
     ProcId { pid, created }
+}
+
+/// zts's threads wait nearly all the time; when one has something to read, it goes before every thread of a program at
+/// normal priority. A program zts starts gets the normal class (`CreateProcessW` hands on only a LOWER one).
+pub fn go_first() -> io::Result<()> {
+    // SAFETY: the pseudo-handle of this process.
+    if unsafe { SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS) } == 0 {
+        return Err(last_error("SetPriorityClass"));
+    }
+    Ok(())
 }
 
 /// Process control, plus the handles of the processes zts started (so their

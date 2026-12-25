@@ -17,6 +17,40 @@ pub struct App {
     /// The program from the title's box that Play starts instead of the added file, if one was chosen.
     #[serde(default)]
     pub program: Option<String>,
+    /// The added file, relative to the title's files (an older `zts list --json` does not say).
+    #[serde(default)]
+    pub entry: Option<String>,
+    /// The added file is an installer: it is run once, and what it installs is then played from the box.
+    #[serde(default)]
+    pub installer: bool,
+}
+
+/// A drive that can hold apps, as the page offers it.
+#[derive(Debug, PartialEq, Eq, Serialize)]
+pub struct Drive {
+    /// `D:`
+    pub drive: String,
+    pub label: String,
+    pub current: bool,
+}
+
+/// The answer of `zts drive --json`.
+pub fn parse_drives(json: &[u8]) -> Result<Vec<Drive>, String> {
+    #[derive(Deserialize)]
+    struct Said {
+        drive: String,
+        free: Option<u64>,
+        apps: usize,
+        current: bool,
+    }
+    let said: Vec<Said> = serde_json::from_slice(json).map_err(|_| "Could not read the list of drives.")?;
+    Ok(said
+        .into_iter()
+        .map(|Said { drive, free, apps, current }| {
+            let free = free.map(|free| format!(" · {} free", zts_core::disk::readable_size(free))).unwrap_or_default();
+            Drive { label: format!("{drive}{free} · {apps} app{}", if apps == 1 { "" } else { "s" }), drive, current }
+        })
+        .collect())
 }
 
 /// The answer of `zts programs --json`.
@@ -25,6 +59,9 @@ pub struct Programs {
     pub added: String,
     pub chosen: Option<String>,
     pub programs: Vec<String>,
+    /// The programs among the added files, `added` with them (an older `zts` does not say).
+    #[serde(default)]
+    pub files: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
@@ -103,6 +140,9 @@ pub struct Library {
     /// This computer can start a program that an installer put inside a title's box (`zts programs`).
     #[serde(default)]
     pub installed_programs: bool,
+    /// An installer can also be run in the user's terminal (see [`crate::terminal`]).
+    #[serde(default)]
+    pub terminal: bool,
     /// An app has its own window, sound and graphics card settings here (Linux, `zts settings`).
     #[serde(default)]
     pub settings: bool,
@@ -130,7 +170,12 @@ pub struct Card {
 }
 
 pub fn parse_library(output: &[u8]) -> Result<Library, String> {
-    serde_json::from_slice(output).map_err(|_| "Could not read the app library. Check that the desktop app and zts tools are from the same release.".into())
+    let mut library: Library = serde_json::from_slice(output).map_err(|_| "Could not read the app library. Check that the desktop app and zts tools are from the same release.")?;
+    for app in &mut library.apps {
+        let file = app.entry.as_deref().and_then(|entry| entry.rsplit('/').next());
+        app.installer = app.kind.is_some() && file.is_some_and(zts_core::programs::is_installer_name);
+    }
+    Ok(library)
 }
 
 #[derive(Debug, Serialize)]
@@ -139,31 +184,70 @@ pub struct Check {
     pub message: String,
 }
 
+/// An app that was added: what zts calls it, and what the check of its files said.
+#[derive(Debug, Serialize)]
+pub struct Added {
+    pub name: String,
+    #[serde(flatten)]
+    pub check: Check,
+}
+
 pub fn parse_preflight(success: bool, output: &[u8]) -> Check {
     match serde_json::from_slice::<PreflightReport>(output) {
         Ok(report) if success && report.passed() => Check { ok: true, message: "App checks passed.".into() },
         Ok(report) if report.problems.iter().any(|p| p == zts_core::preflight::WINDOWS_AS_LINUX) => Check { ok: false, message: "This is a Windows program that was added as a Linux one. Remove it and add it again.".into() },
-        Ok(report) if !report.problems.is_empty() => Check { ok: false, message: "An app file is missing or has changed. Check the app files and add a fresh copy.".into() },
+        Ok(report) if !report.problems.is_empty() => Check { ok: false, message: changed_files(&report.problems) },
         Ok(_) => Check { ok: false, message: "Security checks found a problem with this executable.".into() },
         Err(_) => Check { ok: false, message: "Could not verify this app. Check its executable and app files.".into() },
+    }
+}
+
+/// What to do about files of zts's copy that are no longer as they were added.
+pub(crate) fn changed_files(problems: &[String]) -> String {
+    let named = |start: &str| problems.iter().filter_map(|p| p.strip_prefix(start)).collect::<Vec<_>>();
+    let list = |files: &[&str]| match files {
+        [] => String::new(),
+        [one] => one.to_string(),
+        [first, rest @ ..] => format!("{first} and {} more", rest.len()),
+    };
+    let missing = named("missing: ");
+    if !missing.is_empty() {
+        return format!(
+            "zts's copy lost {}. An antivirus often does that to games from the internet: look at what it removed (Windows Security, Protection history). Then remove this app here and add it again, or restore the file there.",
+            list(&missing)
+        );
+    }
+    let changed = [named("modified: "), named("unexpected new entry: ")].concat();
+    match changed.is_empty() {
+        true => "An app file is missing or has changed. Remove this app and add a fresh copy.".into(),
+        false => format!("{} in zts's copy changed since it was added. Remove this app and add a fresh copy.", list(&changed)),
     }
 }
 
 #[derive(Debug, Serialize)]
 pub struct Readiness {
     pub ready: bool,
-    pub issues: Vec<&'static str>,
+    pub issues: Vec<String>,
 }
 
 pub fn parse_doctor(success: bool, output: &str) -> Readiness {
     let ready = success && output.lines().any(|line| line.trim() == "doctor: ready");
     let mut issues = Vec::new();
     if !ready {
-        for line in output.lines().filter(|line| line.trim_start().starts_with("[FAIL]")) {
+        for line in output.lines().filter(|line| ["[FAIL]", "[missing] bwrap"].iter().any(|s| line.trim_start().starts_with(s))) {
+            // What follows says itself what to do, for this computer.
+            let after = |mark: &str| line.split_once(mark).map(|(_, detail)| detail.trim()).filter(|d| !d.is_empty());
+            if let Some(why) = after("making a sandbox") {
+                issues.push(format!("{}.", zts_core::report::sentence(why)));
+                continue;
+            }
+            if let Some(how) = after("install: ").filter(|_| line.contains("[missing]")) {
+                issues.push(format!("Bubblewrap is missing, and zts needs it to protect this computer. To install it: {how}"));
+                continue;
+            }
             let hint = match line {
-                l if l.contains("cgroup") || l.contains("user namespaces") => "This Linux session could not start an isolated app. Use a desktop session with systemd and sandbox support.",
+                l if l.contains("cgroup") => "This Linux session could not start an isolated app. Use a desktop session with systemd and sandbox support.",
                 l if l.contains("seccomp") => "This Linux kernel does not provide the required app monitoring.",
-                l if l.contains("bwrap") => "Bubblewrap is required for protected apps on Linux.",
                 l if l.contains("zts-init") => "Reinstall the zts command-line tools alongside the desktop app.",
                 // before the group match: this check's detail names the group the installer allows
                 l if l.contains("ETW trace providers") => "Run the zts installer once more as an administrator, so Windows lets zts monitor apps from your account. Then check again.",
@@ -175,12 +259,12 @@ pub fn parse_doctor(success: bool, output: &str) -> Readiness {
                 l if l.contains("ETW") || l.contains("store") || l.contains("backend") => "Run the zts installer from this Windows account to finish the setup, then check again.",
                 _ => "A required protection check failed. Run zts doctor in a terminal for the setup details.",
             };
-            if !issues.contains(&hint) {
-                issues.push(hint);
+            if !issues.iter().any(|i| i == hint) {
+                issues.push(hint.to_string());
             }
         }
         if issues.is_empty() {
-            issues.push("Protection could not be checked. Run zts doctor in a terminal for the setup details.");
+            issues.push("Protection could not be checked. Run zts doctor in a terminal for the setup details.".into());
         }
     }
     Readiness { ready, issues }
@@ -371,12 +455,23 @@ mod tests {
     /// The two Windows setup steps a user can fix are named: Sandboxie-Plus (missing, driver or service stopped, or the
     /// backend refusing because of it) and the Performance Log Users group (the installer adds the account, then sign out and
     /// in). The generic "finish the setup" hint said neither.
+    /// The command comes from zts, which knows the system it runs on.
+    #[test]
+    fn what_a_linux_system_needs_is_told_with_its_command() {
+        let line = format!("  [FAIL] {:<44} this computer lets only programs it knows make a sandbox. Allow zts, once: zts apparmor | sudo tee x", "making a sandbox");
+        let r = parse_doctor(false, &format!("{line}\ndoctor: NOT READY (exit 69)\n"));
+        assert_eq!(r.issues, ["This computer lets only programs it knows make a sandbox. Allow zts, once: zts apparmor | sudo tee x."]);
+        let missing = "tools (required):\n  [missing] bwrap                    needed for x (y) — install: sudo apt install bubblewrap\n  [missing] wine  needed for z — install: w\n";
+        let r = parse_doctor(false, &format!("{missing}doctor: NOT READY (exit 69)\n"));
+        assert_eq!(r.issues, ["Bubblewrap is missing, and zts needs it to protect this computer. To install it: sudo apt install bubblewrap"]);
+    }
+
     #[test]
     fn windows_doctor_failures_name_the_step_that_fixes_them() {
         let one = |line: &str| {
             let r = parse_doctor(false, &format!("{line}\ndoctor: NOT READY (exit 69)\n"));
             assert_eq!(r.issues.len(), 1, "{line}: {:?}", r.issues);
-            r.issues[0]
+            r.issues[0].clone()
         };
         for line in [
             "  [FAIL] Sandboxie-Plus                               C:\\Program Files\\Sandboxie-Plus is missing",
@@ -586,5 +681,18 @@ mod tests {
         assert!(parse_preflight(true, report).ok);
         assert!(!parse_preflight(false, report).ok);
         assert!(!parse_preflight(true, b"invalid").ok);
+    }
+
+    /// Antivirus programs take files out of cracked and modded games, from zts's copy too. The page names the file and
+    /// where to look, not only that something is wrong.
+    #[test]
+    fn a_file_that_is_gone_is_named_with_the_likely_cause() {
+        let told = |problems: &[&str]| changed_files(&problems.iter().map(|p| p.to_string()).collect::<Vec<_>>());
+        let gone = told(&["missing: bin/steam_api64.dll"]);
+        assert!(gone.contains("lost bin/steam_api64.dll.") && gone.contains("antivirus"), "{gone}");
+        assert!(told(&["missing: a.dll", "missing: b.dll", "missing: c.dll"]).contains("a.dll and 2 more"));
+        let changed = told(&["modified: game.exe"]);
+        assert!(changed.starts_with("game.exe in zts's copy changed") && !changed.contains("antivirus"), "{changed}");
+        assert!(told(&["executable: something else"]).contains("add a fresh copy"));
     }
 }

@@ -82,12 +82,34 @@ pub enum NetworkMode {
     Offline,
 }
 
+/// What happens when a title writes into its own app folder. The imported files are never changed either way: they are what
+/// is checked before each launch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AppChanges {
+    /// The write goes to a layer of the title's own that only it sees and that is kept across runs. Many games keep their
+    /// settings and saves next to their program.
+    #[default]
+    Keep,
+    /// The write is refused.
+    Refuse,
+}
+
+impl AppChanges {
+    fn is_default(&self) -> bool {
+        *self == AppChanges::default()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SandboxSection {
     #[serde(default)]
     pub network: NetworkMode,
-    /// Mount the app files read-write (default: read-only).
+    #[serde(default, skip_serializing_if = "AppChanges::is_default")]
+    pub app_changes: AppChanges,
+    /// Linux: mount the imported files themselves read-write, so that a change fails the next check. `app_changes` is
+    /// what a title that writes into its own folder needs.
     #[serde(default)]
     pub app_writable: bool,
     /// cgroup `memory.max`, e.g. "4G", "512M" or "max".
@@ -105,6 +127,7 @@ impl Default for SandboxSection {
     fn default() -> Self {
         SandboxSection {
             network: NetworkMode::Offline,
+            app_changes: AppChanges::default(),
             app_writable: false,
             memory_max: None,
             pids_max: Some(4096),
@@ -374,16 +397,15 @@ impl Profile {
         if let Err(e) = validate_relative_path(&self.app.executable) {
             errs.push(format!("app.executable: {e}"));
         }
-        if self.app.kind == AppKind::Windows
-            && !self.app.executable.to_ascii_lowercase().ends_with(".exe")
-        {
-            errs.push("app.executable: windows apps must point at a .exe".into());
+        if self.app.kind == AppKind::Windows && crate::programs::windows_file(&self.app.executable).is_none() {
+            errs.push("app.executable: windows apps must point at a .exe, .msi, .bat or .cmd file".into());
         }
         if let Some(p) = &self.app.program {
-            if self.app.kind != AppKind::Windows {
-                errs.push("app.program: only a windows title can start a program from its box".into());
-            }
-            if let Err(e) = validate_windows_program(p) {
+            let valid = match self.app.kind {
+                AppKind::Windows => validate_windows_program(p),
+                AppKind::Linux => validate_absolute_path(p),
+            };
+            if let Err(e) = valid {
                 errs.push(format!("app.program: {e}"));
             }
         }
@@ -561,6 +583,7 @@ pub fn validate_name(name: &str) -> std::result::Result<(), String> {
     }
 }
 
+/// What a shell or a rule would read as a pattern.
 const WILDCARD_CHARS: &[char] = &['*', '?', '[', ']', '{', '}'];
 
 fn has_wildcard(s: &str) -> bool {
@@ -568,7 +591,7 @@ fn has_wildcard(s: &str) -> bool {
 }
 
 /// A relative path that stays inside its root: no absolute paths, no `..`,
-/// no `.`-only or empty components, no NUL, no wildcards.
+/// no `.`-only or empty components, no NUL, no `*` or `?`. (Brackets are plain letters of a name: `Game [v1.2]`.)
 pub fn validate_relative_path(p: &str) -> std::result::Result<(), String> {
     if p.is_empty() {
         return Err("empty path".into());
@@ -576,7 +599,7 @@ pub fn validate_relative_path(p: &str) -> std::result::Result<(), String> {
     if p.chars().any(char::is_control) {
         return Err("contains control characters".into());
     }
-    if has_wildcard(p) {
+    if p.contains(['*', '?']) {
         return Err("wildcards are not allowed".into());
     }
     if p.contains('\\') {
@@ -599,7 +622,7 @@ pub fn validate_relative_path(p: &str) -> std::result::Result<(), String> {
 /// uses INSTEAD of the base), a `:` anywhere (alternate data streams), a reserved device name (`CON`, `nul.txt`), a
 /// component ending in `.` or ` ` (Win32 strips them, so two names reach one file), and `< > " |`.
 ///
-/// Only the add paths use it: a profile already in the store is still loaded under [`validate_relative_path`], so a
+/// Only the add paths use it, and not for a Linux app's program on Linux: a profile already in the store is still loaded under [`validate_relative_path`], so a
 /// title added by an older build stays loadable and removable.
 pub fn validate_import_path(p: &str) -> std::result::Result<(), String> {
     validate_relative_path(p)?;
@@ -811,6 +834,20 @@ sha256 = "{SHA}"
         assert!(!p.sandbox.app_writable);
     }
 
+    /// Games keep settings and saves next to their program. A title may change its own folder unless its profile says no;
+    /// a profile written by an older zts has no such key and gets it too, and the default is not written out, so an older
+    /// zts still reads the profile.
+    #[test]
+    fn an_app_may_change_its_own_folder_unless_the_profile_refuses() {
+        let mut p = Profile::from_toml_str(&base()).unwrap();
+        assert_eq!(p.sandbox.app_changes, AppChanges::Keep);
+        assert!(!p.to_toml_string().unwrap().contains("app_changes"));
+        p.sandbox.app_changes = AppChanges::Refuse;
+        let s = p.to_toml_string().unwrap();
+        assert!(s.contains("app_changes = \"refuse\""), "{s}");
+        assert_eq!(Profile::from_toml_str(&s).unwrap(), p);
+    }
+
     #[test]
     fn roundtrip() {
         let p = Profile::from_toml_str(&base()).unwrap();
@@ -828,6 +865,26 @@ sha256 = "{SHA}"
     fn only_offline_network() {
         let s = base() + "\n[sandbox]\nnetwork = \"host\"\n";
         assert!(matches!(Profile::from_toml_str(&s), Err(ZtsError::ProfileParse(_))));
+    }
+
+    #[test]
+    fn a_windows_app_starts_from_what_windows_can_start() {
+        for (exe, ok) in [("Game.exe", true), ("Tool.msi", true), ("bin/play.bat", true), ("Game.dll", false), ("game", false)] {
+            let r = Profile::new("g", AppKind::Windows, exe, &"0".repeat(64)).validate();
+            assert_eq!(r.is_ok(), ok, "{exe}: {r:?}");
+        }
+    }
+
+    /// Downloaded games are full of them (`Game [v1.2] {GOG}`): they are plain letters of a name, and only a name on
+    /// its own is ever made of this. What zts itself would match with (`*`, `?`) stays out.
+    #[test]
+    fn brackets_are_part_of_a_file_name() {
+        for ok in ["Game [v1.2]/Game.exe", "{GOG} Game/bin [x64]/Game.exe", "[Setup].exe"] {
+            assert!(validate_relative_path(ok).is_ok() && validate_import_path(ok).is_ok(), "{ok}");
+        }
+        for bad in ["*/Game.exe", "Gam?.exe"] {
+            assert!(validate_relative_path(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]
@@ -1040,7 +1097,12 @@ sha256 = "{SHA}"
             assert!(p.validate().unwrap_err().to_string().contains("app.program"), "{bad:?}");
         }
         let mut linux = Profile::new("demo", AppKind::Linux, "game.sh", &"a".repeat(64));
-        linux.app.program = Some("C:\\Game\\game.exe".into());
-        assert!(linux.validate().unwrap_err().to_string().contains("app.program"));
+        for bad in ["C:\\Game\\game.exe", "game/start.sh", "/home/zts/../x", "/home/zts/a\nb", ""] {
+            linux.app.program = Some(bad.into());
+            assert!(linux.validate().unwrap_err().to_string().contains("app.program"), "{bad:?}");
+        }
+        // Where a Linux installer puts it.
+        linux.app.program = Some("/home/zts/GOG Games/Game/start.sh".into());
+        linux.validate().unwrap();
     }
 }

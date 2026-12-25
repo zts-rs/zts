@@ -9,6 +9,7 @@
 use std::io;
 use std::time::{Duration, Instant};
 
+use crate::boxcfg::IniOp;
 use crate::monitors::{SysmonEvent, TraceKind, TraceRecord};
 
 // ---------------------------------------------------------------------------
@@ -426,6 +427,71 @@ fn xml_unescape(s: &str) -> String {
 // ---------------------------------------------------------------------------
 // Sandboxie configuration read-back (`SbieApi_QueryConf` by index).
 
+/// `MSGID_SBIE_INI_SET_SETTING` / `ADD_SETTING` / `DEL_SETTING` of Sandboxie's service.
+const INI_SET: u32 = 0x1811;
+const INI_ADD: u32 = 0x1812;
+const INI_DEL: u32 = 0x1814;
+/// Characters of the message's fixed text fields, the end mark included.
+const INI_FIELD: usize = 66;
+/// Where the fields of `SBIE_INI_SETTING_REQ` start, in bytes, and the size of the struct itself.
+const INI_REFRESH_AT: usize = 140;
+const INI_SECTION_AT: usize = 142;
+const INI_SETTING_AT: usize = 274;
+const INI_VALUE_LEN_AT: usize = 408;
+const INI_VALUE_AT: usize = 412;
+const INI_STRUCT: usize = 416;
+
+/// The message `SbieIni.exe` sends to Sandboxie's service for one change of a box section (`SBIE_INI_SETTING_REQ`,
+/// core/svc/sbieiniwire.h), as 32-bit words so that it is aligned the way the service's own struct is. With `save` the
+/// service writes `Sandboxie.ini` and reloads the driver after this change; without it the change waits in the
+/// service's memory for the next one that does. Sandboxie's own manager sends its changes like this too.
+pub fn ini_request(box_name: &str, op: &IniOp, save: bool) -> Result<Vec<u32>, String> {
+    let (msg, key, value) = match op {
+        IniOp::Set(k, v) => (INI_SET, k, v.as_str()),
+        IniOp::Append(k, v) => (INI_ADD, k, v.as_str()),
+        IniOp::Delete(k, v) => (INI_DEL, k, v.as_str()),
+        IniOp::Clear(k) => (INI_SET, k, ""),
+    };
+    let field = |name: &str, what: &str| -> Result<Vec<u16>, String> {
+        let u: Vec<u16> = name.encode_utf16().collect();
+        // An empty name means something else to the service (the global section, a whole section), and so does `*`.
+        if u.is_empty() || name == "*" || u.len() >= INI_FIELD || name.contains(['\0', '\r', '\n']) {
+            return Err(format!("{what} {name:?} cannot be written to Sandboxie.ini"));
+        }
+        Ok(u)
+    };
+    let (section, setting) = (field(box_name, "the box name")?, field(key, "the setting")?);
+    if value.contains(['\0', '\r', '\n']) || (value.is_empty() && !matches!(op, IniOp::Clear(_))) {
+        return Err(format!("the value {value:?} of {key} cannot be written to Sandboxie.ini"));
+    }
+    let value: Vec<u16> = value.encode_utf16().collect();
+    let length = INI_STRUCT + (value.len() + 1) * 2;
+    let mut b = vec![0u8; length.next_multiple_of(4)];
+    let mut put = |at: usize, units: &[u16]| {
+        for (i, u) in units.iter().enumerate() {
+            b[at + i * 2..at + i * 2 + 2].copy_from_slice(&u.to_le_bytes());
+        }
+    };
+    put(INI_SECTION_AT, &section);
+    put(INI_SETTING_AT, &setting);
+    put(INI_VALUE_AT, &value);
+    b[0..4].copy_from_slice(&(length as u32).to_le_bytes());
+    b[4..8].copy_from_slice(&msg.to_le_bytes());
+    b[INI_REFRESH_AT] = u8::from(save);
+    b[INI_VALUE_LEN_AT..INI_VALUE_LEN_AT + 4].copy_from_slice(&(value.len() as u32).to_le_bytes());
+    Ok(b.as_chunks::<4>().0.iter().map(|c| u32::from_ne_bytes(*c)).collect())
+}
+
+/// What the service's answer to an [`ini_request`] means.
+pub fn ini_answer(status: u32) -> Result<(), String> {
+    match status {
+        0 => Ok(()),
+        0xC000_006A => Err("Sandboxie's settings are protected by a password: take it off in Sandboxie (Options > Global Settings), zts has to write its boxes there".into()),
+        0xC000_0155 => Err("Sandboxie lets only administrators change its settings: turn off \"Only administrators can make changes\" in Sandboxie (Options > Global Settings), zts has to write its boxes there".into()),
+        s => Err(format!("Sandboxie's service refused a box setting (status {s:#x})")),
+    }
+}
+
 /// The index is past the last value or name (end of the enumeration).
 pub const STATUS_RESOURCE_NAME_NOT_FOUND: i32 = 0xC000_008B_u32 as i32;
 /// The value does not fit the buffer.
@@ -466,6 +532,80 @@ mod tests {
 
     fn utf16z(s: &str) -> Vec<u8> {
         s.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect()
+    }
+
+    #[test]
+    fn a_box_setting_is_sent_the_way_sandboxies_service_reads_it() {
+        /// `SBIE_INI_SETTING_REQ` as the C compiler lays it out for the service.
+        #[repr(C)]
+        struct Req {
+            length: u32,
+            msgid: u32,
+            password: [u16; 66],
+            refresh: u8,
+            section: [u16; 66],
+            setting: [u16; 66],
+            value_len: u32,
+            value: [u16; 1],
+        }
+        assert_eq!(
+            (INI_REFRESH_AT, INI_SECTION_AT, INI_SETTING_AT, INI_VALUE_LEN_AT, INI_VALUE_AT, INI_STRUCT),
+            (
+                std::mem::offset_of!(Req, refresh),
+                std::mem::offset_of!(Req, section),
+                std::mem::offset_of!(Req, setting),
+                std::mem::offset_of!(Req, value_len),
+                std::mem::offset_of!(Req, value),
+                std::mem::size_of::<Req>()
+            )
+        );
+        let text = |b: &[u8], at: usize| -> String { String::from_utf16(&b[at..].chunks(2).map(|c| u16::from_le_bytes([c[0], c[1]])).take_while(|u| *u != 0).collect::<Vec<_>>()).unwrap() };
+        let bytes = |op: &IniOp, save| ini_request("zts_ab", op, save).unwrap().iter().flat_map(|w| w.to_ne_bytes()).collect::<Vec<u8>>();
+        let word = |b: &[u8], at: usize| u32::from_le_bytes(b[at..at + 4].try_into().unwrap());
+
+        let b = bytes(&IniOp::Append("ClosedFilePath".into(), "C:\\Üsers\\x".into()), false);
+        assert_eq!((word(&b, 4), b[140], word(&b, 408)), (0x1812, 0, 10));
+        assert_eq!((text(&b, 8), text(&b, 142), text(&b, 274), text(&b, 412)), ("".into(), "zts_ab".into(), "ClosedFilePath".into(), "C:\\Üsers\\x".into()));
+        // The service checks that the text and its end mark are inside the length it was told.
+        assert_eq!(word(&b, 0), 416 + 22);
+        assert!(b.len() >= word(&b, 0) as usize);
+
+        assert_eq!(word(&bytes(&IniOp::Set("A".into(), "1".into()), true), 4), 0x1811);
+        assert_eq!(bytes(&IniOp::Set("A".into(), "1".into()), true)[140], 1, "the last one saves");
+        assert_eq!(word(&bytes(&IniOp::Delete("A".into(), "1".into()), true), 4), 0x1814);
+        let clear = bytes(&IniOp::Clear("A".into()), true);
+        assert_eq!((word(&clear, 4), word(&clear, 408)), (0x1811, 0), "a cleared key is a set without a value");
+    }
+
+    #[test]
+    fn a_setting_that_would_mean_something_else_to_the_service_is_not_sent() {
+        let set = |k: &str, v: &str| IniOp::Set(k.into(), v.into());
+        // `*` removes the whole section, an empty name replaces it, an empty section is [GlobalSettings], and an
+        // append or a delete without a value does something else than it says.
+        for (b, op) in [
+            ("zts_a", set("*", "x")),
+            ("zts_a", set("", "x")),
+            ("", set("A", "x")),
+            ("zts_a", IniOp::Clear("*".into())),
+            ("zts_a", IniOp::Delete("A".into(), "".into())),
+            ("zts_a", IniOp::Append("A".into(), "".into())),
+            ("zts_a", set("A", "x\r\n[GlobalSettings]")),
+            ("zts_a", set("A", "x\0y")),
+            ("zts_a", set("A\nB", "x")),
+            ("zts_a", set(&"k".repeat(66), "x")),
+            (&"b".repeat(66), set("A", "x")),
+        ] {
+            assert!(ini_request(b, &op, true).is_err(), "{b:?} {op:?}");
+        }
+        assert!(ini_request("zts_a", &set(&"k".repeat(65), &"v".repeat(5000)), true).is_ok());
+    }
+
+    #[test]
+    fn a_refused_setting_says_what_to_change_in_sandboxie() {
+        assert_eq!(ini_answer(0), Ok(()));
+        assert!(ini_answer(0xC000_006A).unwrap_err().contains("password"));
+        assert!(ini_answer(0xC000_0155).unwrap_err().contains("administrators"));
+        assert!(ini_answer(0xC000_000D).unwrap_err().contains("0xc000000d"));
     }
 
     #[test]

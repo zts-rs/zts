@@ -162,9 +162,8 @@ pub fn monitors(plat: &WinPlatform, plan: &MonitorPlan) -> Result<Vec<Box<dyn Be
     let reader = plat.sbie.trace_reader().map_err(|e| format!("Sandboxie trace: {e}"))?;
     v.push(Box::new(SbieTraceMonitor::new(reader, &plan.box_name, plat.sbie.clone(), plan.trace.clone())));
 
-    let host = plat.host_info().map_err(|e| e.to_string())?;
     let (user, bx) = (plan.user.clone(), plan.box_name.clone());
-    let root = crate::boxcfg::box_root(&host, &plan.tid);
+    let root = crate::boxcfg::box_root(&plat.host, &plan.tid);
     v.push(Box::new(SnapshotMonitor::new(
         "box-run-keys",
         "box-run-key",

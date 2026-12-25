@@ -106,7 +106,7 @@ impl HelperLog for NoHelperLog {
 
 /// Sandboxie: configuration and the box's process list.
 pub trait SbieCtl: Send + Sync {
-    /// Make the box section `cfg` (`SbieIni`), writing only the keys whose values differ from what the driver
+    /// Make the box section `cfg`, writing only the keys whose values differ from what the driver
     /// applies now ([`crate::boxcfg::plan_box_write`]; `same(key, written, read_back)` compares one value).
     fn write_box(&self, cfg: &BoxConfig, same: &dyn Fn(&str, &str, &str) -> bool, log: &dyn HelperLog) -> io::Result<()>;
     /// Make the driver load the new configuration.
