@@ -33,7 +33,7 @@ install -m 0755 -- "$target/release/zts-init" "$bin/zts-init"
 plugin="$prefix/lib/zts"
 source="$root/crates/zts-linux/alsa/zts_pcm.c"
 build=$(mktemp -d)
-trap 'rm -f -- "$build"/zts-alsa.so "$build"/zts-alsa32.so; rmdir -- "$build"' EXIT
+trap 'rm -f -- "$build"/zts-alsa.so "$build"/zts-alsa32.so "$build"/*.tar.*; rmdir -- "$build"' EXIT
 flags=(-shared -fPIC -DPIC -O2 -Wall -Wextra)
 if cc "${flags[@]}" -o "$build/zts-alsa.so" "$source" -lasound; then
     install -d -- "$plugin"
@@ -45,6 +45,32 @@ if cc "${flags[@]}" -o "$build/zts-alsa.so" "$source" -lasound; then
     fi
 else
     printf 'Note: the sound plugin was not built (a C compiler and the ALSA headers are needed); apps use the simple sound output.\n' >&2
+fi
+
+# DirectX for Windows games: with these two, most draw several times faster than with Wine's own. zts itself downloads
+# nothing, so this is the one place that does: exactly these files, or none. ZTS_NO_DXVK=1 leaves them out, and
+# `zts dxvk` adds or removes them at any time.
+dxvk=(
+    "https://github.com/doitsujin/dxvk/releases/download/v3.2.1/dxvk-3.2.1.tar.gz 18798917339c189a6b310f7f72a52fb85bbffc3b2c947b7934b5d271e522405c"
+    "https://github.com/HansKristian-Work/vkd3d-proton/releases/download/v3.2/vkd3d-proton-3.2.tar.zst 48c7bec7ce0846d045d97998a66a9d1a34bc7643ef6dae75a3cb81e810d08d9b"
+)
+take_dxvk() {
+    local entry url sum file files=()
+    for entry in "${dxvk[@]}"; do
+        read -r url sum <<< "$entry"
+        file="$build/${url##*/}"
+        printf 'Downloading %s\n' "$url"
+        curl -fsSL --proto '=https' --retry 2 --max-time 300 -o "$file" -- "$url" || return 1
+        if ! printf '%s  %s\n' "$sum" "$file" | sha256sum --check --status; then
+            printf 'This is not the file that zts was tested with: %s\n' "$url" >&2
+            return 1
+        fi
+        files+=("$file")
+    done
+    "$bin/zts-bin" dxvk -- "${files[@]}"
+}
+if [[ -z ${ZTS_NO_DXVK:-} && $("$bin/zts-bin" dxvk --json 2>/dev/null) != *'"dx11":true,"dx12":true'* ]]; then
+    take_dxvk || printf 'Note: DXVK was not installed, so DirectX games draw with the slower one of Wine. `%s dxvk` says how to add it.\n' "$bin/zts" >&2
 fi
 
 install -m 0644 -- "$icon" "$share/icons/hicolor/scalable/apps/zts.svg"

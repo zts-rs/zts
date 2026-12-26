@@ -27,6 +27,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <signal.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -311,6 +312,21 @@ static void mode_pids_limit(void) {
     }
 }
 
+static volatile sig_atomic_t asked;
+
+static void on_term(int signal) {
+    (void)signal;
+    asked = 1;
+}
+
+/* A game that saves when it is asked to end; `deaf`: one that does not listen. */
+static void mode_stay(int argc, char **argv) {
+    signal(SIGTERM, argc > 0 && !strcmp(argv[0], "deaf") ? SIG_IGN : on_term);
+    report("STAYS 1");
+    for (int i = 0; i < 300 && !asked; i++) usleep(100000);
+    report("ASKED %d", (int)asked);
+}
+
 int main(int argc, char **argv) {
     clock_gettime(CLOCK_MONOTONIC, &t0);
     if (!lab_gate()) return 3;
@@ -333,6 +349,7 @@ int main(int argc, char **argv) {
     else if (!strcmp(m, "sockloop")) mode_sockloop(argc - 2, argv + 2);
     else if (!strcmp(m, "env")) mode_env();
     else if (!strcmp(m, "pids-limit")) mode_pids_limit();
+    else if (!strcmp(m, "stay")) mode_stay(argc - 2, argv + 2);
     else {
         report("UNKNOWN_MODE %s", m);
         return 2;

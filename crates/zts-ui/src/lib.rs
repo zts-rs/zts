@@ -1,5 +1,6 @@
 mod cli;
 pub mod import;
+pub mod shortcut;
 pub mod single;
 pub mod startup;
 pub mod terminal;
@@ -11,12 +12,19 @@ use std::process::Child;
 
 use cli::{Cli, Request};
 pub use cli::{Adding, Progress, Start};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use zts_core::profile::{validate_name, AppKind};
 use zts_core::programs;
 use zts_core::report::{self, RunReport};
+use zts_core::store::behind_link;
+use zts_core::unpacked::archive_for;
 
-pub use view::{Added, Drive, Alert, Check, InstanceState, Library, Programs, Readiness, Settings};
+pub use zts_core::notes::Note;
+pub use zts_core::space::Room;
+pub use zts_core::put::{Back, Done};
+pub use zts_core::saves::{Copied, Save};
+
+pub use view::{Added, Drive, Dxvk, Alert, Check, InstanceState, Library, Programs, Readiness, Settings};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -24,6 +32,20 @@ pub enum CloseDecision {
     Exit,
     Ask,
     Wait,
+}
+
+/// The picture of an app: `side` × `side` pixels of four bytes, as text (base64).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Picture {
+    pub side: u32,
+    pub rgba: String,
+}
+
+/// How many saved files a title got from another one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct Brought {
+    pub files: usize,
+    pub replaced: usize,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -85,6 +107,29 @@ const PROGRAMS_LIMIT: std::time::Duration = std::time::Duration::from_secs(30);
 /// that is ended part-way, so this only ends a remove that hangs.
 const REMOVE_LIMIT: std::time::Duration = std::time::Duration::from_secs(15 * 60);
 
+/// Files of the user's that go over the ones of an app in its sandbox: an update, a patch, a mod.
+#[derive(Clone, Copy, Debug)]
+pub struct NewFiles<'a> {
+    /// Files, folders and archives. `added`: relative to the files that were added with the app.
+    pub files: &'a [String],
+    pub added: bool,
+    /// The folder they go to; without one zts finds where they fit.
+    pub into: Option<&'a str>,
+    /// Of an archive among them.
+    pub password: Option<&'a str>,
+}
+
+/// What came of something that may need a password first.
+#[derive(Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Answer<T> {
+    Done(T),
+    /// `wrong`: the one that was given is not it.
+    Password { wrong: bool },
+}
+
+const CANCELLED: &str = "Cancelled. Nothing was changed.";
+
 const NOT_STOPPED: &str = "Could not confirm that the app stopped. Refresh its status and try again.";
 
 /// How long Remove waits for a run that was just stopped to let go of the store: 5 s in all.
@@ -106,9 +151,9 @@ pub fn exit_notice(code: Option<i32>) -> Option<&'static str> {
 }
 
 /// What the launcher says about a run that ended, with the reason if zts wrote one (`zts run --report`). `asked`: the user
-/// pressed Stop, so an error code is no news. `installs`: an installer that is done at once is no news either. Without a report (zts itself was ended, or could not write it) the code
-/// is all there is, and `evidence` as in [`exit_notice_checked`].
-fn end_notice(code: Option<i32>, report: Option<&RunReport>, asked: bool, installs: bool, evidence: impl FnOnce() -> Option<view::RunEvidence>) -> Option<String> {
+/// pressed Stop, so an error code is no news. `ran`: only a game that is done at once is news. Without a report (zts itself was ended, or could
+/// not write it) the code is all there is, and `evidence` as in [`exit_notice_checked`].
+fn end_notice(code: Option<i32>, report: Option<&RunReport>, asked: bool, ran: &Ran, evidence: impl FnOnce() -> Option<view::RunEvidence>) -> Option<String> {
     let plain_error = exit_notice(Some(1));
     let Some(report) = report else {
         return exit_notice_checked(code, evidence).filter(|m| !(asked && Some(*m) == plain_error)).map(Into::into);
@@ -133,20 +178,50 @@ fn end_notice(code: Option<i32>, report: Option<&RunReport>, asked: bool, instal
         return None;
     }
     if report.exit_code == Some(0) {
-        let seconds = report.ran_ms.filter(|ms| *ms < AT_ONCE_MS && !installs)? / 1000;
+        let seconds = report.ran_ms.filter(|ms| *ms < AT_ONCE_MS && *ran == Ran::Game)? / 1000;
         let after = match seconds {
             0 => "at once".to_string(),
             1 => "after 1 second".to_string(),
             n => format!("after {n} seconds"),
         };
         let hint = report.hint.as_ref().map(|hint| format!(" {}.", report::sentence(hint))).unwrap_or_default();
-        return Some(format!("The app closed by itself {after}, without an error. Games that need Steam, another launcher or the internet do that. If this was not the game itself, press Programs and choose another one.{hint}"));
+        return Some(format!("The app closed by itself {after}, without an error. {NEEDS_A_STORE} If this was not the game itself, press Programs and choose another one.{hint}"));
     }
+    let what = match ran {
+        Ran::Once(file) if programs::is_registry_file(file) => return Some(format!("The entries of {file} could not be brought into this app's sandbox. The file may be damaged.")),
+        Ran::Once(file) => file,
+        Ran::Game | Ran::Installer => "The app",
+    };
     Some(match report.why_it_ended() {
-        Some(why) => format!("The app closed with an error: {why}."),
-        None => plain_error?.into(),
+        Some(why) => format!("{what} closed with an error: {why}."),
+        None => {
+            let code = report.exit_code.map(|code| format!(" (code {code})")).unwrap_or_default();
+            let soon = if report.ran_ms.is_some_and(|ms| ms < AT_ONCE_MS) && *ran == Ran::Game { format!(" {NEEDS_A_STORE}") } else { String::new() };
+            format!("{what} closed with an error{code}.{soon}")
+        }
     })
 }
+
+/// What a run of a title starts.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Ran {
+    /// What Play starts, once the title needs no installing.
+    Game,
+    Installer,
+    /// Another file of the title's, this one time: its name.
+    Once(String),
+}
+
+impl Ran {
+    /// What the card says about a file that did what it was started for. (A window that closes itself says nothing.)
+    fn done(&self, report: Option<&RunReport>) -> Option<String> {
+        let Ran::Once(file) = self else { return None };
+        report.filter(|r| r.exit_code == Some(0) && r.error.is_none() && !r.policy_stop)?;
+        Some(if programs::is_registry_file(file) { format!("The entries of {file} are in the registry of this app's sandbox now.") } else { format!("{file} ran and ended without an error.") })
+    }
+}
+
+const NEEDS_A_STORE: &str = "Games that need Steam, another launcher or the internet do that.";
 
 /// An app that ends cleanly sooner than this was probably never seen by the user, who pressed Play and is still waiting.
 const AT_ONCE_MS: u64 = 8_000;
@@ -170,6 +245,9 @@ const ALERT_LOOK_LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// How long `zts list --json` may take for the library view (it is the same look the quiet watcher repeats).
 const LIST_LOOK_LIMIT: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// How long counting every file that an app wrote may take: the answer is only of use while its dialog is open.
+const SPACE_LIMIT: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// What the watcher of a minimized (quiet) title should do after looking at the library.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -233,8 +311,7 @@ struct Run {
     report: Option<PathBuf>,
     /// When it was started (ms since the epoch), to tell this run's alerts from older ones.
     since: u64,
-    /// It runs an installer.
-    installs: bool,
+    ran: Ran,
 }
 
 pub struct Ui {
@@ -243,6 +320,8 @@ pub struct Ui {
     children: BTreeMap<String, Run>,
     reports: Option<PathBuf>,
     notices: BTreeMap<String, String>,
+    /// What each title did and tried in its last run (see [`Ran::done`] and [`RunReport::what_it_tried`]).
+    tried: BTreeMap<String, String>,
     /// Titles whose running instance the user ended with Stop: their `zts run` then exits with an error code.
     stopped: BTreeSet<String>,
     closing: bool,
@@ -255,7 +334,7 @@ pub const QUIET_WATCH_LIST_AGE: std::time::Duration = std::time::Duration::from_
 
 impl Ui {
     pub fn beside(executable: &Path) -> Result<Self, String> {
-        Ok(Self { cli: Cli::beside(executable)?, children: BTreeMap::new(), reports: None, notices: BTreeMap::new(), stopped: BTreeSet::new(), closing: false, last_list: None })
+        Ok(Self { cli: Cli::beside(executable)?, children: BTreeMap::new(), reports: None, notices: BTreeMap::new(), tried: BTreeMap::new(), stopped: BTreeSet::new(), closing: false, last_list: None })
     }
 
     /// Has zts write what became of each run into `dir` (created if missing), for [`end_notice`].
@@ -297,6 +376,7 @@ impl Ui {
     fn look(&mut self, list_limit: std::time::Duration, reuse: Option<std::time::Duration>) -> Result<Library, String> {
         let cli = &self.cli;
         let notices = &mut self.notices;
+        let tried = &mut self.tried;
         let stopped = &mut self.stopped;
         self.children.retain(|name, run| match run.child.try_wait() {
             Ok(Some(status)) => {
@@ -309,7 +389,11 @@ impl Ui {
                 if let Some(file) = &run.report {
                     let _ = std::fs::remove_file(file);
                 }
-                if let Some(message) = end_notice(status.code(), report.as_ref(), asked, run.installs, evidence) {
+                let told: Vec<String> = [run.ran.done(report.as_ref()), report.as_ref().and_then(RunReport::what_it_tried), report.as_ref().and_then(RunReport::what_it_missed)].into_iter().flatten().collect();
+                if !told.is_empty() {
+                    tried.insert(name.clone(), told.join(" "));
+                }
+                if let Some(message) = end_notice(status.code(), report.as_ref(), asked, &run.ran, evidence) {
                     notices.insert(name.clone(), message);
                 }
                 false
@@ -336,6 +420,7 @@ impl Ui {
         let mut library = view::parse_library(&stdout)?;
         library.pending = self.children.keys().cloned().collect();
         library.notices = self.notices.clone();
+        library.tried = self.tried.clone();
         library.installed_programs = true;
         library.settings = cfg!(target_os = "linux");
         library.terminal = cfg!(target_os = "linux");
@@ -364,7 +449,7 @@ impl Ui {
         import::validate(source, name, executable)?;
         import::supported_on(kind, import::Host::current())?;
         let request = Request::Add { name, source, executable, kind, silent, extras: cli::add_extras(cfg!(target_os = "linux"), app.gpu), parts };
-        let Some(output) = self.cli.add(request, adding, tell)? else {
+        let Some(output) = self.cli.follow(request, adding, tell)? else {
             return Err("Adding was cancelled. Nothing was kept.".into());
         };
         if !output.status.success() {
@@ -388,18 +473,191 @@ impl Ui {
         Ok(check)
     }
 
+    /// Has zts take the archive at `path` apart and answers the folder to add; what nobody adds is gone after a day.
+    pub fn unpack(&self, path: &Path, password: Option<&str>, adding: &Adding, tell: &dyn Fn(Progress)) -> Result<Answer<String>, String> {
+        let password = password.filter(|p| !p.is_empty());
+        let output = self.cli.follow(Request::Unpack { archive: path, password }, adding, tell)?.ok_or(CANCELLED)?;
+        if needs_password(&output) {
+            return Ok(Answer::Password { wrong: password.is_some() });
+        }
+        let said = String::from_utf8_lossy(&output.stdout);
+        match said.lines().find_map(|line| line.strip_prefix("unpacked ")).filter(|_| output.status.success()) {
+            Some(folder) => Ok(Answer::Done(folder.into())),
+            None => Err(with_reason("Could not unpack this archive.", &String::from_utf8_lossy(&output.stderr))),
+        }
+    }
+
+    /// Takes away what [`Ui::unpack`] made and nobody added.
+    pub fn forget_unpacked(&self, folder: &Path) -> Result<(), String> {
+        self.cli.output(Request::Forget(folder)).map(|_| ())
+    }
+
+    /// Puts files into the app's sandbox (`zts put`). `adding` can end the unpacking of an archive, and nothing after it: files
+    /// that are half replaced are no state to leave an app in.
+    pub fn put(&self, name: &str, new: &NewFiles<'_>, adding: &Adding, tell: &dyn Fn(Progress)) -> Result<Answer<Done>, String> {
+        valid_id(name)?;
+        if new.files.is_empty() {
+            return Err("Choose the files first.".into());
+        }
+        let mut unpacked = Vec::new();
+        let done = self.put_unpacked(name, new, &mut unpacked, adding, tell);
+        if !matches!(done, Ok(Answer::Done(_))) {
+            for folder in &unpacked {
+                let _ = self.forget_unpacked(folder);
+            }
+        }
+        done
+    }
+
+    fn put_unpacked(&self, name: &str, new: &NewFiles<'_>, unpacked: &mut Vec<PathBuf>, adding: &Adding, tell: &dyn Fn(Progress)) -> Result<Answer<Done>, String> {
+        let password = new.password.filter(|p| !p.is_empty());
+        let mut sources = Vec::new();
+        for file in new.files {
+            let path = Path::new(file);
+            let archive = if new.added { None } else { archive_for(&behind_link(path).map_err(|e| e.to_string())?.unwrap_or_else(|| path.into())).map_err(|e| e.to_string())? };
+            sources.push(match archive {
+                None => file.into(),
+                Some(archive) => match self.unpack(&archive.first, password, adding, tell)? {
+                    Answer::Password { wrong } => return Ok(Answer::Password { wrong }),
+                    Answer::Done(folder) => {
+                        unpacked.push(PathBuf::from(&folder));
+                        folder.into()
+                    }
+                },
+            });
+        }
+        let request = Request::Put { name, sources: &sources, added: new.added, into: new.into.map(str::trim).filter(|into| !into.is_empty()), password: password.filter(|_| new.added) };
+        let output = self.cli.follow(request, &Adding::default(), tell)?.ok_or(CANCELLED)?;
+        if needs_password(&output) {
+            return Ok(Answer::Password { wrong: password.is_some() });
+        }
+        answer_of(&output, "Could not put these files into the app.").map(Answer::Done)
+    }
+
+    /// Takes the last [`Ui::put`] back.
+    pub fn take_back(&self, name: &str) -> Result<Back, String> {
+        valid_id(name)?;
+        answer_of(&self.cli.output(Request::TakeBack(name))?, "Could not take the files back.")
+    }
+
+    /// The readme and other texts that came with the title.
+    pub fn notes(&self, name: &str) -> Result<Vec<Note>, String> {
+        valid_id(name)?;
+        answer_of(&self.cli.output_within(Request::Notes(name), ALERT_LOOK_LIMIT)?, "Could not look for the app's notes.")
+    }
+
+    /// How much room the title takes on the drive.
+    pub fn room(&self, name: &str) -> Result<Room, String> {
+        valid_id(name)?;
+        answer_of(&self.cli.output_within(Request::Space(name), SPACE_LIMIT)?, "Could not look how much room the app takes.")
+    }
+
+    /// Deletes the packed data of an installer that is done. Answers how much that was, to be read.
+    pub fn free(&self, name: &str) -> Result<String, String> {
+        #[derive(serde::Deserialize)]
+        struct Said {
+            freed: u64,
+        }
+        valid_id(name)?;
+        let said: Said = answer_of(&self.cli.output(Request::Free(name))?, "Could not free the room.")?;
+        Ok(zts_core::disk::readable_size(said.freed))
+    }
+
+    /// The picture of the title's program. `None`: it has none.
+    pub fn picture(&self, name: &str) -> Result<Option<Picture>, String> {
+        valid_id(name)?;
+        answer_of(&self.cli.output_within(Request::Icon(name), ALERT_LOOK_LIMIT)?, "Could not look for the app's picture.")
+    }
+
+    /// Makes a shortcut that opens `launcher` and plays the title, and says where it is.
+    pub fn add_shortcut(&self, name: &str, launcher: &Path) -> Result<String, String> {
+        valid_id(name)?;
+        shortcut::make(name, launcher, &|to| self.cli.output_within(Request::IconFile { name, to }, ALERT_LOOK_LIMIT).is_ok_and(|o| o.status.success()))
+    }
+
+    /// What the title saved, for the user to see.
+    pub fn saves(&self, name: &str) -> Result<Vec<Save>, String> {
+        valid_id(name)?;
+        answer_of(&self.cli.output(Request::Saves(name))?, "Could not look for saved games.")
+    }
+
+    /// Copies what `from` (another title, or the folder of a copy) saved into the title. [`Ui::take_back`] undoes it.
+    pub fn bring_saves(&self, name: &str, from: &str) -> Result<Brought, String> {
+        valid_id(name)?;
+        if from.is_empty() {
+            return Err("Choose where they come from first.".into());
+        }
+        let done: Vec<Done> = answer_of(&self.cli.output(Request::BringSaves { name, from })?, "Could not copy the saved games.")?;
+        Ok(Brought { files: done.iter().map(|d| d.files).sum(), replaced: done.iter().map(|d| d.replaced).sum() })
+    }
+
+    /// Copies what the title saved into a new folder in `to`.
+    pub fn copy_saves(&self, name: &str, to: &str) -> Result<Copied, String> {
+        valid_id(name)?;
+        if to.is_empty() {
+            return Err("Choose a folder first.".into());
+        }
+        answer_of(&self.cli.output(Request::CopySaves { name, to })?, "Could not copy the saved games.")
+    }
+
+    /// The settings files of the title that are text, as it calls them.
+    pub fn texts(&self, name: &str) -> Result<Vec<String>, String> {
+        valid_id(name)?;
+        answer_of(&self.cli.output_within(Request::Texts(name), SPACE_LIMIT)?, "Could not look for the app's settings files.")
+    }
+
+    /// What is in one of them.
+    pub fn text(&self, name: &str, file: &str) -> Result<String, String> {
+        #[derive(serde::Deserialize)]
+        struct Said {
+            text: String,
+        }
+        self.text_file(name, file)?;
+        let said: Said = answer_of(&self.cli.output_within(Request::Text { name, file }, ALERT_LOOK_LIMIT)?, "Could not read this file.")?;
+        Ok(said.text)
+    }
+
+    /// Writes `text` into one of them. [`Ui::take_back`] undoes it. `false`: that is what it had.
+    pub fn save_text(&self, name: &str, file: &str, text: &str) -> Result<bool, String> {
+        self.text_file(name, file)?;
+        let folder = std::env::temp_dir().join(format!("zts-ui-edit-{}", zts_core::canary::random_token()));
+        let done = (|| {
+            single::create_private_dir(&folder).map_err(|e| e.to_string())?;
+            let from = folder.join("text");
+            std::fs::write(&from, text).map_err(|e| e.to_string())?;
+            self.cli.output(Request::SaveText { name, file, from: &from })
+        })();
+        let _ = std::fs::remove_dir_all(&folder);
+        let done: Option<Done> = answer_of(&done?, "Could not save this file.")?;
+        Ok(done.is_some())
+    }
+
+    fn text_file(&self, name: &str, file: &str) -> Result<(), String> {
+        valid_id(name)?;
+        if file.is_empty() { Err("Choose a file first.".into()) } else { Ok(()) }
+    }
+
+    /// Starts another program of the title's this one time (an update, a patch, a settings tool) with the `options` that were
+    /// typed on one line.
+    pub fn play_once(&mut self, name: &str, program: &str, options: &str) -> Result<(), String> {
+        let options = programs::words(options).map_err(|e| reason(&e.to_string()).unwrap_or_default())?;
+        let file = program.rsplit(['/', '\\']).next().unwrap_or(program).to_string();
+        self.start(name, false, Some(file), |cli, report| cli.play(name, Some((program, &options)), false, report)).map(|_| ())
+    }
+
     /// Starts the title; `quiet` runs a title that is not silent in silent mode this once. `true` = a quiet start: the
     /// launcher should get out of the way (see [`quiet_launch`]).
     pub fn play(&mut self, name: &str, quiet: bool) -> Result<bool, String> {
-        self.start(name, quiet, |cli, report| cli.play(name, quiet, report))
+        self.start(name, quiet, None, |cli, report| cli.play(name, None, quiet, report))
     }
 
     /// Starts the title in the user's terminal (Linux): for an installer that asks its questions in text.
     pub fn play_in_terminal(&mut self, name: &str) -> Result<(), String> {
-        self.start(name, false, |cli, report| cli.play_in_terminal(name, report)).map(|_| ())
+        self.start(name, false, None, |cli, report| cli.play_in_terminal(name, report)).map(|_| ())
     }
 
-    fn start(&mut self, name: &str, quiet: bool, run: impl FnOnce(&Cli, Option<&Path>) -> Result<Child, String>) -> Result<bool, String> {
+    /// `once`: the name of the file that this run starts instead of what Play starts.
+    fn start(&mut self, name: &str, quiet: bool, once: Option<String>, run: impl FnOnce(&Cli, Option<&Path>) -> Result<Child, String>) -> Result<bool, String> {
         valid_id(name)?;
         if self.closing {
             return Err("The desktop app is closing.".into());
@@ -413,9 +671,15 @@ impl Ui {
         let report = self.report_file(name);
         let child = run(&self.cli, report.as_deref())?;
         self.notices.remove(name);
+        self.tried.remove(name);
         self.stopped.remove(name);
         let installs = library.apps.iter().any(|app| app.name == name && app.installer && app.program.is_none());
-        self.children.insert(name.into(), Run { child, report, since, installs });
+        let ran = match once {
+            Some(file) => Ran::Once(file),
+            None if installs => Ran::Installer,
+            None => Ran::Game,
+        };
+        self.children.insert(name.into(), Run { child, report, since, ran });
         Ok(launches_quietly(&library, name, quiet))
     }
 
@@ -429,10 +693,11 @@ impl Ui {
         serde_json::from_slice(&output.stdout).map_err(|_| "Could not read the list of installed programs.".into())
     }
 
-    /// Makes `start` what Play starts from now on.
-    pub fn choose_program(&self, name: &str, start: Start<'_>) -> Result<(), String> {
+    /// Makes `start` what Play starts from now on, with these `options` (typed on one line; `None`: as they are), and
+    /// `beside` what runs beside it (empty: nothing).
+    pub fn choose_program(&self, name: &str, start: Start<'_>, options: Option<&str>, beside: Option<&str>) -> Result<(), String> {
         valid_id(name)?;
-        let output = self.cli.output_within(Request::Choose { name, start }, PROGRAMS_LIMIT)?;
+        let output = self.cli.output_within(Request::Choose { name, start, options, beside }, PROGRAMS_LIMIT)?;
         if output.status.success() {
             return Ok(());
         }
@@ -468,6 +733,15 @@ impl Ui {
         } else {
             with_reason("Could not change this app's settings.", &error)
         })
+    }
+
+    /// Takes the downloaded DXVK and VKD3D-Proton for all apps (Linux).
+    pub fn take_dxvk(&self, files: &[String]) -> Result<view::Dxvk, String> {
+        let output = self.cli.output_within(Request::TakeDxvk(files), PROGRAMS_LIMIT)?;
+        if !output.status.success() {
+            return Err(with_reason("Could not use this file.", &String::from_utf8_lossy(&output.stderr)));
+        }
+        serde_json::from_slice(&output.stdout).map_err(|_| "Could not use this file.".into())
     }
 
     /// The drives that can hold apps (Windows; nothing to choose elsewhere).
@@ -609,6 +883,25 @@ impl Ui {
     }
 }
 
+fn needs_password(output: &std::process::Output) -> bool {
+    output.status.code() == Some(zts_core::EX_PASSWORD)
+}
+
+/// What zts printed about a change of an app's files, or why there is none, after `failed`.
+fn answer_of<T: serde::de::DeserializeOwned>(output: &std::process::Output, failed: &str) -> Result<T, String> {
+    if output.status.success() {
+        return serde_json::from_slice(&output.stdout).map_err(|_| "Could not read what zts answered.".into());
+    }
+    let error = String::from_utf8_lossy(&output.stderr);
+    Err(if is_in_use(&error) {
+        "This app is running. Stop it first, then try again.".into()
+    } else if error.contains("start it once first") {
+        "This app has no sandbox yet: zts makes it when the app starts for the first time. Start it once, then try again.".into()
+    } else {
+        with_reason(failed, &error)
+    })
+}
+
 /// What `zts` says when a change of a title is refused because it (on Windows: any title) is running.
 fn is_in_use(error: &str) -> bool {
     ["refused while", "in use by a run", "is in progress", "is locked by", "has a launch starting", "locking the zts store", "locking title"].iter().any(|text| error.contains(text))
@@ -625,6 +918,8 @@ fn reason(stderr: &str) -> Option<String> {
             }
             _ => {
                 let line = line.strip_prefix("zts: ").unwrap_or(line);
+                // (The kind of the error is for scripts.)
+                let line = ["unsupported: ", "usage: ", "not found: "].iter().find_map(|kind| line.strip_prefix(kind)).unwrap_or(line);
                 if !line.starts_with("note:") && !line.starts_with("warning:") {
                     said = Some(line.to_string());
                 }
@@ -772,7 +1067,7 @@ mod tests {
     /// "The app closed with an error" helps nobody. What zts and the title said about it does.
     #[test]
     fn the_end_of_a_run_is_told_with_its_reason() {
-        let told = |code: i32, report: RunReport| end_notice(Some(code), Some(&report), false, false, || unreachable!("the report says it"));
+        let told = |code: i32, report: RunReport| end_notice(Some(code), Some(&report), false, &Ran::Game, || unreachable!("the report says it"));
         let refused = |error: &str| RunReport { error: Some(error.into()), ..RunReport::default() };
         let ended = |code: i32, ran_ms: u64| RunReport { exit_code: Some(code), ran_ms: Some(ran_ms), ..RunReport::default() };
 
@@ -789,7 +1084,10 @@ mod tests {
         assert!(dll.contains("closed with an error") && dll.contains("d3dx9_43.dll is missing"), "{dll}");
         let crash = told(1, ended(0xC000_0005_u32 as i32, 90_000)).unwrap();
         assert!(crash.contains("it crashed (code 0xC0000005)"), "{crash}");
-        assert_eq!(told(1, ended(1, 90_000)).as_deref(), exit_notice(Some(1)));
+        assert_eq!(told(1, ended(1, 90_000)).as_deref(), Some("The app closed with an error (code 1)."));
+        // Its own code is all that is known, and it came before there was anything to see.
+        let store = told(53, ended(53, 700)).unwrap();
+        assert!(store.contains("(code 53)") && store.contains("Steam"), "{store}");
 
         // A clean end is only news when it came at once: the user pressed Play and saw nothing.
         assert_eq!(told(0, ended(0, 90_000)), None);
@@ -803,23 +1101,35 @@ mod tests {
     #[test]
     fn a_stop_by_zts_or_by_the_user_is_told_as_such_whatever_the_report_adds() {
         let killed = RunReport { policy_stop: true, exit_code: Some(0xC000_0005_u32 as i32), ran_ms: Some(10), ..RunReport::default() };
-        assert_eq!(end_notice(Some(3), Some(&killed), true, false, || unreachable!()).as_deref(), exit_notice(Some(3)));
+        assert_eq!(end_notice(Some(3), Some(&killed), true, &Ran::Game, || unreachable!()).as_deref(), exit_notice(Some(3)));
         // The report knows that nobody stopped a title that ends with 3 by itself.
         let own = RunReport { exit_code: Some(3), ran_ms: Some(90_000), ..RunReport::default() };
-        assert_eq!(end_notice(Some(3), Some(&own), false, false, || unreachable!()).as_deref(), exit_notice(Some(1)));
+        assert_eq!(end_notice(Some(3), Some(&own), false, &Ran::Game, || unreachable!()).as_deref(), Some("The app closed with an error (code 3)."));
         // Stop: the title ends with an error code, or at once and cleanly; neither is news.
         for (code, exit) in [(1, 1), (0, 0), (137, 137)] {
             let r = RunReport { exit_code: Some(exit), ran_ms: Some(500), ..RunReport::default() };
-            assert_eq!(end_notice(Some(code), Some(&r), true, false, || unreachable!()), None);
+            assert_eq!(end_notice(Some(code), Some(&r), true, &Ran::Game, || unreachable!()), None);
         }
         // No report: as before.
         // An archive that unpacks itself is done in a second: that is no app that closed by itself.
         let done = RunReport { exit_code: Some(0), ran_ms: Some(500), ..RunReport::default() };
-        assert!(end_notice(Some(0), Some(&done), false, false, || unreachable!()).unwrap().contains("closed by itself"));
-        assert_eq!(end_notice(Some(0), Some(&done), false, true, || unreachable!()), None);
-        assert_eq!(end_notice(Some(3), None, false, false, || None).as_deref(), exit_notice(Some(3)));
-        assert_eq!(end_notice(None, None, false, false, || unreachable!()).as_deref(), exit_notice(None));
-        assert_eq!(end_notice(Some(1), None, true, false, || unreachable!()), None);
+        assert!(end_notice(Some(0), Some(&done), false, &Ran::Game, || unreachable!()).unwrap().contains("closed by itself"));
+        assert_eq!(end_notice(Some(0), Some(&done), false, &Ran::Installer, || unreachable!()), None);
+        // An update or a patch is not the game: done at once is what it should be, and the card says so.
+        let (update, registry) = (Ran::Once("up.exe".into()), Ran::Once("fix.reg".into()));
+        for ran in [&update, &registry] {
+            assert_eq!(end_notice(Some(0), Some(&done), false, ran, || unreachable!()), None);
+        }
+        assert_eq!(update.done(Some(&done)).as_deref(), Some("up.exe ran and ended without an error."));
+        assert_eq!(registry.done(Some(&done)).as_deref(), Some("The entries of fix.reg are in the registry of this app's sandbox now."));
+        assert_eq!(Ran::Game.done(Some(&done)), None);
+        let failed = RunReport { exit_code: Some(1), ran_ms: Some(900), ..RunReport::default() };
+        assert_eq!((update.done(Some(&failed)), update.done(None)), (None, None));
+        assert_eq!(end_notice(Some(1), Some(&failed), false, &update, || unreachable!()).unwrap(), "up.exe closed with an error (code 1).");
+        assert_eq!(end_notice(Some(1), Some(&failed), false, &registry, || unreachable!()).unwrap(), "The entries of fix.reg could not be brought into this app's sandbox. The file may be damaged.");
+        assert_eq!(end_notice(Some(3), None, false, &Ran::Game, || None).as_deref(), exit_notice(Some(3)));
+        assert_eq!(end_notice(None, None, false, &Ran::Game, || unreachable!()).as_deref(), exit_notice(None));
+        assert_eq!(end_notice(Some(1), None, true, &Ran::Game, || unreachable!()), None);
     }
 
     /// The whole way: zts writes the report where the launcher asked, and a report of an earlier run is never read for a
@@ -851,11 +1161,43 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Said on the card, but no notice: a quiet title that ended well does not bring the launcher back for it.
+    #[cfg(unix)]
+    #[test]
+    fn what_an_app_tried_in_its_last_run_is_on_its_card() {
+        let (dir, _serial) = fake_zts(
+            "tried",
+            "d=\"$(dirname \"$0\")\"\ncase \"$1\" in\n  list) printf '%s' '{\"apps\":[{\"name\":\"my-game\",\"kind\":\"linux\"}],\"instances\":[]}' ;;\n  run) [ -e \"$d/slow\" ] && sleep 2; [ \"$2\" = --once ] && shift 2; printf '%s' '{\"exit_code\":0,\"ran_ms\":90000,\"internet\":57}' > \"$3\" ;;\nesac\nexit 0",
+        );
+        let mut ui = Ui::beside(&dir.join("zts-ui")).unwrap().reporting_in(&dir.join("reports"));
+        ui.play("my-game", false).unwrap();
+        let library = loop {
+            let library = ui.library().unwrap();
+            if library.pending.is_empty() {
+                break library;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        assert!(library.tried["my-game"].contains("internet 57 times"), "{:?}", library.tried);
+        assert_eq!(quiet_watch(&library, "my-game"), QuietWatch::Done);
+        // What another file did that was started this one time stands before it.
+        ui.play_once("my-game", "C:\\Games\\up.exe", "").unwrap();
+        while !ui.library().unwrap().pending.is_empty() {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(ui.library().unwrap().tried["my-game"].starts_with("up.exe ran and ended without an error. In its last run it tried"));
+        // The next run starts without it.
+        std::fs::write(dir.join("slow"), "").unwrap();
+        ui.play("my-game", false).unwrap();
+        assert!(ui.library().unwrap().tried.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn a_title_paused_by_an_alert_brings_the_launcher_back_so_it_can_be_resumed_or_stopped() {
         let mut library = library_with(&[("quiet", true)]);
         library.pending.push("quiet".into());
-        library.instances.push(view::Instance { id: "quiet-1".into(), app: "quiet".into(), state: InstanceState::Running });
+        library.instances.push(view::Instance::new("quiet-1", "quiet", InstanceState::Running));
         assert_eq!(quiet_watch(&library, "quiet"), QuietWatch::Keep);
         library.instances[0].state = InstanceState::Frozen;
         assert_eq!(quiet_watch(&library, "quiet"), QuietWatch::ShowLauncher, "frozen while the supervisor is alive: nothing else will tell the user");
@@ -1009,6 +1351,170 @@ exit 0"#,
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// An archive that zts unpacks for the Add dialog: what comes out is a folder, and a password is a question and no error.
+    #[cfg(unix)]
+    #[test]
+    fn an_archive_is_unpacked_and_a_password_is_asked_for() {
+        let (dir, _serial) = fake_zts(
+            "unpack",
+            r#"d="$(dirname "$0")"; echo "$*" >> "$d/calls"
+case "$*" in
+  *"--password right"*) echo "progress unpacking 50"; echo "unpacked /store/unpacked/1/files/Game"; exit 0 ;;
+  *secret.zip) echo "zts: that is not it" >&2; exit 4 ;;
+  *cut.zip) echo "zts: cut.zip is damaged or was not downloaded to its end: download it again (x)" >&2; exit 65 ;;
+  *none.rar) echo "zts: unsupported: nothing on this computer can unpack none.rar: install 7-Zip" >&2; exit 69 ;;
+esac"#,
+        );
+        let ui = Ui::beside(&dir.join("zts-ui")).unwrap();
+        let told = std::sync::Mutex::new(Vec::new());
+        let unpack = |file: &str, password: Option<&str>| ui.unpack(&dir.join(file), password, &Adding::default(), &|p| told.lock().unwrap().push((p.step, p.percent)));
+        assert_eq!(unpack("secret.zip", None).unwrap(), Answer::Password { wrong: false });
+        assert_eq!(unpack("secret.zip", Some("")).unwrap(), Answer::Password { wrong: false }, "an empty field is no password");
+        assert_eq!(unpack("secret.zip", Some("no")).unwrap(), Answer::Password { wrong: true });
+        assert_eq!(unpack("secret.zip", Some("right")).unwrap(), Answer::Done("/store/unpacked/1/files/Game".into()));
+        assert_eq!(*told.lock().unwrap(), [("unpacking".to_string(), 50)]);
+        let e = unpack("cut.zip", None).unwrap_err();
+        assert!(e.contains("damaged"), "{e}");
+        let e = unpack("none.rar", None).unwrap_err();
+        assert!(e.contains("install 7-Zip") && !e.contains("unsupported:"), "{e}");
+        ui.forget_unpacked(Path::new("/store/unpacked/1/files/Game")).unwrap();
+        assert!(std::fs::read_to_string(dir.join("calls")).unwrap().ends_with("tidy --unpacked -- /store/unpacked/1/files/Game\n"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An update or a mod: its archives are unpacked first (that can be cancelled; copying over an app's files cannot).
+    #[cfg(unix)]
+    #[test]
+    fn files_are_put_into_an_app_and_taken_back() {
+        let (dir, _serial) = fake_zts(
+            "put",
+            r#"d="$(dirname "$0")"; echo "$*" >> "$d/calls"
+case "$*" in
+  "unpack --progress --password p -- "*) echo "unpacked /u/1/files/Fix"; exit 0 ;;
+  unpack*) exit 4 ;;
+  tidy*) exit 0 ;;
+  "put --undo --json -- demo") printf '%s' '{"into":"C:\\G","restored":1,"removed":2}'; exit 0 ;;
+  *"-- busy "*) echo "zts: usage: refused while busy-1 is running" >&2; exit 64 ;;
+  "put "*) echo "progress copying 100"; printf '%s' '{"into":"C:\\G","files":3,"replaced":1,"programs":["C:\\G\\patch.exe"]}'; exit 0 ;;
+esac
+exit 1"#,
+        );
+        let calls = || std::fs::read_to_string(dir.join("calls")).unwrap();
+        for file in ["Fix.zip", "one.dll"] {
+            std::fs::write(dir.join(file), b"x").unwrap();
+        }
+        let ui = Ui::beside(&dir.join("zts-ui")).unwrap();
+        let (zip, dll) = (dir.join("Fix.zip"), dir.join("one.dll"));
+        let mine = [zip.to_str().unwrap().to_string(), dll.to_str().unwrap().to_string()];
+        let put = |name: &str, files: &[String], added: bool, password: Option<&str>| ui.put(name, &NewFiles { files, added, into: None, password }, &Adding::default(), &|_| {});
+        assert_eq!(put("demo", &mine, false, None).unwrap(), Answer::Password { wrong: false });
+        assert!(!calls().contains("put --json"), "nothing was copied: {}", calls());
+        let Answer::Done(done) = put("demo", &mine, false, Some("p")).unwrap() else { panic!("a password again") };
+        assert_eq!((done.into.as_str(), done.files, done.replaced, done.programs.len()), ("C:\\G", 3, 1, 1));
+        assert!(calls().contains(&format!("put --json --progress -- demo /u/1/files/Fix {}\n", dll.display())), "{}", calls());
+        // One of the added files is zts's to find; a program of its own is unpacked by zts itself.
+        put("demo", &["Fix".into()], true, None).unwrap();
+        assert!(calls().ends_with("put --json --progress --added -- demo Fix\n"), "{}", calls());
+        // A refusal leaves nothing unpacked behind.
+        let e = put("busy", &mine, false, Some("p")).unwrap_err();
+        assert!(e.contains("Stop it first"), "{e}");
+        assert!(calls().ends_with("tidy --unpacked -- /u/1/files/Fix\n"), "{}", calls());
+        assert!(put("../x", &mine, false, None).is_err() && put("demo", &[], false, None).is_err());
+        let back = ui.take_back("demo").unwrap();
+        assert_eq!((back.restored, back.removed), (1, 2));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// What the user wrote goes to zts in a file of its own, which is gone afterwards.
+    #[cfg(unix)]
+    #[test]
+    fn a_download_that_is_not_dxvk_is_answered_in_zts_words() {
+        let (dir, _serial) = fake_zts(
+            "dxvk",
+            r#"[ "$1 $2 $3" = "dxvk --json --" ] || exit 9
+[ "$4" = game.zip ] && { echo "zts: usage: game.zip is neither DXVK nor VKD3D-Proton: get the file" >&2; exit 64; }
+printf '%s' '{"dx11":true,"dx12":false}'"#,
+        );
+        let ui = Ui::beside(&dir.join("zts-ui")).unwrap();
+        assert_eq!(ui.take_dxvk(&["dxvk.tar.gz".into()]).unwrap(), view::Dxvk { dx11: true, dx12: false });
+        let why = ui.take_dxvk(&["game.zip".into()]).unwrap_err();
+        assert!(why.contains("neither DXVK nor VKD3D-Proton"), "{why}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_settings_file_is_read_and_written_through_zts() {
+        let (dir, _serial) = fake_zts(
+            "edit",
+            r#"case "$*" in
+  "edit --json -- g") printf '%s' '["/app/steam_emu.ini"]'; exit 0 ;;
+  "edit --json -- g /app/steam_emu.ini") printf '%s' '{"path":"/app/steam_emu.ini","text":"a=1\n"}'; exit 0 ;;
+  "edit --json --from "*" -- g /app/steam_emu.ini")
+    printf '%s\n' "$4" >> "$0.from"
+    [ "$(stat -c %a "$(dirname "$4")")" = 700 ] || exit 1
+    case "$(cat "$4")" in
+      "") echo "zts: usage: g may still be running" >&2; exit 64 ;;
+      "a=1") printf null ;;
+      "a=لغة") printf '%s' '{"into":"/app","files":1,"replaced":1,"programs":[]}' ;;
+    esac
+    exit 0 ;;
+esac
+exit 1"#,
+        );
+        let ui = Ui::beside(&dir.join("zts-ui")).unwrap();
+        let ini = "/app/steam_emu.ini";
+        assert_eq!(ui.texts("g").unwrap(), [ini]);
+        assert_eq!(ui.text("g", ini).unwrap(), "a=1\n");
+        assert!(ui.save_text("g", ini, "a=لغة\n").unwrap());
+        assert!(!ui.save_text("g", ini, "a=1").unwrap(), "nothing changed");
+        assert!(ui.save_text("g", ini, "").unwrap_err().contains("still be running"));
+        assert!(ui.texts("../x").is_err() && ui.text("g", "").is_err() && ui.save_text("g", "", "a").is_err());
+        let from = std::fs::read_to_string(dir.join("zts.from")).unwrap();
+        assert_eq!(from.lines().count(), 3);
+        assert!(from.lines().all(|file| !Path::new(file).parent().unwrap().exists()), "{from}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn saved_games_are_listed_brought_and_copied() {
+        let (dir, _serial) = fake_zts(
+            "saves",
+            r#"case "$*" in
+  "saves --json -- new") printf '%s' '[{"spot":"home","name":"Documents\\G","files":2,"bytes":9,"changed":5}]'; exit 0 ;;
+  "saves --json --from old -- new") printf '%s' '[{"into":"C:\\u","files":2,"replaced":1,"programs":[]},{"into":"C:\\G","files":1,"replaced":0,"programs":[]}]'; exit 0 ;;
+  "saves --json --to /out -- new") printf '%s' '{"to":"/out/new saves","files":3}'; exit 0 ;;
+esac
+echo "zts: usage: new has no box yet; start it once first" >&2; exit 64"#,
+        );
+        let ui = Ui::beside(&dir.join("zts-ui")).unwrap();
+        assert_eq!(ui.saves("new").unwrap()[0].name, "Documents\\G");
+        assert_eq!(ui.bring_saves("new", "old").unwrap(), Brought { files: 3, replaced: 1 });
+        assert_eq!(ui.copy_saves("new", "/out").unwrap().to, Path::new("/out/new saves"));
+        let e = ui.bring_saves("new", "other").unwrap_err();
+        assert!(e.contains("has no sandbox yet") && !e.contains("usage"), "{e}");
+        assert!(ui.saves("../x").is_err() && ui.bring_saves("new", "").is_err() && ui.copy_saves("new", "").is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_app_has_the_picture_of_its_program() {
+        let (dir, _serial) = fake_zts(
+            "picture",
+            r#"case "$*" in
+  "icon --json -- game") printf '%s' '{"side":1,"rgba":"AQID/w=="}'; exit 0 ;;
+  "icon --json -- plain") printf null; exit 0 ;;
+esac
+exit 1"#,
+        );
+        let ui = Ui::beside(&dir.join("zts-ui")).unwrap();
+        assert_eq!(ui.picture("game").unwrap(), Some(Picture { side: 1, rgba: "AQID/w==".into() }));
+        assert_eq!(ui.picture("plain").unwrap(), None);
+        assert!(ui.picture("gone").is_err() && ui.picture("../x").is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// The archives of an installer that is added alone go with it, each named to zts.
     #[cfg(unix)]
     #[test]
@@ -1060,8 +1566,10 @@ esac"#,
         let (dir, _serial) = fake_zts(
             "programs",
             r#"case "$*" in
-  "programs --json -- demo") printf '%s' '{"added":"setup.exe","chosen":null,"programs":["C:\\Games\\g.exe"],"files":["setup.exe","portable.exe"]}' ;;
+  "programs --json -- demo") printf '%s' '{"added":"setup.exe","chosen":null,"programs":["C:\\Games\\g.exe"],"files":["setup.exe","portable.exe"],"registry":["fix.reg"],"beside":"portable.exe"}' ;;
   'programs --use C:\Games\g.exe -- demo') echo chosen > "$(dirname "$0")/calls" ;;
+  "programs --use-added --args -w -- demo") echo options > "$(dirname "$0")/calls" ;;
+  "programs --use-added --beside portable.exe -- demo") echo beside > "$(dirname "$0")/calls" ;;
   "programs --use-added -- demo") echo added > "$(dirname "$0")/calls" ;;
   "programs --use-file portable.exe -- demo") echo file > "$(dirname "$0")/calls" ;;
   *gone.exe*) echo "zts: that is not in this app's box" >&2; exit 64 ;;
@@ -1072,14 +1580,20 @@ esac"#,
         let found = ui.programs("demo").unwrap();
         assert_eq!((found.added.as_str(), found.chosen, found.programs), ("setup.exe", None, vec!["C:\\Games\\g.exe".to_string()]));
         assert_eq!(found.files, ["setup.exe", "portable.exe"]);
-        ui.choose_program("demo", Start::InBox("C:\\Games\\g.exe")).unwrap();
+        assert_eq!(found.registry, ["fix.reg"]);
+        assert_eq!(found.beside.as_deref(), Some("portable.exe"));
+        ui.choose_program("demo", Start::Added, Some("-w"), None).unwrap();
+        assert_eq!(std::fs::read_to_string(dir.join("calls")).unwrap().trim(), "options");
+        ui.choose_program("demo", Start::InBox("C:\\Games\\g.exe"), None, None).unwrap();
         assert_eq!(std::fs::read_to_string(dir.join("calls")).unwrap().trim(), "chosen");
-        ui.choose_program("demo", Start::OfTheAdded("portable.exe")).unwrap();
+        ui.choose_program("demo", Start::OfTheAdded("portable.exe"), None, None).unwrap();
         assert_eq!(std::fs::read_to_string(dir.join("calls")).unwrap().trim(), "file");
-        ui.choose_program("demo", Start::Added).unwrap();
+        ui.choose_program("demo", Start::Added, None, None).unwrap();
         assert_eq!(std::fs::read_to_string(dir.join("calls")).unwrap().trim(), "added");
-        assert!(ui.choose_program("demo", Start::InBox("C:\\gone.exe")).unwrap_err().contains("no longer installed"));
-        assert!(ui.choose_program("other", Start::Added).unwrap_err().contains("Stop it first"));
+        ui.choose_program("demo", Start::Added, None, Some("portable.exe")).unwrap();
+        assert_eq!(std::fs::read_to_string(dir.join("calls")).unwrap().trim(), "beside");
+        assert!(ui.choose_program("demo", Start::InBox("C:\\gone.exe"), None, None).unwrap_err().contains("no longer installed"));
+        assert!(ui.choose_program("other", Start::Added, None, None).unwrap_err().contains("Stop it first"));
         assert!(ui.programs("../x").is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1219,7 +1733,7 @@ esac"#,
         let mut library = library_with(&[("quiet", true)]);
         library.pending.push("quiet".into());
         assert!(!ready_to_minimize(&library, "quiet"), "only being started: the card shows Starting…");
-        library.instances.push(view::Instance { id: "quiet-1".into(), app: "quiet".into(), state: InstanceState::Starting });
+        library.instances.push(view::Instance::new("quiet-1", "quiet", InstanceState::Starting));
         assert!(!ready_to_minimize(&library, "quiet"), "the launch checks are still running");
         library.instances[0].state = InstanceState::Running;
         assert!(ready_to_minimize(&library, "quiet"));
@@ -1269,7 +1783,7 @@ esac"#,
         // The idle launcher closes cleanly; with a title running (silent or not) it must ask what to do with it.
         let mut library = library_with(&[("quiet", true)]);
         assert_eq!(close_plan(Some(&library), false), ClosePlan::Exit);
-        library.instances.push(view::Instance { id: "quiet-1".into(), app: "quiet".into(), state: InstanceState::Running });
+        library.instances.push(view::Instance::new("quiet-1", "quiet", InstanceState::Running));
         assert_eq!(close_plan(Some(&library), false), ClosePlan::Ask);
     }
 
@@ -1284,7 +1798,7 @@ esac"#,
         let mut library = Library { pending: vec!["app".into()], ..Library::default() };
         assert_eq!(close_plan(Some(&library), false), ClosePlan::Ask);
         assert_eq!(close_plan(Some(&library), true), ClosePlan::Wait);
-        library.instances.push(view::Instance { id: "app-42".into(), app: "app".into(), state: InstanceState::Frozen });
+        library.instances.push(view::Instance::new("app-42", "app", InstanceState::Frozen));
         assert_eq!(close_plan(Some(&library), true), ClosePlan::Stop(vec!["app-42".into()]));
         library.pending.clear();
         library.instances[0].state = InstanceState::Stale;

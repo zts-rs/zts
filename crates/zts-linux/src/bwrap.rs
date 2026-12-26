@@ -15,6 +15,9 @@ use crate::layer::{before_bwrap, Layer};
 /// The name of the computer in the sandbox.
 pub const HOSTNAME: &str = "zts-sandbox";
 
+/// See [`BwrapBuilder::wine_waits`].
+const NTSYNC: &str = "/dev/ntsync";
+
 /// Directory names that never get bound, wherever they appear.
 const SECRET_COMPONENTS: &[&str] = &[
     ".ssh",
@@ -273,6 +276,29 @@ impl BwrapBuilder {
         Ok(self)
     }
 
+    /// The event device of a game controller (see `gamepad`). Bubblewrap can only pass it on for writing too: that is
+    /// `zts-init`'s to refuse (`landlock`).
+    pub fn controller(&mut self, dev: &Path) -> Result<&mut Self> {
+        let d = s(dev)?;
+        if !d.strip_prefix("/dev/input/event").is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())) {
+            return Err(ZtsError::Sandbox(format!("refusing device {d}: not the event device of a controller")));
+        }
+        self.args.extend(["--dev-bind".into(), d.clone(), d.clone()]);
+        self.mounts.push(format!("dev  {d} (controller, read only)"));
+        Ok(self)
+    }
+
+    /// What Windows programs wait with, done by the kernel: Wine asks its server for each wait of a thread without this
+    /// device, at less than half the speed. Whoever opens it gets waits of its own and sees nobody else's.
+    pub fn wine_waits(&mut self) -> &mut Self {
+        use std::os::unix::fs::FileTypeExt;
+        if std::fs::symlink_metadata(NTSYNC).is_ok_and(|m| m.file_type().is_char_device()) {
+            self.push(&["--dev-bind", NTSYNC, NTSYNC]);
+            self.mounts.push(format!("dev  {NTSYNC}"));
+        }
+        self
+    }
+
     pub fn tmpfs(&mut self, dst: &str) -> &mut Self {
         self.push(&["--tmpfs", dst]);
         self.mounts.push(format!("tmp  {dst} (private tmpfs)"));
@@ -350,6 +376,8 @@ impl BwrapBuilder {
             "/etc/OpenCL",
             "/etc/alsa",
             "/etc/mono",
+            // Where .NET is, if not where Microsoft's own setup puts it (Ubuntu, Debian).
+            "/etc/dotnet",
             // What start scripts and programs ask about the system in general.
             "/etc/os-release",
             "/etc/lsb-release",
@@ -502,6 +530,23 @@ mod tests {
             assert!(e.contains(not_seen) && e.contains("install"), "{e}");
         }
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn the_kernels_waits_are_passed_on_where_it_has_them() {
+        let argv = BwrapBuilder::new("/usr/bin/bwrap".into(), guard()).wine_waits().clone().finish(&["x".to_string()]).unwrap().argv;
+        assert_eq!(argv.windows(3).any(|a| a == ["--dev-bind", NTSYNC, NTSYNC]), Path::new(NTSYNC).exists(), "{argv:?}");
+    }
+
+    #[test]
+    fn a_controller_is_one_event_device_and_nothing_else() {
+        let mut b = BwrapBuilder::new("/usr/bin/bwrap".into(), guard());
+        for bad in ["/dev/input", "/dev/input/event", "/dev/input/event1x", "/dev/input/js0", "/dev/input/mice", "/dev/input/event1/../event2", "/dev/uinput", "/dev/hidraw0", "event1"] {
+            assert!(b.controller(Path::new(bad)).is_err(), "{bad}");
+        }
+        let argv = b.controller(Path::new("/dev/input/event24")).unwrap().clone().finish(&["x".to_string()]).unwrap().argv;
+        let at = argv.iter().position(|a| a == "--dev-bind").unwrap();
+        assert_eq!(argv[at + 1..at + 3], ["/dev/input/event24", "/dev/input/event24"]);
     }
 
     #[test]

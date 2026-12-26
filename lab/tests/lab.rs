@@ -516,14 +516,13 @@ fn linux_pids_limit_in_delegated_scope() {
     assert!(lab.store.list_instances().unwrap().is_empty());
 }
 
-#[test]
-fn wine_registry_persists_after_short_run() {
-    let Some(lab) = lab("wine-registry") else { return };
+/// The registry round trip as a title; `None`: the tools for it are missing.
+fn registry_title(lab: &Lab, name: &str) -> Option<Profile> {
     let tc = ToolCheck::from_env();
     let statuses = tc.check(&[tools::WINE, tools::WINESERVER, tools::MINGW]);
     if statuses.iter().any(|s| !s.found()) {
-        println!("SKIP wine-registry: {}", tools::render(&statuses));
-        return;
+        println!("SKIP {name}: {}", tools::render(&statuses));
+        return None;
     }
     let exe = lab.root.join("win_registry.exe");
     let build = Command::new(tc.find(tools::MINGW.binary).unwrap())
@@ -533,16 +532,165 @@ fn wine_registry_persists_after_short_run() {
         .arg("-ladvapi32")
         .output().unwrap();
     assert!(build.status.success(), "{}", String::from_utf8_lossy(&build.stderr));
-    let name = "wine-registry";
-    let mut profile = lab.store.add_app(name, &exe, None, AppKind::Windows).unwrap();
-    for mode in ["write", "read"] {
+    Some(lab.store.add_app(name, &exe, None, AppKind::Windows).unwrap())
+}
+
+impl Lab {
+    /// Starts it in a scope of its own and waits until `there` is in its home; answers zts and when it was seen.
+    fn started(&self, profile: &mut Profile, args: &[&str], there: &str) -> (std::process::Child, PathBuf) {
+        profile.app.args = args.iter().map(|a| a.to_string()).collect();
+        self.store.save_profile(profile).unwrap();
+        let zts = self.scoped_run(&profile.app.name).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped()).spawn().unwrap();
+        let file = self.store.home_dir(&profile.app.name).unwrap().join(there);
+        let deadline = Instant::now() + Duration::from_secs(40);
+        while !file.exists() {
+            assert!(Instant::now() < deadline, "{} did not come", file.display());
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        (zts, file)
+    }
+
+    fn succeeds(&self, profile: &mut Profile, mode: &str) {
         profile.app.args = vec![mode.into()];
-        lab.store.save_profile(&profile).unwrap();
-        let output = lab.scoped_run(name).output().unwrap();
+        self.store.save_profile(profile).unwrap();
+        let output = self.scoped_run(&profile.app.name).stdin(Stdio::null()).output().unwrap();
         assert!(output.status.success(), "{mode}: {}", String::from_utf8_lossy(&output.stderr));
     }
-    assert!(lab.store.home_dir(name).unwrap().join(".wine/user.reg").is_file());
+}
+
+fn terminate(zts: &std::process::Child) {
+    assert!(Command::new("kill").args(["-TERM", &zts.id().to_string()]).status().unwrap().success());
+}
+
+#[test]
+fn wine_registry_persists_after_short_run() {
+    let Some(lab) = lab("wine-registry") else { return };
+    let Some(mut profile) = registry_title(&lab, "wine-registry") else { return };
+    lab.succeeds(&mut profile, "write");
+    lab.succeeds(&mut profile, "read");
+    assert!(lab.store.home_dir("wine-registry").unwrap().join(".wine/user.reg").is_file());
     assert!(lab.chain_intact());
+}
+
+/// Whoever thinks nothing happens closes the app in its first seconds, while Wine still sets Windows up for it. What was
+/// left then was never finished: no TEMP, none of Windows' own entries, and no installer worked in it ever again.
+#[test]
+fn a_first_start_that_was_cut_off_is_made_up_for() {
+    let Some(lab) = lab("wine-cut-off") else { return };
+    let Some(mut profile) = registry_title(&lab, "wine-cut-off") else { return };
+    let (zts, system) = lab.started(&mut profile, &["write"], ".wine/drive_c/windows/system32");
+    // (While few of its files are there, the next start begins anew by itself.)
+    while fs::read_dir(&system).unwrap().count() < 500 {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    terminate(&zts);
+    zts.wait_with_output().unwrap();
+    lab.succeeds(&mut profile, "write");
+    let registry = |name: &str| fs::read_to_string(lab.store.home_dir("wine-cut-off").unwrap().join(".wine").join(name)).unwrap();
+    assert!(registry("user.reg").contains("\"TEMP\"="), "{}", registry("user.reg").len());
+    assert!(registry("system.reg").contains("[Software\\\\Classes\\\\CLSID\\\\"), "{}", registry("system.reg").len());
+}
+
+/// Many games keep their settings in the registry, which Wine saves every half a minute only.
+#[test]
+fn what_an_app_put_in_the_registry_outlives_a_stop() {
+    let Some(lab) = lab("wine-stop") else { return };
+    let Some(mut profile) = registry_title(&lab, "wine-stop") else { return };
+    for by_kill in [false, true] {
+        let (zts, held) = lab.started(&mut profile, &["hold"], ".wine/drive_c/users/zts/held.txt");
+        if by_kill {
+            let mut kill = Command::new(&lab.built.zts);
+            assert!(kill.args(["kill", "wine-stop"]).env("ZTS_HOME", lab.root.join("zts")).env("ZTS_INIT", &lab.built.zts_init).stdout(Stdio::null()).status().unwrap().success());
+        } else {
+            terminate(&zts);
+        }
+        zts.wait_with_output().unwrap();
+        fs::remove_file(held).unwrap();
+        lab.succeeds(&mut profile, "read");
+        // (The next round must not find what this one wrote.)
+        let registry = lab.store.home_dir("wine-stop").unwrap().join(".wine/user.reg");
+        let text = fs::read_to_string(&registry).unwrap();
+        fs::write(&registry, text.replace("ZtsQaTest", "ZtsQaBefore")).unwrap();
+    }
+}
+
+#[test]
+fn a_linux_app_is_asked_to_end_and_cannot_refuse() {
+    let Some(lab) = lab("ask") else { return };
+    let results = |name: &str| parse_results(&fs::read_to_string(lab.store.home_dir(name).unwrap().join("lab-result.txt")).unwrap_or_default());
+    for (name, args, asked) in [("listens", &["stay"][..], Some("1")), ("deaf", &["stay", "deaf"][..], None)] {
+        let mut profile = lab.add_linux(name, args, |_| {});
+        let (zts, _) = lab.started(&mut profile, args, "lab-result.txt");
+        while first(&results(name), "STAYS").is_none() {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let from = Instant::now();
+        terminate(&zts);
+        let said = zts.wait_with_output().unwrap();
+        assert!(from.elapsed() < Duration::from_secs(8), "{name}: {:?}", from.elapsed());
+        assert_eq!(said.status.code(), Some(143), "{name}: {}", String::from_utf8_lossy(&said.stderr));
+        assert_eq!(first(&results(name), "ASKED"), asked, "{name}");
+        assert!(lab.store.list_instances().unwrap().is_empty());
+    }
+}
+
+/// A trainer runs beside the game, where it can reach it, and nobody has to close it: the run ends with the game.
+#[test]
+fn a_second_program_starts_with_the_app_and_ends_with_it() {
+    let Some(lab) = lab("beside") else { return };
+    let ends_soon = |profile: &Profile| {
+        lab.store.save_profile(profile).unwrap();
+        let from = Instant::now();
+        let output = lab.scoped_run(&profile.app.name).stdin(Stdio::null()).output().unwrap();
+        assert!(output.status.success(), "{}: {}", profile.app.name, String::from_utf8_lossy(&output.stderr));
+        assert!(from.elapsed() < Duration::from_secs(40), "{}: {:?}", profile.app.name, from.elapsed());
+    };
+
+    let src = lab.root.join("src-beside");
+    fs::create_dir_all(src.join("tools")).unwrap();
+    fs::copy(&lab.built.decoy, src.join("tools/zts-decoy")).unwrap();
+    fs::copy(zts_lab::marker_path(), src.join(MARKER_NAME)).unwrap();
+    // (Each one starts in its own folder.)
+    fs::write(src.join("tools/stay.sh"), "#!/bin/sh\nexec ./zts-decoy stay\n").unwrap();
+    fs::write(src.join("game.sh"), "#!/bin/sh\ntest -f tools/stay.sh || exit 5\nfor i in $(seq 100); do grep -qs STAYS \"$HOME/lab-result.txt\" && exit 0; sleep 0.1; done\nexit 6\n").unwrap();
+    let mut native = lab.store.add_app("native", &src, Some("game.sh"), AppKind::Linux).unwrap();
+    native.sandbox.env.insert("ZTS_LAB".into(), "1".into());
+    native.app.beside = Some("tools/stay.sh".into());
+    ends_soon(&native);
+    assert_eq!(first(&lab.results(&native), "ASKED"), Some("1"), "it may save what it has to");
+
+    let Some(windows) = registry_title(&lab, "one-file") else { return };
+    let src = lab.root.join("src-windows");
+    fs::create_dir_all(src.join("tools")).unwrap();
+    let exe = lab.store.files_dir("one-file").unwrap().join(&windows.app.executable);
+    for name in ["game.exe", "tools/hold.exe"] {
+        fs::copy(&exe, src.join(name)).unwrap();
+    }
+    let mut windows = lab.store.add_app("windows", &src, Some("game.exe"), AppKind::Windows).unwrap();
+    windows.app.args = vec!["meet".into()];
+    windows.app.beside = Some("tools/hold.exe".into());
+    ends_soon(&windows);
+    assert!(lab.chain_intact());
+}
+
+/// A game from before Unicode, made for a Japanese Windows: its text, and the names of its files, are only right there.
+#[test]
+fn a_windows_title_finds_the_language_it_was_made_for() {
+    let Some(lab) = lab("language") else { return };
+    let Some(one) = registry_title(&lab, "one-file") else { return };
+    let src = lab.root.join("src-language");
+    fs::create_dir_all(&src).unwrap();
+    fs::copy(lab.store.files_dir("one-file").unwrap().join(&one.app.executable), src.join("game.exe")).unwrap();
+    fs::write(src.join("データ.dat"), "x").unwrap();
+    let mut game = lab.store.add_app("game", &src, Some("game.exe"), AppKind::Windows).unwrap();
+    game.app.args = vec!["names".into()];
+    // (The second run has the Windows of the first one.)
+    for (language, exit) in [(None, 9), (Some("ja_JP"), 0)] {
+        game.app.language = language.map(str::to_string);
+        lab.store.save_profile(&game).unwrap();
+        let output = lab.scoped_run("game").stdin(Stdio::null()).output().unwrap();
+        assert_eq!(output.status.code(), Some(exit), "{language:?}: {}", String::from_utf8_lossy(&output.stderr));
+    }
 }
 
 #[test]

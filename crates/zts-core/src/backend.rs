@@ -52,6 +52,8 @@ pub struct LaunchOutcome {
     pub clue: Option<String>,
     /// Something about this PC that may be the reason if the title ended badly (see [`crate::report::RunReport::hint`]).
     pub hint: Option<String>,
+    /// Why videos of the title could not play, and what plays them (see [`crate::report::RunReport::videos`]).
+    pub videos: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -102,6 +104,11 @@ pub trait SandboxBackend {
     }
     /// What `zts list` shows: running / FROZEN / empty / ORPHANED / unknown (…).
     fn control_state(&self, inst: &InstanceRecord) -> String;
+    /// The names of the programs that run in the instance (see [`crate::programs::names_of_running`]). Only for people to
+    /// read: one that cannot be looked at is missing.
+    fn running_programs(&self, _inst: &InstanceRecord) -> Vec<String> {
+        Vec::new()
+    }
     /// Printed after a successful `zts resume` (backend-specific evidence).
     fn resumed_note(&self) -> &'static str {
         "resumed"
@@ -123,6 +130,19 @@ pub trait SandboxBackend {
     }
     /// Whether a run could start `program` from the title's box now.
     fn check_program(&self, _store: &Store, _profile: &Profile, _program: &str) -> Result<()> {
+        Err(ZtsError::Unsupported(NO_INSTALLED_PROGRAMS.into()))
+    }
+    /// The folder of what a run starts, as the title sees it: where an update or a patch belongs.
+    fn start_folder(&self, _store: &Store, _profile: &Profile) -> Result<String> {
+        Err(ZtsError::Unsupported(NO_INSTALLED_PROGRAMS.into()))
+    }
+    /// The folders apps save in, as the title sees them, without the one of its program.
+    fn save_folders(&self, _store: &Store, _profile: &Profile) -> Result<Vec<(crate::saves::Spot, String)>> {
+        Err(ZtsError::Unsupported(NO_INSTALLED_PROGRAMS.into()))
+    }
+    /// Where `folder` (a whole path, as the title sees it) is on this computer, for [`crate::put`]. Refused for one that
+    /// the title does not have or that would not be kept.
+    fn place_of(&self, _store: &Store, _profile: &Profile, _folder: &str) -> Result<crate::put::Place> {
         Err(ZtsError::Unsupported(NO_INSTALLED_PROGRAMS.into()))
     }
     /// `zts remove`: take back what this backend keeps outside the store for `app` (Windows: the title's box

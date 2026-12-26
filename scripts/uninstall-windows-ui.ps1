@@ -3,14 +3,14 @@
   Removes what install-windows-ui.ps1 put on this account (PowerShell 5.1 or later).
 
 .DESCRIPTION
-  Removes the Explorer entries "Run in zts" for .exe files and folders (each only if its label, icon and command are, as plain strings, what the
+  Removes the Explorer entries "Run in zts" for .exe files, folders and archives (each only if its label, icon and command are, as plain strings, what the
   installer wrote for this install's zts-ui.exe), the Desktop and Start menu shortcuts that point at the
-  installed zts-ui.exe, the install folder from the user PATH (only if the installer recorded that it put it
+  installed zts-ui.exe, the shortcuts of single apps that the launcher put on the Desktop, the install folder from the user PATH (only if the installer recorded that it put it
   there, and only the piece that is exactly the text it recorded, and only if that text is this install's folder:
   a folder that was already on the PATH, an install with no record, a record that names another folder, another
   spelling of the folder, or an entry that is there twice is left; a PATH value the install created is deleted
   again if nothing else is in it), and
-  the installed files (zts.exe, zts-probe.exe, zts-ui.exe, zts.ico). The folder is removed if nothing else is
+  the installed files (zts.exe, zts-probe.exe, zts-ui.exe, zts.ico, and the three in 7-Zip). The folder is removed if nothing else is
   in it. It deletes nothing through a link: an install folder that is (or lies under) a junction, a symbolic link
   or a mount point is refused before anything is changed, and an installed file that is a link, a folder, or is
   owned by anyone but the system, the administrators, TrustedInstaller or you is kept and named.
@@ -47,8 +47,8 @@ param(
 $ErrorActionPreference = 'Stop'
 $self = $MyInvocation.MyCommand.Path
 
-$files = @('zts.exe', 'zts-probe.exe', 'zts-ui.exe', 'zts.ico')
-$classesKeys = @('Software\Classes\exefile\shell\RunInZts', 'Software\Classes\Directory\shell\RunInZts')
+$files = @('zts.exe', 'zts-probe.exe', 'zts-ui.exe', 'zts.ico', '7-Zip\7z.exe', '7-Zip\7z.dll', '7-Zip\License.txt')
+$classesKeys = @('Software\Classes\exefile\shell\RunInZts', 'Software\Classes\Directory\shell\RunInZts') + @('.zip', '.rar', '.7z', '.iso', '.msi' | ForEach-Object { "Software\Classes\SystemFileAssociations\$_\shell\RunInZts" })
 
 function Normalize-Dir([string]$path) {
     return ([IO.Path]::GetFullPath($path)).TrimEnd('\')
@@ -328,6 +328,28 @@ function Remove-ZtsShortcut([string]$linkPath, [string]$target) {
     return 'removed'
 }
 
+# The shortcuts of single apps that the launcher made ("Some Game (zts)", they start zts-ui.exe with "--play <app>"), and
+# their icons. How many were removed.
+function Remove-AppShortcuts([string]$desktop, [string]$target) {
+    $removed = 0
+    $shell = New-Object -ComObject WScript.Shell
+    try {
+        foreach ($file in @(Get-ChildItem -LiteralPath $desktop -Filter '*(zts).lnk' -File -ErrorAction SilentlyContinue)) {
+            $link = $shell.CreateShortcut($file.FullName)
+            $ours = (([string]$link.TargetPath) -ieq $target) -and (([string]$link.Arguments) -cmatch '^--play ([a-z0-9][a-z0-9_-]*)$')
+            $app = $(if ($ours) { $Matches[1] })
+            [void][Runtime.InteropServices.Marshal]::ReleaseComObject($link)
+            if (-not $ours) { continue }
+            Remove-Item -LiteralPath $file.FullName -Force
+            Remove-Item -LiteralPath (Join-Path $env:LOCALAPPDATA "zts-ui\icons\$app.ico") -Force -ErrorAction SilentlyContinue
+            $removed++
+        }
+    } finally {
+        [void][Runtime.InteropServices.Marshal]::ReleaseComObject($shell)
+    }
+    return $removed
+}
+
 # The WM_SETTINGCHANGE "Environment" broadcast, sent directly (as the installer does), each window given at most 5 s.
 # No user variable is created for it. Best effort.
 function Send-EnvironmentChange {
@@ -452,13 +474,19 @@ function Remove-Machine([int]$others) {
     $left = @()
     $link = Get-LinkComponent $InstallDir
     if ($link) { throw "$link became a link while the uninstaller ran; nothing in it was deleted." }
+    $sevenZip = Join-Path $InstallDir '7-Zip'
+    $sevenZipIsLink = [bool](Get-LinkComponent $sevenZip)
     foreach ($name in $files) {
         $file = Join-Path $InstallDir $name
+        if ($sevenZipIsLink -and $name -like '7-Zip\*') { continue }
         if (Test-Path -LiteralPath $file) {
             $why = Test-OwnFile $file
             if ($why -ne '') { $left += ($name + ' (kept: ' + $why + ')'); continue }
             try { Remove-Item -LiteralPath $file -Force } catch { $left += $name }
         }
+    }
+    if (-not $sevenZipIsLink -and (Test-Path -LiteralPath $sevenZip -PathType Container) -and @(Get-ChildItem -LiteralPath $sevenZip -Force).Count -eq 0) {
+        Remove-Item -LiteralPath $sevenZip -Force
     }
     $folderState = 'absent'
     if (Test-Path -LiteralPath $InstallDir -PathType Container) {
@@ -559,6 +587,7 @@ try {
         $menuLink = Join-Path ([Environment]::GetFolderPath('Programs')) 'zts.lnk'
         $desktopState = Remove-ZtsShortcut $desktopLink $ui
         $menuState = Remove-ZtsShortcut $menuLink $ui
+        $appShortcuts = Remove-AppShortcuts ([Environment]::GetFolderPath('Desktop')) $ui
 
         # The Explorer entries (.exe and folder) are one per account: each is removed only if it runs THIS install's
         # zts-ui.exe. After installs into two folders, uninstalling the older one leaves the newer one's entries alone.
@@ -612,6 +641,7 @@ try {
     Write-Host "  Explorer entry:     $menuEntry"
     Write-Host "  Desktop shortcut:   $desktopState"
     Write-Host "  Start menu entry:   $menuState"
+    if ($appShortcuts -gt 0) { Write-Host "  Shortcuts of apps:  $appShortcuts removed" }
     Write-Host "  PATH entry:         $pathState"
     if (-not $split) { Remove-Machine (Get-OtherInstalls $InstallDir) }
     Write-Host 'The zts store (C:\zts\<your SID>) and Sandboxie-Plus were not touched.'

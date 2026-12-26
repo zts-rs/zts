@@ -3,7 +3,7 @@
 use std::fs;
 use std::path::Path;
 
-use zts_core::store::{is_title_id, Store, WIN_APPS, WIN_APP_ENTRIES, WIN_PRIVATE, WIN_TITLE_ENTRIES};
+use zts_core::store::{is_title_id, Store, WIN_APPS, WIN_APP_ENTRIES, WIN_PRIVATE, WIN_TITLE_ENTRIES, WIN_UNPACKED};
 use zts_core::{Result, ZtsError};
 
 use crate::host::{Ace, HostFs, HostInfo, SecurityInfo, SID_ADMINISTRATORS, SID_CREATOR_OWNER, SID_SYSTEM};
@@ -266,14 +266,14 @@ fn check_private_security(host: &HostInfo, fs: &dyn HostFs, store_root: &str, mo
 }
 
 /// Every problem with the store's structure (empty = ok): the top level holds
-/// only `private\` and `apps\`, every `apps\` folder is a known title id, each
+/// only `private\`, `apps\` and `unpacked\` (archives that are taken apart), every `apps\` folder is a known title id, each
 /// title folder holds only `app\{files,mods}` and `home\`, and no title name
 /// appears in a structural path.
 pub fn audit_store(store: &Store) -> Result<Vec<String>> {
     let root = store.windows_root().ok_or_else(|| ZtsError::Usage("not a Windows-layout store".into()))?;
     let mut p = Vec::new();
     for n in names(root)? {
-        if n != WIN_PRIVATE && n != WIN_APPS {
+        if n != WIN_PRIVATE && n != WIN_APPS && !(n == WIN_UNPACKED && root.join(&n).is_dir()) {
             p.push(format!("unexpected entry {n:?} at the top of the store {}", root.display()));
         }
     }
@@ -365,6 +365,17 @@ mod tests {
         fs::write(root.join("store/notes.txt"), b"x").unwrap();
         let p = audit_store(&st).unwrap();
         assert!(p.iter().any(|m| m.contains("notes.txt")), "{p:?}");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn the_folder_where_archives_are_taken_apart_belongs_to_the_store() {
+        let (root, st) = store();
+        fs::write(root.join("store/unpacked"), b"x").unwrap();
+        assert_eq!(audit_store(&st).unwrap().len(), 1, "a file is none");
+        fs::remove_file(root.join("store/unpacked")).unwrap();
+        fs::create_dir_all(st.unpacked_dir().join("ab12/new")).unwrap();
+        assert!(audit_store(&st).unwrap().is_empty());
         fs::remove_dir_all(root).unwrap();
     }
 

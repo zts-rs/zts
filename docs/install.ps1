@@ -6,8 +6,8 @@
 # (scripts/install-windows-ui.ps1 in the source), which asks for administrator rights once.
 
 & {
-    $version = '0.1.3'
-    $sha256 = '09d0cfe42a3a84cef87b5489616b7e10ef6fb5006e3ad6f1b0de6208a8a0001b'
+    $version = '0.1.4'
+    $sha256 = 'fbfae9bf424abfa8794a105926b47a05b0afb7197b1f5261b080a1413a610453'
 
     $ErrorActionPreference = 'Stop'
     $ProgressPreference = 'SilentlyContinue'   # the progress bar of Windows PowerShell makes a download many times slower

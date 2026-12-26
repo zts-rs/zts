@@ -194,6 +194,26 @@ pub struct BoxInput<'a> {
     pub programdata_allow: Vec<String>,
     /// What the title may do in its own `app\\`.
     pub app_changes: AppChanges,
+    /// The disc drive (`\Device\CdRom0`) with the title's own disc in it: old games look for theirs before they start.
+    /// What is on it was compared with the added files ([`zts_core::disc::has_only`]), so it tells the title nothing new.
+    pub disc: Option<String>,
+}
+
+/// The devices to close whole: every volume but the system's and the store's, and but the title's own disc.
+pub(crate) fn closed_volumes<'a>(input: &'a BoxInput<'_>, chain: &'a StoreChain) -> impl Iterator<Item = &'a String> {
+    let system = input.host.system_volume().map(|v| &v.device);
+    let is_own = move |device: &String| Some(device) == system || *device == chain.volume_device || Some(device) == input.disc.as_ref();
+    input.host.volumes.iter().map(|v| &v.device).filter(move |device| !is_own(device))
+}
+
+/// The rules that close every disc and floppy drive, also those that are not there yet, but the one with `disc` in it. (A
+/// closed rule cannot be taken back by another one, so all the others are named.)
+pub(crate) fn closed_removable(disc: Option<&str>) -> Vec<String> {
+    let number = disc.and_then(|d| d.strip_prefix("\\Device\\CdRom")).filter(|n| n.len() == 1 && n.bytes().all(|b| b.is_ascii_digit()));
+    let Some(own) = number else { return REMOVABLE_DEVICE_PATTERNS.iter().map(|p| p.to_string()).collect() };
+    let others = ('0'..='9').filter(|n| !own.starts_with(*n)).map(|n| format!("\\Device\\CdRom{n}*"));
+    let longer = ('0'..='9').map(|n| format!("\\Device\\CdRom{own}{n}*"));
+    others.chain(longer).chain(["\\Device\\Floppy*".to_string()]).collect()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -522,11 +542,9 @@ pub fn generate(input: &BoxInput<'_>, fs: &dyn HostFs) -> Result<BoxConfig> {
     }
     let chain = check_store_root(host, fs, &input.store_root)?;
     let store = chain.store_root.clone();
-    let sys_vol = host
-        .system_volume()
-        .ok_or_else(|| refuse(format!("no volume is mounted at {}", host.system_root())))?
-        .device
-        .clone();
+    if host.system_volume().is_none() {
+        return Err(refuse(format!("no volume is mounted at {}", host.system_root())));
+    }
     let name = box_name(&input.tid);
     let root = box_root(host, &input.tid);
     let own = winpath::join(&winpath::join(&store, zts_core::store::WIN_APPS), &input.tid);
@@ -594,6 +612,8 @@ pub fn generate(input: &BoxInput<'_>, fs: &dyn HostFs) -> Result<BoxConfig> {
 
     // The store.
     b.close(winpath::join(&store, zts_core::store::WIN_PRIVATE));
+    // (Also when it is not there: an archive may be taken apart while the title runs.)
+    b.close(winpath::join(&store, zts_core::store::WIN_UNPACKED));
     for sib in &input.siblings {
         b.close(winpath::join(&winpath::join(&store, zts_core::store::WIN_APPS), sib));
         // Its box too, whether or not it exists yet: a title that has not run has no folder for the listing
@@ -607,10 +627,8 @@ pub fn generate(input: &BoxInput<'_>, fs: &dyn HostFs) -> Result<BoxConfig> {
     }
 
     // Every other volume by device name; removable classes; network.
-    for v in &host.volumes {
-        if v.device != sys_vol && v.device != chain.volume_device {
-            b.close(v.device.clone());
-        }
+    for device in closed_volumes(input, &chain) {
+        b.close(device.clone());
     }
     for d in NETWORK_DEVICES.iter().chain(REDIRECTOR_DEVICES) {
         b.close(d.to_string());
@@ -628,8 +646,8 @@ pub fn generate(input: &BoxInput<'_>, fs: &dyn HostFs) -> Result<BoxConfig> {
         b.set("ClosedFilePath", t.clone());
         b.set("ClosedFilePath", format!("{t}\\*"));
     }
-    for p in REMOVABLE_DEVICE_PATTERNS.iter().chain(CLOSED_PIPES) {
-        b.set("ClosedFilePath", p.to_string());
+    for p in closed_removable(input.disc.as_deref()).into_iter().chain(CLOSED_PIPES.iter().map(|p| p.to_string())) {
+        b.set("ClosedFilePath", p);
     }
     for t in &levels.write_only {
         b.set("WriteFilePath", t.clone());
@@ -708,6 +726,7 @@ pub(crate) mod tests {
             siblings: vec![SIB.into()],
             programdata_allow: PROGRAMDATA_ALLOW.iter().map(|s| s.to_string()).collect(),
             app_changes: AppChanges::Keep,
+            disc: None,
         }
     }
 
@@ -1015,6 +1034,7 @@ pub(crate) mod tests {
         }
         let store = default_store();
         assert!(closed(&cfg, &format!("{store}\\private")));
+        assert!(closed(&cfg, &format!("{store}\\unpacked")), "an archive may be taken apart while a title runs");
         assert!(closed(&cfg, &format!("{store}\\apps\\{SIB}")));
         for sib_box in [format!("C:\\Sandbox\\alice\\zts_{SIB}"), "C:\\Sandbox\\alice\\DefaultBox".into(), "C:\\Sandbox\\bob".into()] {
             assert!(closed(&cfg, &sib_box), "{sib_box}");
@@ -1029,6 +1049,37 @@ pub(crate) mod tests {
         assert!(cfg.values("ClosedFilePath").any(|v| v == "\\Device\\CdRom*"));
         assert!(cfg.values("ClosedIpcPath").any(|v| v == "\\RPC Control\\DNSResolver"));
         assert!(cfg.values("ClosedKeyPath").any(|v| v == "HKEY_LOCAL_MACHINE\\SAM\\*"));
+    }
+
+    /// An old game asks for its disc. The user opened the image, and what is on it is what the title has.
+    #[test]
+    fn only_the_drive_with_the_titles_own_disc_is_open() {
+        let mut h = host();
+        for (device, letter) in [("\\Device\\CdRom0", "G:\\"), ("\\Device\\CdRom1", "H:\\")] {
+            h.volumes.push(vol(device, &[letter], VolumeKind::CdRom, "UDF"));
+        }
+        let cfg = generate(&input(&h, &default_store()), &mock_fs()).unwrap();
+        assert!(closed(&cfg, "\\Device\\CdRom0") && closed(&cfg, "\\Device\\CdRom1"));
+        let with = BoxInput { disc: Some("\\Device\\CdRom1".into()), ..input(&h, &default_store()) };
+        let cfg = generate(&with, &mock_fs()).unwrap();
+        // The way Sandboxie compares: a rule without a star is one for everything that begins so.
+        let is_closed = |path: &str| {
+            cfg.values("ClosedFilePath").any(|rule| match rule.strip_suffix('*') {
+                Some(begin) => path.starts_with(begin),
+                None => path.starts_with(rule),
+            })
+        };
+        for n in (0..=120).filter(|n| *n != 1) {
+            assert!(is_closed(&format!("\\Device\\CdRom{n}\\setup.exe")), "{n}");
+        }
+        for open in ["\\Device\\CdRom1", "\\Device\\CdRom1\\", "\\Device\\CdRom1\\DATA\\film.avi"] {
+            assert!(!is_closed(open), "{open}");
+        }
+        assert!(is_closed("\\Device\\Floppy0\\a") && is_closed("\\Device\\HarddiskVolume4\\a"));
+        // Anything else is no disc drive, or one there is no rule for: all of them stay closed.
+        for odd in ["\\Device\\CdRom12", "\\Device\\CdRom", "\\Device\\CdRom*", "\\Device\\HarddiskVolume4", ""] {
+            assert_eq!(closed_removable(Some(odd)), REMOVABLE_DEVICE_PATTERNS, "{odd}");
+        }
     }
 
     /// Sandboxie's trace log is small, and it tells the user in a window of its own when it is full. With any trace of

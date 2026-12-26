@@ -52,6 +52,25 @@ fn the_install_command_checks_what_it_downloads() {
     }
 }
 
+/// A download that is neither the file of its maker's release nor checked must not be installed.
+#[test]
+fn what_the_windows_installer_downloads_is_pinned() {
+    let script = read("scripts/install-windows-ui.ps1");
+    for (version, url, hash) in [("sandboxieVersion", "sandboxieUrl", "sandboxieSha256"), ("sevenZipVersion", "sevenZipUrl", "sevenZipSha256")] {
+        let (version, url, hash) = (assigned(&script, version), assigned(&script, url), assigned(&script, hash));
+        assert!(url.starts_with("https://github.com/") && url.contains("/releases/download/") && url.replace('.', "").contains(&version.replace('.', "")), "{url}");
+        assert!(hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)), "{hash}");
+    }
+    // What it puts there, the uninstaller takes away.
+    let entries = |rel: &str| read(rel).lines().find(|l| l.starts_with("$classesKeys = ")).expect("the Explorer entries").to_string();
+    let explorer = entries("scripts/install-windows-ui.ps1");
+    assert_eq!(explorer, entries("scripts/uninstall-windows-ui.ps1"));
+    assert!([".zip", ".rar", ".7z", ".iso", ".msi"].iter().all(|kind| explorer.contains(&format!("'{kind}'"))), "{explorer}");
+    for file in ["7-Zip\\7z.exe", "7-Zip\\7z.dll", "7-Zip\\License.txt"] {
+        assert!(read("scripts/uninstall-windows-ui.ps1").contains(file), "{file} stays");
+    }
+}
+
 /// Windows PowerShell 5.1 reads a script without a byte order mark in the ANSI code page, and `irm | iex` chokes on the mark.
 #[test]
 fn the_windows_scripts_are_plain_ascii() {

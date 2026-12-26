@@ -5,13 +5,18 @@
 
 use std::fs::{self, File, OpenOptions};
 use std::io;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use zts_core::profile::SizeLimit;
 
+use crate::backend::INIT_IN_SANDBOX;
+
 pub const CGROUP_ROOT: &str = "/sys/fs/cgroup";
 pub const NAME_PREFIX: &str = "zts-";
+/// How long an app that was asked to end may take. (`zts-init` gives up a little earlier.)
+pub const ENDS_WITHIN: Duration = Duration::from_secs(6);
 const CGROUP2_SUPER_MAGIC: i64 = 0x6367_7270;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -164,6 +169,14 @@ impl Cgroup {
         Ok(parse_events(&fs::read_to_string(self.path.join("cgroup.events"))?))
     }
 
+    /// The command line of each process in it. One that ends meanwhile is left out.
+    pub fn command_lines(&self) -> Vec<Vec<String>> {
+        let line = |pid: &str| fs::read(format!("/proc/{}/cmdline", pid.parse::<u32>().ok()?)).ok();
+        // (Wine fills the place of what it took out with zeros.)
+        let words = |line: Vec<u8>| line.split(|b| *b == 0).filter(|w| !w.is_empty()).map(|w| String::from_utf8_lossy(w).into_owned()).collect::<Vec<_>>();
+        fs::read_to_string(self.path.join("cgroup.procs")).unwrap_or_default().lines().filter_map(line).map(words).filter(|w| !w.is_empty()).collect()
+    }
+
     /// Open `cgroup.procs` for writing; a forked child writes "0" to it to
     /// join the cgroup before exec (async-signal-safe: just `write(2)`).
     pub fn procs_file(&self) -> io::Result<File> {
@@ -208,6 +221,39 @@ impl Cgroup {
             Ok(())
         } else {
             Err(io::Error::new(io::ErrorKind::TimedOut, "cgroup did not report `frozen 0`"))
+        }
+    }
+
+    /// Tells `zts-init` in it to end the app. That lets Wine save its registry and a Linux program its game, and takes no
+    /// longer than [`ENDS_WITHIN`]; who asks has to end what is left then. `false`: nobody was told (frozen, or no
+    /// `zts-init` in it any more).
+    pub fn ask_to_end(&self) -> bool {
+        if !self.events().is_ok_and(|e| e.populated && !e.frozen) {
+            return false;
+        }
+        let is_init = |pid: &str| fs::read(format!("/proc/{pid}/cmdline")).is_ok_and(|line| line.split(|b| *b == 0).next() == Some(INIT_IN_SANDBOX.as_bytes()));
+        let members = || fs::read_to_string(self.path.join("cgroup.procs")).unwrap_or_default();
+        let mut told = false;
+        for pid in members().lines().filter(|pid| is_init(pid)) {
+            let Ok(number) = pid.parse::<libc::pid_t>() else { continue };
+            // SAFETY: plain system calls; the descriptor is owned from here on.
+            let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, number, 0) };
+            if fd < 0 {
+                continue;
+            }
+            let process = unsafe { OwnedFd::from_raw_fd(fd as libc::c_int) };
+            // (The number may have gone to another process since it was read; the descriptor stays with this one.)
+            if members().lines().any(|p| p == pid) {
+                told |= unsafe { libc::syscall(libc::SYS_pidfd_send_signal, process.as_raw_fd(), libc::SIGTERM, std::ptr::null::<libc::siginfo_t>(), 0) } == 0;
+            }
+        }
+        told
+    }
+
+    /// [`Cgroup::ask_to_end`], and waits until nothing is left in it. Not an error if something is.
+    pub fn end_gently(&self) {
+        if self.ask_to_end() {
+            let _ = self.wait_until(ENDS_WITHIN, |e| !e.populated || e.frozen);
         }
     }
 
@@ -329,6 +375,18 @@ mod tests {
         assert!(Cgroup::existing("/sys/fs/cgroup/a/../zts-x").is_err());
         assert!(Cgroup::existing("/tmp/zts-x").is_err());
         assert!(Cgroup::existing("/sys/fs/cgroup/user.slice/zts-abc").is_ok());
+    }
+
+    #[test]
+    fn the_command_lines_of_what_runs_in_it() {
+        let root = std::env::temp_dir().join(format!("zts-cg-{}", zts_core::canary::random_token()));
+        fs::create_dir_all(&root).unwrap();
+        let cg = Cgroup::create(&root, "t1").unwrap();
+        assert!(cg.command_lines().is_empty(), "one that is gone runs nothing");
+        // (No process has the second number.)
+        fs::write(cg.path().join("cgroup.procs"), format!("{}\n4194305\n", std::process::id())).unwrap();
+        assert_eq!(cg.command_lines(), [std::env::args().filter(|a| !a.is_empty()).collect::<Vec<_>>()]);
+        fs::remove_dir_all(&root).unwrap();
     }
 
     /// Simulated cgroupfs: a helper thread plays the kernel and updates

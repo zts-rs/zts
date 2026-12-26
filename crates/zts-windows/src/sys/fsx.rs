@@ -9,8 +9,8 @@ use std::ptr::{null, null_mut};
 use windows_sys::Win32::Foundation::{ERROR_HANDLE_EOF, ERROR_MORE_DATA, ERROR_NO_MORE_FILES, ERROR_SHARING_VIOLATION, GENERIC_WRITE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Security::Authorization::{ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, ConvertStringSidToSidW, GetNamedSecurityInfoW, SetNamedSecurityInfoW, SDDL_REVISION_1, SE_FILE_OBJECT};
 use windows_sys::Win32::Security::{
-    AddAccessAllowedAceEx, GetAce, GetLengthSid, GetSecurityDescriptorControl, InitializeAcl, ACCESS_ALLOWED_ACE, ACL, ACL_REVISION, CONTAINER_INHERIT_ACE, DACL_SECURITY_INFORMATION,
-    OBJECT_INHERIT_ACE, OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SE_DACL_PROTECTED, SECURITY_ATTRIBUTES,
+    AddAccessAllowedAceEx, GetAce, GetLengthSid, GetSecurityDescriptorControl, GetSecurityDescriptorSacl, InitializeAcl, ACCESS_ALLOWED_ACE, ACL, ACL_REVISION, CONTAINER_INHERIT_ACE, DACL_SECURITY_INFORMATION,
+    LABEL_SECURITY_INFORMATION, OBJECT_INHERIT_ACE, OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SE_DACL_PROTECTED, SECURITY_ATTRIBUTES,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateDirectoryW, CreateFileW, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, FILE_ALL_ACCESS, GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
@@ -153,8 +153,32 @@ impl HostFs for WinFs {
     }
 }
 
+/// Lets programs of this user that run with low integrity write to the folder `path` and to what will be made in it (see
+/// [`super::unpack`]). Its access list is not changed.
+pub fn open_to_low_integrity(path: &str) -> io::Result<()> {
+    let sddl = wide("S:(ML;OICI;NW;;;LW)");
+    let mut sd: PSECURITY_DESCRIPTOR = null_mut();
+    // SAFETY: NUL-terminated SDDL; `sd` receives a descriptor that `Local` frees.
+    if unsafe { ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.as_ptr(), SDDL_REVISION_1, &mut sd, null_mut()) } == 0 {
+        return Err(last_error("building the integrity label"));
+    }
+    let sd = Local(sd);
+    let (mut there, mut label, mut default) = (0, null_mut(), 0);
+    // SAFETY: a valid descriptor; `label` points into it.
+    if unsafe { GetSecurityDescriptorSacl(sd.0, &mut there, &mut label, &mut default) } == 0 || there == 0 {
+        return Err(last_error("GetSecurityDescriptorSacl"));
+    }
+    let w = wide(&openable(path));
+    // SAFETY: NUL-terminated path and a label that lives as long as `sd`; nothing else of the folder is changed.
+    let r = unsafe { SetNamedSecurityInfoW(w.as_ptr(), SE_FILE_OBJECT, LABEL_SECURITY_INFORMATION, null_mut(), null_mut(), null(), label) };
+    if r != 0 {
+        return Err(super::win_error(&format!("SetNamedSecurityInfoW {path}"), r));
+    }
+    Ok(())
+}
+
 /// `S-1-…` → a SID, freed on drop.
-fn string_to_sid(s: &str) -> io::Result<Local> {
+pub(super) fn string_to_sid(s: &str) -> io::Result<Local> {
     let w = wide(s);
     let mut sid: PSID = null_mut();
     // SAFETY: NUL-terminated string; `sid` receives a LocalAlloc'd SID.
@@ -327,6 +351,18 @@ fn list_streams(h: &Handle) -> io::Result<Vec<String>> {
             code => return Err(io::Error::other(super::win_error("FileStreamInfo", code).to_string())),
         }
     }
+}
+
+/// How many names (hard links) the file at `path` has; a link is not followed.
+pub fn names_of(path: &str) -> io::Result<u64> {
+    let (h, _) = open_no_follow(path, FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)?;
+    // SAFETY: zeroed POD out-parameter.
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: valid handle and buffer.
+    if unsafe { GetFileInformationByHandle(h.0, &mut info) } == 0 {
+        return Err(last_error(&format!("GetFileInformationByHandle {path}")));
+    }
+    Ok(info.nNumberOfLinks.into())
 }
 
 /// Check the file a probe run left in the box copy at `path` against what the probe writes, and LEAVE IT

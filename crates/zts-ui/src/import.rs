@@ -1,11 +1,14 @@
-use std::collections::VecDeque;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 use zts_core::profile::{validate_name, validate_relative_path, AppKind};
-use zts_core::programs::{installed_name, is_helper_name, is_installer_name, is_installer_part, is_program_name, is_skipped_folder, missing_parts, not_a_program, windows_file, NotAProgram, WindowsFile};
+use zts_core::archive::Archive;
+use zts_core::around::{folder_warning, game_folder, installer_parts, instead_of, is_common_folder, is_disc, missing_warning, unfinished_in};
+use zts_core::pick::{candidates, is_data, role_of, suggest_name, Choice, Role};
+use zts_core::programs::{installed_name, is_installer_name, not_a_program, windows_file};
 use zts_core::store::behind_link;
+use zts_core::unpacked::archive_for;
 
 #[derive(Debug, Serialize)]
 pub struct Selection {
@@ -23,25 +26,19 @@ pub struct Selection {
     pub kinds: Vec<AppKind>,
     /// Set when an .exe was picked that has other files next to it: the dialog then offers to add its whole folder.
     pub whole_folder: Option<WholeFolder>,
-    /// Why this will probably not work as it is (a part is missing, nothing was extracted). It can still be added.
+    /// Why this will probably not work as it is (a part is missing). It can still be added.
     pub warning: Option<String>,
+    /// Set when `path` is an archive: it has to be unpacked first, and what comes out of it is looked at then.
+    pub archive: Option<Packed>,
 }
 
-#[derive(Clone, Debug, Serialize)]
-pub struct Choice {
-    /// Relative to the app folder, with `/`.
-    pub path: String,
-    pub role: Role,
-}
-
-/// What a file is, judged by its name and place, so the page can say which one to start.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Role {
-    Installer,
-    Program,
-    /// Comes along with an app or an installer (a file checker, a runtime): rarely what should start.
-    Tool,
+#[derive(Debug, Serialize)]
+pub struct Packed {
+    pub name: String,
+    /// How many files it comes in.
+    pub parts: usize,
+    /// All of them together, in bytes.
+    pub size: u64,
 }
 
 #[derive(Debug, Serialize)]
@@ -99,7 +96,8 @@ pub fn inspect(path: &Path, only_file: bool) -> Result<Selection, String> {
 
 fn inspect_on(path: &Path, host: Host, only_file: bool, home: Option<&Path>) -> Result<Selection, String> {
     if metadata(path)?.is_file() {
-        if let Some((folder, others)) = game_folder(path, home) {
+        let archive = Archive::at(path).map_err(|e| e.to_string())?;
+        if let Some((folder, others)) = game_folder(path, home).filter(|_| archive.is_none()) {
             let file = path.to_str().ok_or("That path uses an unsupported name.")?.to_owned();
             let exe = path.file_name().and_then(|v| v.to_str()).ok_or("That path uses an unsupported name.")?.to_owned();
             let mut selection = if only_file {
@@ -121,63 +119,6 @@ fn inspect_on(path: &Path, host: Host, only_file: bool, home: Option<&Path>) -> 
     plain(path, host)
 }
 
-/// Folders that hold everything else too: an .exe there is not part of a game folder.
-const COMMON_FOLDERS: [&str; 12] = [
-    "desktop",
-    "downloads",
-    "download",
-    "documents",
-    "my documents",
-    "temp",
-    "tmp",
-    "program files",
-    "program files (x86)",
-    "windows",
-    "system32",
-    "syswow64",
-];
-fn is_common_folder(name: &str) -> bool {
-    COMMON_FOLDERS.iter().any(|common| name.eq_ignore_ascii_case(common))
-}
-
-/// The most entries a folder may have to be offered whole; a bigger one is more likely a collection than a game.
-const WHOLE_FOLDER_MAX_ENTRIES: usize = 4096;
-
-/// The folder of a picked .exe and how many other entries it holds, when it looks like the game's own folder: a real
-/// folder (not a link) with something else in it, not a drive root (unless it is a disc), the home folder, the temp
-/// folder or one of the [`COMMON_FOLDERS`], and not too big.
-fn game_folder(file: &Path, home: Option<&Path>) -> Option<(PathBuf, usize)> {
-    let exe = file.file_name()?;
-    // (An .msi holds what it installs.)
-    if !matches!(windows_file(exe.to_str()?), Some(WindowsFile::Program | WindowsFile::Script)) {
-        return None;
-    }
-    let folder = file.parent()?;
-    let name = match folder.file_name() {
-        Some(name) => name.to_str()?,
-        None if is_disc(folder) => "",
-        None => return None,
-    };
-    let same = |a: &Path, b: &Path| a.to_string_lossy().trim_end_matches(['/', '\\']).eq_ignore_ascii_case(b.to_string_lossy().trim_end_matches(['/', '\\']));
-    if is_common_folder(name)
-        || home.is_some_and(|home| same(home, folder))
-        || same(&std::env::temp_dir(), folder)
-        || !fs::symlink_metadata(folder).ok()?.is_dir()
-    {
-        return None;
-    }
-    let mut others = 0;
-    for entry in fs::read_dir(folder).ok()? {
-        if entry.ok()?.file_name() != exe {
-            others += 1;
-        }
-        if others > WHOLE_FOLDER_MAX_ENTRIES {
-            return None;
-        }
-    }
-    (others > 0).then(|| (folder.to_path_buf(), others))
-}
-
 fn plain(path: &Path, host: Host) -> Result<Selection, String> {
     let metadata = metadata(path)?;
     let label = match path.file_name() {
@@ -187,10 +128,20 @@ fn plain(path: &Path, host: Host) -> Result<Selection, String> {
         None => return Err("Choose the app's own folder, not the whole drive.".into()),
     };
     if metadata.is_file() {
-        check_startable(label, host)?;
+        if let Some(archive) = Archive::at(path).map_err(|e| e.to_string())? {
+            return packed(&archive, label, suggest_name(&archive.title()), host);
+        }
+        check_startable(path, label, host)?;
     }
     let name = if metadata.is_dir() { suggest_name(label) } else { name_of(label, path.parent()) };
     let choices = if metadata.is_dir() { candidates(path, &name) } else { vec![Choice { path: label.to_owned(), role: role_of(label, false) }] };
+    if metadata.is_dir() && choices.iter().all(|c| c.role == Role::Tool) {
+        if let Some(archive) = archive_for(path).map_err(|e| e.to_string())? {
+            let mut selection = packed(&archive, &format!("{label} ({} in it)", archive.name()), name, host)?;
+            selection.warning = unfinished_in(path);
+            return Ok(selection);
+        }
+    }
     let parts = if metadata.is_dir() { Vec::new() } else { installer_parts(path, label) };
     let executable = choices.first().map(|c| c.path.clone()).unwrap_or_default();
     let warning = if metadata.is_dir() { folder_warning(path, &choices) } else { missing_warning(&parts) };
@@ -207,62 +158,42 @@ fn plain(path: &Path, host: Host) -> Result<Selection, String> {
         kinds: host.kinds(),
         whole_folder: None,
         warning,
+        archive: None,
     })
 }
 
-/// Whether a drive root is a disc made to be started: it is in a disc drive (an opened .iso is) or says so itself, and
-/// it is not the drive a system runs from.
-fn is_disc(root: &Path) -> bool {
-    (zts_core::disk::is_disc_drive(root) || root.join("autorun.inf").is_file()) && !["Windows", "Users", "etc", "usr"].iter().any(|system| root.join(system).exists())
+/// `archive` as something to unpack and then look at again.
+fn packed(archive: &Archive, label: &str, name: String, host: Host) -> Result<Selection, String> {
+    if !archive.missing.is_empty() {
+        return Err(format!("Part of {} is missing: {}. Download it to the same folder first.", archive.name(), archive.missing.join(", ")));
+    }
+    Ok(Selection {
+        path: archive.first.to_str().ok_or("That path uses an unsupported name.")?.into(),
+        label: label.into(),
+        name,
+        executable: String::new(),
+        choices: Vec::new(),
+        parts: Vec::new(),
+        directory: false,
+        kind: host.kinds()[0],
+        kinds: host.kinds(),
+        whole_folder: None,
+        warning: None,
+        archive: Some(Packed { name: archive.name(), parts: archive.files().count(), size: archive.size() }),
+    })
 }
 
 /// Refuses a picked file that certainly cannot start, and says what to do with it instead.
-fn check_startable(name: &str, host: Host) -> Result<(), String> {
+fn check_startable(file: &Path, name: &str, host: Host) -> Result<(), String> {
     let windows = host == Host::Windows;
-    Err(match not_a_program(name) {
-        Some(NotAProgram::Archive) if windows => "This is an archive. Extract it first (right-click it, then Extract All; a .rar or .7z file needs 7-Zip), then choose the extracted folder here.",
-        Some(NotAProgram::Archive) => "This is an archive. Extract it first, then choose the extracted folder here.",
-        Some(NotAProgram::Disc) if windows => "This is a disc image. Double-click it in File Explorer to open it as a drive, then choose the setup.exe on that drive here.",
-        Some(NotAProgram::Disc) => "This is a disc image. Extract it first, then choose the extracted folder here.",
-        Some(NotAProgram::Unfinished) => "This download is not finished. Wait until it is complete, or download it again.",
-        Some(NotAProgram::Torrent) => "This is only the torrent file. Download the app with it first, then choose what was downloaded.",
-        Some(NotAProgram::Package) if windows => "zts cannot open this kind of package. Look for a version of the app that comes as an .exe file.",
-        Some(NotAProgram::Package) => "zts cannot open this kind of package. Look for a version of the app that comes as an AppImage or an archive, or for its Windows .exe file.",
-        Some(NotAProgram::Shortcut) if windows => "This is only a shortcut to an app. Right-click it, choose Open file location, and choose the app's .exe file from there, or its whole folder.",
-        Some(NotAProgram::Shortcut) => "This is only a shortcut to an app. Choose the app's own file here, or its whole folder.",
-        None if windows && windows_file(name).is_none() => "This file is not a program. Choose the app's .exe file, or its whole folder.",
-        None => return Ok(()),
+    match not_a_program(name) {
+        Some(what) => Err(what.instead(windows).into()),
+        None if windows_file(name).is_none() && (windows || is_data(file)) => {
+            let home = std::env::var_os(if windows { "USERPROFILE" } else { "HOME" }).map(PathBuf::from);
+            Err(format!("This file is not a program. {}", instead_of(file, home.as_deref(), windows)))
+        }
+        None => Ok(()),
     }
-    .into())
-}
-
-/// Why the app folder `root`, which can start `choices`, will probably not work as it is.
-fn folder_warning(root: &Path, choices: &[Choice]) -> Option<String> {
-    let names = |folder: &Path| -> Vec<String> {
-        fs::read_dir(folder).into_iter().flatten().flatten().take(WHOLE_FOLDER_MAX_ENTRIES).filter(|e| e.file_type().is_ok_and(|kind| kind.is_file())).filter_map(|e| e.file_name().into_string().ok()).collect()
-    };
-    let top = names(root);
-    let first = |what: NotAProgram| top.iter().filter(|name| not_a_program(name) == Some(what)).min();
-    if let Some(file) = first(NotAProgram::Unfinished) {
-        return Some(format!("The download of {file} is not finished. Wait until it is complete, or the app will not work."));
-    }
-    let Some(start) = choices.first() else {
-        return Some(match first(NotAProgram::Archive).or_else(|| first(NotAProgram::Disc)) {
-            Some(archive) => format!("There is no program in this folder, only {archive}. Extract that first, then choose the extracted folder."),
-            None => "zts found no program in this folder. Choose the folder that holds the app's own files.".into(),
-        });
-    };
-    let (folder, exe) = start.path.rsplit_once('/').unwrap_or(("", &start.path));
-    let parts: Vec<String> = names(&root.join(folder)).into_iter().filter(|name| is_installer_part(exe, name)).collect();
-    missing_warning(&parts)
-}
-
-/// Says which of an installer's numbered data files are not there.
-fn missing_warning(parts: &[String]) -> Option<String> {
-    let missing = missing_parts(parts);
-    let (first, more) = (missing.first()?, missing.len() - 1);
-    let others = if more > 0 { format!(" and {more} more") } else { String::new() };
-    Some(format!("Part of this installer is missing: {first}{others}. Download it to the same folder first, or the installation will fail."))
 }
 
 /// `name`, or with a number after it when `taken` has it already.
@@ -280,18 +211,6 @@ pub fn free_name(name: &str, taken: &[String]) -> String {
         .expect("some number is free")
 }
 
-/// What a file called `name` is; `aside`: it lies in a folder of runtimes and the like.
-fn role_of(name: &str, aside: bool) -> Role {
-    let kind = windows_file(name);
-    if aside || kind == Some(WindowsFile::Script) || (kind == Some(WindowsFile::Program) && !is_program_name(name)) {
-        Role::Tool
-    } else if is_installer_name(name) {
-        Role::Installer
-    } else {
-        Role::Program
-    }
-}
-
 /// The app name for the picked file `file`: its own, or for a file that only says "setup" the name of its folder.
 fn name_of(file: &str, folder: Option<&Path>) -> String {
     let stem = Path::new(file).file_stem().and_then(|v| v.to_str()).unwrap_or(file);
@@ -301,22 +220,6 @@ fn name_of(file: &str, folder: Option<&Path>) -> String {
     let installed = installed_name(file);
     let folder = folder.and_then(Path::file_name).and_then(|v| v.to_str()).filter(|name| !is_common_folder(name));
     suggest_name(if !installed.is_empty() { &installed } else { folder.unwrap_or(stem) })
-}
-
-/// The names of the archives next to the installer `exe` (the file at `path`) that it unpacks.
-fn installer_parts(path: &Path, exe: &str) -> Vec<String> {
-    let entries = path.parent().filter(|_| is_installer_name(exe)).and_then(|folder| fs::read_dir(folder).ok());
-    let mut parts: Vec<String> = entries
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()))
-        .filter_map(|entry| entry.file_name().into_string().ok())
-        .filter(|name| is_installer_part(exe, name) && validate_relative_path(name).is_ok())
-        .take(WHOLE_FOLDER_MAX_ENTRIES)
-        .collect();
-    parts.sort();
-    parts
 }
 
 pub fn validate(path: &Path, name: &str, executable: &str) -> Result<(), String> {
@@ -351,109 +254,10 @@ pub fn name_from(typed: &str, path: &Path) -> String {
     }
 }
 
-fn suggest_name(label: &str) -> String {
-    let mut name = String::new();
-    for c in label.to_ascii_lowercase().chars() {
-        if c.is_ascii_alphanumeric() {
-            name.push(c);
-        } else if !name.is_empty() && !name.ends_with('-') {
-            name.push('-');
-        }
-        if name.len() == 64 {
-            break;
-        }
-    }
-    name.truncate(name.trim_end_matches('-').len());
-    if name.is_empty() { "app".into() } else { name }
-}
-
-/// How much of a folder is searched for what it can start, and how many folders down.
-const SEARCH_MAX_ENTRIES: usize = 30_000;
-const SEARCH_MAX_DEPTH: usize = 8;
-
-/// What the app folder `root` (the app will be called `name`) can start, the likeliest first: the program named like
-/// the folder; an installer that has its archives next to it; other programs, nearest to the top first, before an
-/// installer beside them (an installed game often brings a setup.exe for its settings); what comes with a game by its
-/// name (an editor, a server); then tools.
-fn candidates(root: &Path, name: &str) -> Vec<Choice> {
-    // The search is bounded, and nearest to the top first, so a folder of a thousand sounds hides nothing beside it.
-    // The user can enter another path.
-    let mut folders = VecDeque::from([(PathBuf::from(root), 0, false)]);
-    let mut hits = Vec::new();
-    let mut remaining = SEARCH_MAX_ENTRIES;
-    while let Some((folder, depth, aside)) = folders.pop_front() {
-        let Ok(entries) = fs::read_dir(folder) else { continue };
-        let (mut names, mut found) = (Vec::new(), Vec::new());
-        for entry in entries.take(remaining) {
-            remaining -= 1;
-            let Ok(entry) = entry else { continue };
-            let Ok(kind) = entry.file_type() else { continue };
-            let Ok(file) = entry.file_name().into_string() else { continue };
-            let path = entry.path();
-            if kind.is_dir() && depth < SEARCH_MAX_DEPTH {
-                folders.push_back((path, depth + 1, aside || is_skipped_folder(&file)));
-            } else if kind.is_file() {
-                if executable_candidate(&entry, &path) {
-                    found.push((file.clone(), path));
-                }
-                names.push(file);
-            }
-        }
-        let installers: Vec<&String> = names.iter().filter(|name| is_installer_name(name)).collect();
-        for (file, path) in found {
-            // (On a drive that knows no such right every file may be run.)
-            if installers.iter().any(|exe| is_installer_part(exe, &file)) {
-                continue;
-            }
-            let relative = path.strip_prefix(root).ok().and_then(Path::to_str).map(|relative| relative.replace(std::path::MAIN_SEPARATOR, "/"));
-            let Some(relative) = relative.filter(|path| validate_relative_path(path).is_ok()) else { continue };
-            let role = role_of(&file, aside);
-            let matches = path.file_stem().and_then(|stem| stem.to_str()).is_some_and(|stem| suggest_name(stem) == name);
-            let class = match role {
-                Role::Tool => 4,
-                _ if matches => 0,
-                Role::Installer if names.iter().any(|part| is_installer_part(&file, part)) => 1,
-                Role::Program if is_helper_name(&file) => 3,
-                _ => 2,
-            };
-            hits.push(((class, depth, role == Role::Installer, relative.to_lowercase()), Choice { path: relative, role }));
-        }
-        if remaining == 0 {
-            break;
-        }
-    }
-    hits.sort_by(|a, b| a.0.cmp(&b.0));
-    hits.into_iter().take(30).map(|(_, choice)| choice).collect()
-}
-
-fn executable_candidate(entry: &fs::DirEntry, path: &Path) -> bool {
-    if path.file_name().and_then(|name| name.to_str()).is_some_and(|name| windows_file(name).is_some()) {
-        return true;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        // (A program can lose its right to run on the way here, in an archive made on Windows for one: zts gives it back to
-        // its own copy.)
-        entry.metadata().is_ok_and(|metadata| metadata.permissions().mode() & 0o111 != 0) || zts_core::programs::starts_on_linux(path)
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = entry;
-        false
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn suggestions_are_valid_cli_names() {
-        assert_eq!(suggest_name(" My App (2026) "), "my-app-2026");
-        assert_eq!(suggest_name("مرحبا"), "app");
-        assert!(validate_name(&suggest_name(&"a".repeat(80))).is_ok());
-    }
+    use zts_core::pick::Role;
 
     /// People write "GTA San Andreas", or a name in their own script; both are answered with an app, not with a rule.
     #[test]
@@ -669,16 +473,60 @@ mod tests {
     #[test]
     fn a_file_that_is_no_program_says_what_to_do_with_it() {
         let root = scratch("not-a-program");
-        files(&root, &["Game.zip", "Game.iso", "setup.exe.crdownload", "Game.torrent", "game.deb", "readme.pdf", "Game.lnk", "Game.url", "game.desktop"]);
-        for (name, says) in [("Game.zip", "Extract"), ("Game.iso", "disc image"), ("setup.exe.crdownload", "not finished"), ("Game.torrent", "torrent"), ("game.deb", "package"), ("Game.lnk", "shortcut"), ("Game.url", "shortcut"), ("game.desktop", "shortcut")] {
+        files(&root, &["Game.nrg", "setup.exe.crdownload", "Game.torrent", "game.deb", "readme.pdf", "Game.lnk", "Game.url", "game.desktop"]);
+        for (name, says) in [("Game.nrg", "disc image"), ("setup.exe.crdownload", "not finished"), ("Game.torrent", "torrent"), ("game.deb", "package"), ("Game.lnk", "shortcut"), ("Game.url", "shortcut"), ("game.desktop", "shortcut")] {
             for host in [Host::Windows, Host::Other] {
                 let e = inspect_on(&root.join(name), host, false, None).unwrap_err();
                 assert!(e.contains(says), "{name}: {e}");
             }
         }
-        // On Windows only an .exe can start; on Linux anything might.
         assert!(inspect_on(&root.join("readme.pdf"), Host::Windows, false, None).unwrap_err().contains(".exe"));
-        assert!(inspect_on(&root.join("readme.pdf"), Host::Other, false, None).is_ok());
+        // The biggest file of a repack is easily taken for the game.
+        files(&root.join("Repack"), &["setup.exe", "setup-1.bin"]);
+        fs::write(root.join("Repack/setup-1.bin"), b"\x01\0\x02").unwrap();
+        fs::write(root.join("Repack/play"), "#!/bin/sh\n").unwrap();
+        for host in [Host::Windows, Host::Other] {
+            let e = inspect_on(&root.join("Repack/setup-1.bin"), host, false, None).unwrap_err();
+            assert!(e.contains("not a program. Choose setup.exe"), "{e}");
+        }
+        assert!(inspect_on(&root.join("Repack/play"), Host::Other, false, None).is_ok());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Most downloads are archives. One is taken apart by zts and not by the user, whichever of its parts was picked, and
+    /// also when the folder of the download was picked.
+    #[test]
+    fn an_archive_is_offered_to_be_unpacked() {
+        let root = scratch("archive");
+        files(&root.join("Downloads"), &["Space Valley v1.2.zip", "Moon.part1.rar", "Moon.part2.rar", "Sun.part1.rar", "Sun.part3.rar", "photo.jpg"]);
+        for host in [Host::Windows, Host::Other] {
+            let zip = inspect_on(&root.join("Downloads/Space Valley v1.2.zip"), host, false, None).unwrap();
+            let packed = zip.archive.unwrap();
+            assert_eq!((packed.name.as_str(), packed.parts, zip.name.as_str()), ("Space Valley v1.2.zip", 1, "space-valley-v1-2"));
+            assert!(zip.choices.is_empty() && zip.warning.is_none());
+        }
+        let second = inspect_on(&root.join("Downloads/Moon.part2.rar"), Host::Windows, false, None).unwrap();
+        assert_eq!((second.path.as_str(), second.archive.unwrap().parts), (root.join("Downloads").join("Moon.part1.rar").to_str().unwrap(), 2));
+        let e = inspect_on(&root.join("Downloads/Sun.part1.rar"), Host::Windows, false, None).unwrap_err();
+        assert!(e.contains("Sun.part2.rar") && e.contains("missing"), "{e}");
+
+        // Also when the first part is a program, and for the discs of an old game.
+        let others = root.join("More");
+        files(&others, &["Sea.part1.exe", "Sea.part2.rar", "Old Game (CD1).iso", "Old Game (CD2).iso"]);
+        let sea = inspect_on(&others.join("Sea.part1.exe"), Host::Windows, false, None).unwrap();
+        assert_eq!((sea.archive.unwrap().parts, sea.name.as_str()), (2, "sea"));
+        let old = inspect_on(&others.join("Old Game (CD2).iso"), Host::Windows, false, None).unwrap();
+        assert_eq!((old.archive.unwrap().parts, old.name.as_str(), old.label.as_str()), (2, "old-game", "Old Game (CD2).iso"));
+
+        let folder = root.join("Moon Base");
+        files(&folder, &["mb.iso", "read me.txt"]);
+        let picked = inspect_on(&folder, Host::Windows, false, None).unwrap();
+        assert_eq!((picked.path.as_str(), picked.name.as_str()), (folder.join("mb.iso").to_str().unwrap(), "moon-base"));
+        assert!(picked.label.contains("Moon Base") && picked.label.contains("mb.iso"), "{}", picked.label);
+        files(&folder, &["mb2.zip.crdownload"]);
+        assert!(inspect_on(&folder, Host::Windows, false, None).unwrap().warning.unwrap().contains("not finished"));
+        files(&folder, &["game.exe"]);
+        assert!(inspect_on(&folder, Host::Windows, false, None).unwrap().archive.is_none(), "there is something to start without it");
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -718,8 +566,8 @@ mod tests {
         assert!(e.contains("setup-2.bin"), "{e}");
         let e = warning(&["setup.exe", "setup-1.bin.crdownload"]);
         assert!(e.contains("setup-1.bin.crdownload") && e.contains("not finished"), "{e}");
-        let e = warning(&["Game.part1.rar", "Game.part2.rar", "readme.txt"]);
-        assert!(e.contains("Game.part1.rar") && e.contains("Extract"), "{e}");
+        let e = warning(&["Game.nrg", "readme.txt"]);
+        assert!(e.contains("Game.nrg") && e.contains("Extract"), "{e}");
         assert_eq!(warning(&["Game.exe", "mods.zip"]), "", "a game may bring archives of its own");
         let e = warning(&["readme.txt"]);
         assert!(e.contains("no program"), "{e}");

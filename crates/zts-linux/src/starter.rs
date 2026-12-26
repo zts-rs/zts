@@ -31,7 +31,7 @@ pub struct Pc<'a> {
 }
 
 impl Pc<'_> {
-    fn command(&self, name: &str) -> Option<String> {
+    pub(crate) fn command(&self, name: &str) -> Option<String> {
         ["/usr/bin", "/usr/sbin"].iter().map(|dir| format!("{dir}/{name}")).find(|path| (self.has)(path))
     }
 }
@@ -42,11 +42,15 @@ const VISIBLE: [&str; 7] = ["/usr", "/bin", "/sbin", "/lib", "/lib64", "/lib32",
 /// How to start `file` on this computer.
 pub fn start_here(file: &Path) -> Result<Start, String> {
     let name = file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    on_this_computer(|pc| start(file, &name, pc))
+}
+
+pub(crate) fn on_this_computer<T>(judge: impl FnOnce(&Pc<'_>) -> T) -> T {
     let has = |path: &str| std::fs::canonicalize(path).is_ok_and(|p| p.is_file() && VISIBLE.iter().any(|v| p.starts_with(v)));
     let emulates = std::fs::read_dir("/proc/sys/fs/binfmt_misc").is_ok_and(|d| {
         d.flatten().any(|e| ["qemu-", "box", "FEX"].iter().any(|s| e.file_name().to_string_lossy().starts_with(s)))
     });
-    start(file, &name, &Pc { arch: std::env::consts::ARCH, has: &has, emulates })
+    judge(&Pc { arch: std::env::consts::ARCH, has: &has, emulates })
 }
 
 /// The loader and the C library for 32-bit programs.

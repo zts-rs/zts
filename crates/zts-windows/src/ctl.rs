@@ -28,6 +28,8 @@ pub trait ProcessCtl: Send + Sync {
     fn liveness(&self, pid: u32, created: u64) -> Liveness;
     /// Creation time (FILETIME) of a running process; `NotFound` if there is none.
     fn creation_time(&self, pid: u32) -> io::Result<u64>;
+    /// The file of a running process (`C:\...\game.exe`).
+    fn image_path(&self, pid: u32) -> io::Result<String>;
     /// Suspend every thread of the process (`NtSuspendProcess`), if it is still
     /// the process created at `created`.
     fn suspend(&self, pid: u32, created: u64) -> io::Result<()>;
@@ -212,6 +214,8 @@ pub struct MockState {
     /// How many times `read_applied` was called.
     pub reads: usize,
     pub procs: BTreeMap<u32, MockProc>,
+    /// The files of the processes (none: Windows does not say).
+    pub images: BTreeMap<u32, String>,
     pub next_created: u64,
     pub written: Option<BoxConfig>,
     pub reloads: usize,
@@ -337,6 +341,9 @@ impl ProcessCtl for MockSystem {
     }
     fn creation_time(&self, pid: u32) -> io::Result<u64> {
         self.proc(pid).map(|p| p.created).ok_or_else(nf)
+    }
+    fn image_path(&self, pid: u32) -> io::Result<String> {
+        self.with(|s| s.images.get(&pid).cloned()).ok_or_else(nf)
     }
     fn suspend(&self, pid: u32, created: u64) -> io::Result<()> {
         let mut st = self.state.lock().unwrap();

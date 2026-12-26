@@ -26,6 +26,7 @@ pub mod programs;
 pub mod sys;
 #[cfg(test)]
 pub(crate) mod testplat;
+pub mod unpack;
 pub mod winpath;
 pub mod wire;
 

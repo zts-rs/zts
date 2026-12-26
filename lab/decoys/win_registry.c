@@ -1,4 +1,6 @@
-/* Harmless HKCU round trip in a throwaway Wine prefix. */
+/* Harmless HKCU round trip in a throwaway Wine prefix. `hold` stays after the write, like a game that is played; `meet`
+ * waits until such a one is there; `names` opens a file by its Japanese name, as programs from before Unicode do and as
+ * new ones do. Without an argument, the name of the file is what it does (hold.exe). */
 #include <stdio.h>
 #include <string.h>
 #include <windows.h>
@@ -8,11 +10,28 @@ static const wchar_t value_name[] = L"RoundTrip";
 static const DWORD marker = 0x5a545351u;
 
 int main(int argc, char **argv) {
-    if (argc != 2) {
-        return 2;
-    }
+    const char *file = strrchr(argv[0], '\\');
+    const char *mode = argc == 2 ? argv[1] : !strcmp(file ? file + 1 : argv[0], "hold.exe") ? "hold" : "";
     HKEY key;
-    if (!strcmp(argv[1], "write")) {
+    int hold = !strcmp(mode, "hold");
+    if (!strcmp(mode, "meet")) {
+        for (int looks = 0; looks < 200; looks++) {
+            HANDLE held = OpenMutexW(SYNCHRONIZE, FALSE, L"ZtsQaHeld");
+            if (held) {
+                CloseHandle(held);
+                return 0;
+            }
+            Sleep(100);
+        }
+        return 8;
+    }
+    if (!strcmp(mode, "names")) {
+        FILE *old = fopen("\x83\x66\x81\x5B\x83\x5E.dat", "rb");
+        FILE *new = _wfopen(L"\u30c7\u30fc\u30bf.dat", L"rb");
+        fprintf(stderr, "code page %u, language %lx\n", GetACP(), (unsigned long)GetUserDefaultLCID());
+        return !new ? 10 : !old ? 9 : 0;
+    }
+    if (hold || !strcmp(mode, "write")) {
         LONG status = RegCreateKeyExW(HKEY_CURRENT_USER, key_path, 0, NULL,
                                      REG_OPTION_NON_VOLATILE, KEY_SET_VALUE, NULL, &key, NULL);
         if (status != ERROR_SUCCESS) {
@@ -26,9 +45,16 @@ int main(int argc, char **argv) {
             fprintf(stderr, "RegSetValueExW: %ld\n", status);
             return 4;
         }
+        if (hold) {
+            FILE *held = _wfopen(L"C:\\users\\zts\\held.txt", L"w");
+            if (!held || fclose(held) || !CreateMutexW(NULL, FALSE, L"ZtsQaHeld")) {
+                return 7;
+            }
+            Sleep(60000);
+        }
         return 0;
     }
-    if (strcmp(argv[1], "read")) {
+    if (strcmp(mode, "read")) {
         return 2;
     }
     LONG status = RegOpenKeyExW(HKEY_CURRENT_USER, key_path, 0, KEY_QUERY_VALUE, &key);

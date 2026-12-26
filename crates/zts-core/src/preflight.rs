@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{Result, ZtsError};
 use crate::hash::{sha256_file, sha256_file_telling};
+use crate::old;
 use crate::policy::Severity;
 use crate::profile::{AppKind, Profile};
 use crate::programs::{windows_file, WindowsFile};
@@ -281,7 +282,7 @@ pub struct Finding {
 }
 
 impl Finding {
-    fn new(severity: Severity, code: &str, message: impl Into<String>) -> Self {
+    pub(crate) fn new(severity: Severity, code: &str, message: impl Into<String>) -> Self {
         Finding { severity, code: code.into(), message: message.into() }
     }
 }
@@ -364,9 +365,20 @@ pub(crate) fn read_pe_image(path: &Path, len: u64) -> std::io::Result<Option<Vec
     Ok(Some(bytes))
 }
 
+/// The check of the program at `path`, which has `len` bytes: a Windows one, or one from before Windows 95.
+fn inspect_pe_file(path: &Path, len: u64) -> std::io::Result<PeReport> {
+    let mut report = inspect_image(path, len)?;
+    if report.findings.iter().any(|f| f.code == "pe.invalid") {
+        if let Some(old) = old::of_file(path) {
+            report.findings = vec![old.finding(cfg!(windows))];
+        }
+    }
+    Ok(report)
+}
+
 /// [`inspect_pe`] of a file, without reading what lies behind the image. A file whose image alone cannot be read in full (an
 /// old linker may put its debug data behind the image) is judged as a whole when it is small enough.
-fn inspect_pe_file(path: &Path, len: u64) -> std::io::Result<PeReport> {
+fn inspect_image(path: &Path, len: u64) -> std::io::Result<PeReport> {
     if let Some(image) = read_pe_image(path, len)? {
         let report = inspect_pe(&image);
         if image.len() as u64 == len || !report.findings.iter().any(|f| f.code == "pe.invalid" || f.code == "pe.unusual") {
@@ -902,6 +914,25 @@ mod tests {
         }
         fs::write(&exe, b"MZ garbage").unwrap();
         assert!(inspect_pe_file(&exe, 10).unwrap().findings.iter().any(|f| f.code == "pe.invalid"));
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// A game for DOS or for Windows 3 is no damaged download. Whether it can start depends on the computer.
+    #[test]
+    fn a_program_from_before_windows_95_is_told_as_what_it_is() {
+        let d = tmpdir("old");
+        fs::create_dir_all(&d).unwrap();
+        let mut dos = vec![0u8; 0x600];
+        for (at, bytes) in [(0, &b"MZ"[..]), (4, &[3]), (8, &[4])] {
+            dos[at..at + bytes.len()].copy_from_slice(bytes);
+        }
+        for (name, bytes, code) in [("GAME.EXE", &dos[..], "pe.dos"), ("game.com", &[0xb4, 0x4c, 0xcd, 0x21], "pe.dos"), ("GAME.EXE", &dos[..0x500], "pe.invalid")] {
+            fs::write(d.join(name), bytes).unwrap();
+            let report = inspect_pe_file(&d.join(name), bytes.len() as u64).unwrap();
+            assert_eq!(report.findings.iter().map(|f| f.code.as_str()).collect::<Vec<_>>(), [code], "{name}");
+            let refused = report.findings[0].severity == Severity::Critical;
+            assert_eq!(refused, code == "pe.invalid" || cfg!(windows), "{name}");
+        }
         fs::remove_dir_all(&d).unwrap();
     }
 

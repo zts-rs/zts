@@ -162,10 +162,21 @@ pub struct Tally {
     pub critical: usize,
     pub blocked: usize,
     pub other: usize,
+    /// How often the title tried to reach the internet, and how many entries it wrote that start it by itself later
+    /// (both also count in the fields above).
+    #[serde(default)]
+    pub internet: usize,
+    #[serde(default)]
+    pub autostart: usize,
 }
 
 impl Tally {
     pub fn record(&mut self, d: &Decision) {
+        match d.rule.as_str() {
+            "connect.external" => self.internet += 1,
+            "persistence" => self.autostart += 1,
+            _ => {}
+        }
         if d.is_critical() {
             self.critical += 1;
         } else if d.action == Action::Log && !matches!(d.rule.as_str(), "exit" | "exec.allowlisted" | "socket.unix" | "socket.netlink" | "connect.local") {
@@ -458,6 +469,25 @@ mod tests {
         assert_eq!(canary.action, Action::Kill);
         let persist = e.decide(&BehaviorEvent::PersistenceWrite { path: "x".into(), location: "autostart".into() });
         assert_eq!(persist.action, Action::Freeze);
+    }
+
+    /// What someone who runs a program from the internet wants to know afterwards: whether it went for the network, and
+    /// whether it wanted to come back by itself. Wine's own sockets are no such attempt.
+    #[test]
+    fn a_run_counts_what_the_program_tried() {
+        let e = engine();
+        let mut t = Tally::default();
+        for ev in [
+            BehaviorEvent::Connect { pid: 1, family: AddressFamily::Inet, addr: Some("1.1.1.1:443".into()), loopback: false },
+            BehaviorEvent::Connect { pid: 1, family: AddressFamily::Inet6, addr: None, loopback: false },
+            BehaviorEvent::Connect { pid: 1, family: AddressFamily::Inet, addr: Some("127.0.0.1:80".into()), loopback: true },
+            BehaviorEvent::Socket { pid: 1, family: AddressFamily::Inet, sock_type: SOCK_STREAM },
+            BehaviorEvent::PersistenceWrite { path: "x".into(), location: "autostart".into() },
+            BehaviorEvent::Exec { pid: 1, path: "/usr/bin/true".into() },
+        ] {
+            t.record(&e.decide(&ev));
+        }
+        assert_eq!((t.internet, t.autostart), (2, 1));
     }
 
     #[test]
@@ -756,17 +786,17 @@ mod tests {
         t.record(&s.decide(&BehaviorEvent::SandboxExited { code: Some(0), signal: None, policy_stop: false }));
         t.record(&s.decide(&BehaviorEvent::Socket { pid: 1, family: AddressFamily::Unix, sock_type: SOCK_STREAM }));
         // A socket the profile lets be created is no blocked attempt (only the connects were: the netns is offline).
-        assert_eq!(t, Tally { critical: 0, blocked: 3, other: 2 });
+        assert_eq!(t, Tally { critical: 0, blocked: 3, other: 2, internet: 3, autostart: 0 });
         // The same socket under a profile that refuses it IS a blocked attempt, silent or not.
         let refusing = silent(PolicySection { on_inet_socket: Action::Freeze, ..PolicySection::default() });
         t.record(&refusing.decide(&BehaviorEvent::Socket { pid: 1, family: AddressFamily::Inet, sock_type: SOCK_STREAM }));
-        assert_eq!(t, Tally { critical: 0, blocked: 4, other: 2 });
+        assert_eq!(t, Tally { critical: 0, blocked: 4, other: 2, internet: 3, autostart: 0 });
         t.record(&s.decide(&BehaviorEvent::CanaryAccess { path: "x".into(), canary: "c".into(), access: "open".into() }));
         assert_eq!(t.critical, 1);
         // A Windows trace denial is a prevented attempt whatever its rule.
         let mut w = Tally::default();
         w.record(&s.decide(&connect).prevented());
-        assert_eq!(w, Tally { critical: 0, blocked: 1, other: 0 });
+        assert_eq!(w, Tally { critical: 0, blocked: 1, other: 0, internet: 1, autostart: 0 });
     }
 
     #[test]
@@ -865,7 +895,7 @@ mod tests {
         let mut said = 0;
         let r: Result<(), ()> = announce(&mut tally, true, &connect, false, || unreachable!("no line is built for a quiet event"), &mut |_| said += 1, || Ok(()));
         assert_eq!(r, Ok(()));
-        assert_eq!((said, tally), (0, Tally { critical: 0, blocked: 1, other: 0 }));
+        assert_eq!((said, tally), (0, Tally { critical: 0, blocked: 1, other: 0, internet: 1, autostart: 0 }));
     }
 
     /// After the kill the dying title's last events still arrive (more reads of the same decoy, the exit). A quiet run
@@ -890,12 +920,12 @@ mod tests {
 
     #[test]
     fn the_summary_line_says_clean_only_without_a_critical_alert() {
-        assert_eq!(Tally { critical: 0, blocked: 3, other: 0 }.summary(), "zts: session clean (0 critical alerts, 3 blocked attempt(s) logged)");
+        assert_eq!(Tally { critical: 0, blocked: 3, other: 0, ..Tally::default() }.summary(), "zts: session clean (0 critical alerts, 3 blocked attempt(s) logged)");
         assert_eq!(
-            Tally { critical: 0, blocked: 0, other: 2 }.summary(),
+            Tally { critical: 0, blocked: 0, other: 2, ..Tally::default() }.summary(),
             "zts: session clean (0 critical alerts, 0 blocked attempt(s) logged, 2 other event(s) logged)"
         );
-        let bad = Tally { critical: 1, blocked: 5, other: 0 }.summary();
+        let bad = Tally { critical: 1, blocked: 5, other: 0, ..Tally::default() }.summary();
         assert!(!bad.contains("clean") && bad.contains("1 critical"), "{bad}");
     }
 

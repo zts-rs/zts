@@ -65,6 +65,8 @@ pub struct Store {
 /// What a long add is doing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Step {
+    /// Taking an archive apart; the sizes are percent.
+    Unpacking,
     Copying,
     /// Reading every byte of the copy, for the hashes a launch compares.
     Checking,
@@ -118,6 +120,8 @@ pub struct InstanceRecord {
 /// Directory names allowed at the top of a Windows store root.
 pub const WIN_PRIVATE: &str = "private";
 pub const WIN_APPS: &str = "apps";
+/// Where archives are taken apart; it is there only while something is in it.
+pub const WIN_UNPACKED: &str = "unpacked";
 /// Entries allowed in `apps\<tid>\`.
 pub const WIN_TITLE_ENTRIES: [&str; 2] = ["app", "home"];
 /// Entries allowed in `apps\<tid>\app\`.
@@ -138,6 +142,29 @@ pub fn is_title_id(s: &str) -> bool {
 #[derive(Debug)]
 pub struct StoreLock {
     _file: Option<File>,
+}
+
+/// A program among the added files of a title ([`Store::added_program`]).
+#[derive(Debug, Clone)]
+pub struct AddedProgram {
+    path: String,
+    sha256: String,
+}
+
+impl AddedProgram {
+    /// Makes it what `profile` starts. The arguments of the profile were given for the program before it.
+    pub fn put_into(self, profile: &mut Profile) {
+        profile.app.program = None;
+        if profile.app.executable != self.path {
+            (profile.app.executable, profile.app.sha256) = (self.path, self.sha256);
+            profile.app.args.clear();
+        }
+        profile.app.once_is_enough();
+    }
+
+    pub fn path(&self) -> &str {
+        &self.path
+    }
 }
 
 impl Store {
@@ -212,7 +239,7 @@ impl Store {
         }
     }
 
-    fn pc(&self) -> Option<&dyn PrivateCreate> {
+    pub(crate) fn pc(&self) -> Option<&dyn PrivateCreate> {
         self.creator.as_deref()
     }
 
@@ -279,6 +306,28 @@ impl Store {
         match &self.layout {
             Layout::Split { data, .. } => data.join("apps"),
             Layout::Windows { root } => root.join(WIN_APPS),
+        }
+    }
+
+    /// The user's DXVK and VKD3D-Proton (see [`crate::dxvk`]).
+    pub fn dxvk_dir(&self) -> PathBuf {
+        match &self.layout {
+            Layout::Split { data, .. } => data.join("dxvk"),
+            Layout::Windows { root } => root.join("dxvk"),
+        }
+    }
+
+    /// Where archives are taken apart before they are added.
+    pub fn unpacked_dir(&self) -> PathBuf {
+        match &self.layout {
+            Layout::Split { data, .. } => data.join("unpacked"),
+            Layout::Windows { root } => root.join(WIN_UNPACKED),
+        }
+    }
+
+    pub fn tell(&self, step: Step, done: u64, total: u64) {
+        if let Some(listener) = &self.progress {
+            (listener.0)(step, done, total);
         }
     }
 
@@ -580,6 +629,14 @@ impl Store {
         }
     }
 
+    /// Whether a title can be added now, asked before the long work that an archive is.
+    pub fn may_add(&self) -> Result<()> {
+        match self.layout {
+            Layout::Split { .. } => Ok(()),
+            _ => self.lock_exclusive().map(drop),
+        }
+    }
+
     /// Exclusive lock for a change of ONE title's presence in the store: `add`, `add-mod`, `remove`. On the
     /// Windows layout it is the store-wide exclusive lock (also refused while anything runs). On the Linux layout
     /// it is a lock on the title's name, so two changes of one name never overlap (a remove that has passed its
@@ -587,7 +644,7 @@ impl Store {
     /// running apps stay free. The lock file lives under the DATA folder, with what it protects: a runtime folder
     /// depends on the shell (`XDG_RUNTIME_DIR` set, unset or different), and two shells that see one data folder
     /// through two runtime folders would otherwise each hold "the" lock.
-    fn lock_change(&self, name: &str) -> Result<StoreLock> {
+    pub(crate) fn lock_change(&self, name: &str) -> Result<StoreLock> {
         let Layout::Split { .. } = &self.layout else { return self.lock_exclusive() };
         let f = self.open_change_lock(name)?;
         match f.try_lock() {
@@ -612,6 +669,25 @@ impl Store {
             Err(fs::TryLockError::WouldBlock) => Err(ZtsError::Usage(format!("an add or remove of {name:?} is in progress; try again"))),
             Err(fs::TryLockError::Error(e)) => Err(ZtsError::io(format!("locking {name}"), e)),
         }
+    }
+
+    /// Runs `change`, which changes what is in the sandbox of `name`, while no run of it is going or can start.
+    pub fn while_it_does_not_run<T>(&self, name: &str, change: impl FnOnce() -> Result<T>) -> Result<T> {
+        let _use = self.lock_use(name)?;
+        let _title = self.lock_title(name)?;
+        self.no_run_recorded(name)?;
+        change()
+    }
+
+    /// Refuses while a run of `name` is recorded, also one whose zts is gone.
+    pub(crate) fn no_run_recorded(&self, name: &str) -> Result<()> {
+        for id in self.recorded_instance_ids()? {
+            // (A record that cannot be read may be one of this app.)
+            if self.read_instance(&id).map_or(true, |r| r.is_some_and(|r| r.app == name)) {
+                return Err(ZtsError::Usage(format!("{name} may still be running; end it first with `zts kill {id}`")));
+            }
+        }
+        Ok(())
     }
 
     /// Linux layout: the file that serializes changes and use of one name, under the data folder.
@@ -743,14 +819,14 @@ impl Store {
         let judge = if cfg!(unix) && kind == AppKind::Linux { validate_relative_path } else { validate_import_path };
         judge(&exe_rel).map_err(|e| ZtsError::Validation(vec![format!("--exe: {e}")]))?;
         if !src_meta.is_dir() && exe_rel.contains('/') {
-            return Err(ZtsError::Validation(vec![format!("--exe: {exe_rel:?}: a single file is added under one file name, without folders")]));
+            return Err(ZtsError::Validation(vec![format!("--exe: {}: a single file is added under one file name, without folders", crate::quoted(exe_rel))]));
         }
         if src_meta.is_dir() && !parts.is_empty() {
             return Err(ZtsError::Usage("--with goes with a single file; a folder is added with everything in it".into()));
         }
         let mut names = vec![exe_rel.to_lowercase()];
         for part in parts {
-            let refused = |why: String| ZtsError::Validation(vec![format!("--with: {part:?}: {why}")]);
+            let refused = |why: String| ZtsError::Validation(vec![format!("--with: {}: {why}", crate::quoted(part))]);
             validate_import_path(part).map_err(refused)?;
             if part.contains('/') || names.contains(&part.to_lowercase()) {
                 return Err(refused("must be the name of another file next to the added one, given once".into()));
@@ -801,6 +877,8 @@ impl Store {
             Layout::Split { .. } => (app_dir.join("files"), app_dir.join("mods"), app_dir.join("home")),
             Layout::Windows { .. } => (app_dir.join("app").join("files"), app_dir.join("app").join("mods"), app_dir.join("home")),
         };
+        let unpacked = self.unpacked_place(source).filter(|_| src_meta.is_dir() && (cfg!(unix) || !has_links(source)));
+        let mut moved = false;
         let result = (|| {
             create_private_dir_with(self.pc(), &meta_dir)?;
             if let Layout::Windows { .. } = &self.layout {
@@ -812,12 +890,19 @@ impl Store {
             for part in parts {
                 need += size_of(&source.with_file_name(part))?;
             }
-            if !crate::disk::copies_share_data(&app_dir) {
+            // What zts has just unpacked itself is moved. (It lies on the same drive; if not, it is copied.)
+            if unpacked.is_some() {
+                create_private_dir_with(self.pc(), files.parent().expect("lies in the app's folder"))?;
+                moved = fs::rename(source, &files).is_ok();
+            }
+            if !moved && !crate::disk::copies_share_data(&app_dir) {
                 room_for(need, crate::disk::free_space(&app_dir))?;
             }
             let copied = self.progress(Step::Copying, need);
             let mut made = HashMap::new();
-            if src_meta.is_dir() {
+            if moved {
+                copied.add(need);
+            } else if src_meta.is_dir() {
                 #[cfg(unix)]
                 let made_now = copy_tree(source, &files, &copied)?;
                 #[cfg(not(unix))]
@@ -834,7 +919,7 @@ impl Store {
             }
             let exe = files.join(&exe_rel);
             if !fs::symlink_metadata(&exe).map(|m| m.is_file()).unwrap_or(false) {
-                return Err(ZtsError::NotFound(format!("executable {exe_rel:?} inside {}", source.display())));
+                return Err(ZtsError::NotFound(format!("executable {} inside {}", crate::quoted(exe_rel), source.display())));
             }
             #[cfg(unix)]
             if kind == AppKind::Linux {
@@ -845,6 +930,9 @@ impl Store {
             if cfg!(unix) {
                 set_read_only(&files, false)?;
             }
+            if let Some(label) = crate::disk::disc_label(source).filter(|_| kind == AppKind::Windows) {
+                crate::disc::note_label(&files, &label).map_err(|e| ZtsError::io("noting what the disc is called", e))?;
+            }
             // One read of every file: the entry point's hash is the one in the manifest, and the first check of the new
             // app knows what was read here.
             if need > WORTH_A_PAUSE {
@@ -853,6 +941,9 @@ impl Store {
             }
             let checked = self.progress(Step::Checking, need);
             let (manifest, seen) = Manifest::generate_telling(&files, &made, &|bytes| checked.add(bytes))?;
+            if kind == AppKind::Windows {
+                starts_an_app(&exe_rel)?;
+            }
             let sha = match manifest.files.get(&exe_rel) {
                 Some(ManifestEntry::File { sha256, .. }) => sha256.clone(),
                 _ => sha256_file(&exe).map_err(|e| ZtsError::io("hashing executable", e))?,
@@ -877,9 +968,17 @@ impl Store {
                 if let Some((from, to)) = finalise {
                     fs::rename(&from, &to).map_err(|e| ZtsError::io("finalising app directory", e))?;
                 }
+                if let Some(place) = unpacked {
+                    let _ = remove_title_tree(&place);
+                    let _ = fs::remove_dir(self.unpacked_dir());
+                }
                 Ok(p)
             }
             Err(e) => {
+                if moved {
+                    // The next try needs them.
+                    let _ = fs::rename(&files, source);
+                }
                 for c in cleanup {
                     let _ = remove_tree(&c);
                 }
@@ -922,7 +1021,8 @@ impl Store {
     /// Remember the program a run starts instead of the added file (`None`: the added file again). The caller has
     /// checked that the program is in the title's box; every launch checks it again.
     pub fn set_program(&self, app: &str, program: Option<&str>) -> Result<Profile> {
-        self.change_profile(app, |p| p.app.program = program.map(str::to_string))
+        program.map_or(Ok(()), starts_an_app)?;
+        self.change_profile(app, |p| p.app.start_program(program.map(str::to_string)))
     }
 
     /// The added files whose place in zts's store is too long for most Windows programs (260 characters and more), relative
@@ -936,6 +1036,48 @@ impl Store {
         let before = self.files_dir(app)?.to_string_lossy().encode_utf16().count() + 1;
         let files = self.load_manifest(app)?.map(|m| m.files).unwrap_or_default();
         Ok(files.into_iter().filter(|(path, entry)| matches!(entry, ManifestEntry::File { .. }) && before + path.encode_utf16().count() > LONGEST).map(|(path, _)| path).collect())
+    }
+
+    /// The folders and archives among the added files that look like something to put over the app's own files (an update, a
+    /// patch, a mod in the same download), relative to the app folder: what lies next to its program or further out. Next to
+    /// a program that is no installer lie the app's own folders, too: of those the ones that hold a file which another place
+    /// has as well.
+    pub fn added_extras(&self, app: &str) -> Result<Vec<String>> {
+        use std::collections::BTreeMap;
+        const MOST: usize = 200;
+        let exe = self.load_profile(app)?.app.executable;
+        let manifest = self.load_manifest(app)?.ok_or_else(|| ZtsError::NotFound(format!("the manifest of {app:?}")))?;
+        let to_program: Vec<&str> = exe.split('/').collect();
+        let program = to_program[to_program.len() - 1];
+        let mut everywhere: HashMap<String, usize> = HashMap::new();
+        let mut found: BTreeMap<String, HashMap<String, usize>> = BTreeMap::new();
+        for (path, _) in manifest.files.iter().filter(|(_, entry)| matches!(entry, ManifestEntry::File { .. })) {
+            let names: Vec<&str> = path.split('/').collect();
+            let name = names[names.len() - 1].to_lowercase();
+            *everywhere.entry(name.clone()).or_default() += 1;
+            let shared = names.iter().zip(&to_program).take_while(|(a, b)| a == b).count();
+            let is_folder = shared + 1 < names.len();
+            if shared < names.len() && (is_folder || (crate::archive::is_archive(names[shared]) && !programs::is_installer_part(program, names[shared]))) {
+                *found.entry(names[..=shared].join("/")).or_default().entry(name).or_default() += 1;
+            }
+        }
+        let installs = programs::is_installer_name(program);
+        let offered = |(path, inside): (String, HashMap<String, usize>)| (installs || crate::archive::is_archive(&path) || inside.iter().any(|(name, n)| everywhere[name] > *n)).then_some(path);
+        Ok(found.into_iter().filter_map(offered).take(MOST).collect())
+    }
+
+    /// The drivers for Windows itself among the added files of this title ([`crate::needs::drivers`]).
+    pub fn added_drivers(&self, app: &str) -> Result<Vec<String>> {
+        if self.load_profile(app)?.app.kind != AppKind::Windows {
+            return Ok(Vec::new());
+        }
+        Ok(crate::needs::drivers(&self.files_dir(app)?, self.added_files(app)?.iter().map(String::as_str)))
+    }
+
+    /// The files that were added with the title, relative to its app folder, with `/`.
+    pub(crate) fn added_files(&self, app: &str) -> Result<Vec<String>> {
+        let manifest = self.load_manifest(app)?.ok_or_else(|| ZtsError::NotFound(format!("the manifest of {app:?}")))?;
+        Ok(manifest.files.into_iter().filter(|(_, entry)| matches!(entry, ManifestEntry::File { .. })).map(|(path, _)| path).collect())
     }
 
     /// What the added files of this title hold that its system can start, relative to the app folder: the likeliest game
@@ -977,23 +1119,34 @@ impl Store {
         Ok(found)
     }
 
-    /// Makes another program of the added files the one that a run starts. Its hash comes from the manifest, so the check
-    /// before each launch holds for it as it did for the first.
-    pub fn set_added_program(&self, app: &str, program: &str) -> Result<Profile> {
-        let program = crate::programs::inside(program, self.load_profile(app)?.app.kind);
-        if !self.added_programs(app)?.contains(&program) {
-            return Err(ZtsError::Usage(format!("{program:?} is not a program in the added files of {app:?} (see `zts programs {app}`)")));
+    /// The added files of a Windows title that hold entries for the registry ([`programs::is_registry_file`]).
+    pub fn added_registry_files(&self, app: &str) -> Result<Vec<String>> {
+        if self.load_profile(app)?.app.kind != AppKind::Windows {
+            return Ok(Vec::new());
         }
-        let Some(ManifestEntry::File { sha256, .. }) = self.load_manifest(app)?.and_then(|m| m.files.get(&program).cloned()) else {
-            return Err(ZtsError::NotFound(format!("{program:?} in the manifest of {app:?}")));
-        };
-        self.change_profile(app, |p| {
-            p.app.program = None;
-            if p.app.executable != program {
-                (p.app.executable, p.app.sha256) = (program, sha256);
-                p.app.args.clear();
-            }
-        })
+        let mut files = self.added_files(app)?;
+        files.retain(|path| programs::is_registry_file(path));
+        Ok(files)
+    }
+
+    /// Makes another program of the added files the one that a run starts.
+    pub fn set_added_program(&self, app: &str, program: &str) -> Result<Profile> {
+        starts_an_app(program)?;
+        let start = self.added_program(app, program)?;
+        self.change_profile(app, |p| start.put_into(p))
+    }
+
+    /// Another program of the added files, for a run to start. Its hash comes from the manifest, so the check before each
+    /// launch holds for it as it did for the first.
+    pub fn added_program(&self, app: &str, program: &str) -> Result<AddedProgram> {
+        let program = crate::programs::inside(program, self.load_profile(app)?.app.kind);
+        if !self.added_programs(app)?.contains(&program) && !self.added_registry_files(app)?.contains(&program) {
+            return Err(ZtsError::Usage(format!("{} is not a program in the added files of {app:?} (see `zts programs {app}`)", crate::quoted(program))));
+        }
+        match self.load_manifest(app)?.and_then(|m| m.files.get(&program).cloned()) {
+            Some(ManifestEntry::File { sha256, .. }) => Ok(AddedProgram { path: program, sha256 }),
+            _ => Err(ZtsError::NotFound(format!("{} in the manifest of {app:?}", crate::quoted(program)))),
+        }
     }
 
     /// Changes the stored profile of a title. A result that is not a valid profile is refused and nothing is written.
@@ -1115,6 +1268,7 @@ impl Store {
     /// alone: it holds the lock that is taken here. What may hold somebody's saves is left alone too. This is
     /// housekeeping: whatever fails is tried again the next time.
     pub fn tidy(&self) {
+        self.tidy_old_unpacked();
         match &self.layout {
             Layout::Split { .. } => self.tidy_staging(),
             Layout::Windows { .. } => {
@@ -1357,7 +1511,7 @@ fn size_of(path: &Path) -> Result<u64> {
 }
 
 /// Refuses an app of `need` bytes for a drive with `free` bytes: what is left must still hold saves and settings.
-fn room_for(need: u64, free: Option<u64>) -> Result<()> {
+pub(crate) fn room_for(need: u64, free: Option<u64>) -> Result<()> {
     const LEFT_OVER: u64 = 200_000_000;
     match free {
         Some(free) if need.saturating_add(LEFT_OVER) > free => {
@@ -1392,7 +1546,7 @@ fn copy_file(src: &Path, dst: &Path, copied: &Progress<'_>) -> Result<()> {
 
 /// Gives the copy `to` the date of the last change of `from`: some games load their files in that order. One to come, or
 /// from before 1970, is left out (a check would read such a file each time), and so is one that the drive refuses.
-fn keep_date(from: &fs::File, to: &fs::File) {
+pub(crate) fn keep_date(from: &fs::File, to: &fs::File) {
     if let Some(date) = from.metadata().and_then(|m| m.modified()).ok().filter(|d| (std::time::UNIX_EPOCH..std::time::SystemTime::now()).contains(d)) {
         let _ = to.set_modified(date);
     }
@@ -1486,6 +1640,11 @@ fn copy_tree(src: &Path, dst: &Path, copied: &Progress<'_>) -> Result<HashMap<Pa
     let mut files = Vec::new();
     copy_folders(src, dst, &mut files, None)?;
     copy_all(&files, copied)
+}
+
+/// Whether there is a link anywhere in `dir` (or something that cannot be read).
+fn has_links(dir: &Path) -> bool {
+    fs::read_dir(dir).map_or(true, |all| all.into_iter().any(|e| e.and_then(|e| Ok((e.file_type()?, e.path()))).map_or(true, |(t, path)| t.is_symlink() || (t.is_dir() && has_links(&path)))))
 }
 
 /// Where `path` leads when it is a link itself (a symbolic link, or a junction of Windows); `None` when it is not one.
@@ -1671,7 +1830,7 @@ fn remove_tree(path: &Path) -> Result<()> {
 
 /// [`remove_tree`] for a Linux title: a sandboxed app can take its owner's rights from a folder it made, and overlayfs does
 /// that to its work folder. They go back first.
-fn remove_title_tree(path: &Path) -> Result<()> {
+pub(crate) fn remove_title_tree(path: &Path) -> Result<()> {
     #[cfg(unix)]
     open_folders(path);
     remove_tree(path)
@@ -1692,6 +1851,14 @@ fn open_folders(dir: &Path) {
 
 /// Reading an app of this size takes longer than letting its files settle.
 const WORTH_A_PAUSE: u64 = 4_000_000_000;
+
+/// Refuses what can be handed to Windows once, but is nothing that Play could start.
+fn starts_an_app(program: &str) -> Result<()> {
+    if programs::is_registry_file(program) {
+        return Err(ZtsError::Usage(format!("{} holds entries for the registry and is no program: import it with `zts run <app> --once <file>`", crate::quoted(program))));
+    }
+    Ok(())
+}
 
 /// The id of a Windows title from its folder under `apps\`.
 fn tid_of(app_dir: &Path) -> &str {
@@ -2704,6 +2871,8 @@ mod tests {
         // Running instances don't block each other.
         let run_b = running(&store, "b-1234abcd", "b");
 
+        let e = store.may_add().unwrap_err().to_string();
+        assert!(e.contains("refused while"), "said before an archive is unpacked for it: {e}");
         let e = store.add_app("c", &src, Some("Game.exe"), AppKind::Windows).unwrap_err().to_string();
         assert!(e.contains("a-1234abcd") && e.contains("b-1234abcd") && e.contains("4242"), "{e}");
         assert!(store.remove_app("b").is_err());
@@ -2716,6 +2885,7 @@ mod tests {
         drop(run_b);
         store.remove_instance("a-1234abcd");
         store.remove_instance("b-1234abcd");
+        store.may_add().unwrap();
         store.add_app("c", &src, Some("Game.exe"), AppKind::Windows).unwrap();
         store.add_mod("a", "m", &root.join("mod.zip")).unwrap();
         store.remove_app("b").unwrap();
@@ -2734,6 +2904,29 @@ mod tests {
         fs::remove_file(&lock_file).unwrap();
         assert!(store.lock_for_look().unwrap().is_some());
         assert!(!lock_file.exists());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Files are put into the folder of an app that does not run and cannot start meanwhile; the other titles may run.
+    #[test]
+    fn an_app_is_changed_only_while_it_does_not_run() {
+        let (root, src, store) = win_store();
+        store.add_app("a", &src, Some("Game.exe"), AppKind::Windows).unwrap();
+        store.add_app("b", &src, Some("Game.exe"), AppKind::Windows).unwrap();
+        let _b = running(&store, "b-1234abcd", "b");
+        let answer = store.while_it_does_not_run("a", || {
+            assert!(store.lock_title("a").is_err(), "a launch of it waits outside");
+            Ok(7)
+        });
+        assert_eq!(answer.unwrap(), 7);
+        let started = store.lock_title("a").unwrap();
+        assert!(store.while_it_does_not_run("a", || Ok(())).unwrap_err().to_string().contains("running"));
+        drop(started);
+        // zts was killed and what it watched may still run.
+        let a = running(&store, "a-1234abcd", "a");
+        drop(a);
+        let e = store.while_it_does_not_run("a", || Ok(())).unwrap_err().to_string();
+        assert!(e.contains("zts kill a-1234abcd"), "{e}");
         fs::remove_dir_all(&root).unwrap();
     }
 
@@ -2883,6 +3076,37 @@ mod tests {
         fs::remove_dir_all(&root).unwrap();
     }
 
+    /// What a game is started with (`-windowed`, `-dx11`) is for that program: another one could take it for something else.
+    #[test]
+    fn launch_options_belong_to_the_program_they_were_given_for() {
+        let (root, src, store) = win_store();
+        store.add_app("demo", &src, Some("Game.exe"), AppKind::Windows).unwrap();
+        let give = |arg: &str| store.change_profile("demo", |p| p.app.set_started_args(vec![arg.into()])).unwrap().app;
+        assert_eq!(give("/for-the-setup").args, ["/for-the-setup"]);
+        store.set_program("demo", Some("C:\\G\\game.exe")).unwrap();
+        assert!(store.load_profile("demo").unwrap().app.started_args().is_empty());
+        assert_eq!(give("-windowed").started_args(), &["-windowed"]);
+        // Chosen again, it keeps them; the added file has its own; another program starts without any.
+        assert_eq!(store.set_program("demo", Some("C:\\G\\game.exe")).unwrap().app.started_args(), &["-windowed"]);
+        assert_eq!(store.set_program("demo", None).unwrap().app.started_args(), &["/for-the-setup"]);
+        assert!(store.set_program("demo", Some("C:\\G\\tool.exe")).unwrap().app.started_args().is_empty());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_driver_among_the_added_files_is_found() {
+        let root = std::env::temp_dir().join(format!("zts-store-{}", random_token()));
+        let src = root.join("src");
+        fs::create_dir_all(src.join("Crack")).unwrap();
+        fs::write(src.join("Game.exe"), "MZ game").unwrap();
+        fs::write(src.join("Crack/hv.sys"), crate::needs::sample::driver(true)).unwrap();
+        fs::write(src.join("pagefile.sys"), "no driver").unwrap();
+        let store = Store::under(&root.join("zts"));
+        store.add_app("demo", &src, Some("Game.exe"), AppKind::Windows).unwrap();
+        assert_eq!(store.added_drivers("demo").unwrap(), ["Crack/hv.sys"]);
+        fs::remove_dir_all(root).unwrap();
+    }
+
     /// The wrong program picked at Add (a settings tool, a server) is changed without adding gigabytes again. What can be
     /// picked comes from the files as they were added, and the picked one is pinned by its hash like the first one was.
     #[test]
@@ -2911,6 +3135,29 @@ mod tests {
         store.change_profile("demo", |p| p.app.args = vec!["--mine".into()]).unwrap();
         store.set_added_program("demo", "bin/Demo.exe").unwrap();
         assert_eq!(store.load_profile("demo").unwrap().app.args, ["--mine"]);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A download often brings an update or a patch next to its setup.exe: the launcher offers those folders by name.
+    #[test]
+    fn what_lies_next_to_the_program_of_a_download_is_offered() {
+        let root = std::env::temp_dir().join(format!("zts-store-{}", random_token()));
+        let store = Store::under(&root.join("zts"));
+        let extras = |name: &str, exe: &str, files: &[&str]| {
+            let src = root.join(name);
+            for file in files {
+                fs::create_dir_all(src.join(file).parent().unwrap()).unwrap();
+                fs::write(src.join(file), "x").unwrap();
+            }
+            store.add_app(name, &src, Some(exe), AppKind::Windows).unwrap();
+            store.added_extras(name).unwrap()
+        };
+        assert_eq!(extras("setup", "setup.exe", &["setup.exe", "setup-1.bin", "readme.txt", "Update 2/update.exe", "Fix/a/b.dll", "mods.zip"]), ["Fix", "Update 2", "mods.zip"]);
+        // The setup can lie deeper than the notes of the download.
+        assert_eq!(extras("scene", "disc/setup.exe", &["notes.nfo", "disc/setup.exe", "disc/Fix/game.exe", "Extras/song.ogg"]), ["Extras", "disc/Fix"]);
+        // An app that needs no installation: its own folders are no answer, one with another copy of its files is.
+        assert_eq!(extras("wrapped", "Game v1/Game/game.exe", &["Game v1/Game/game.exe", "Game v1/Game/data/a.pak", "Game v1/Game/Fix/GAME.exe", "Game v1/Fix 2/game.exe", "Game v1/Notes/x.txt"]), ["Game v1/Fix 2", "Game v1/Game/Fix"]);
+        assert_eq!(extras("alone", "bin/game.exe", &["bin/game.exe"]), [""; 0]);
         fs::remove_dir_all(&root).unwrap();
     }
 

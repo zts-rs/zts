@@ -5,7 +5,7 @@
 
 use std::io;
 
-use zts_core::programs::{is_program_name, is_skipped_folder, MAX_DEPTH, MAX_ENTRIES, MAX_FOUND};
+use zts_core::programs::{is_offered, is_skipped_folder, MAX_DEPTH, MAX_ENTRIES, MAX_FOUND};
 
 use zts_core::profile::AppChanges;
 
@@ -69,7 +69,7 @@ pub fn find(fs: &dyn HostFs, place: &BoxPlace<'_>) -> Vec<String> {
                 if deeper && !place.skips(&path) {
                     queue.push_back((winpath::join(&copy, &e.name), path));
                 }
-            } else if is_program_name(&e.name) && !(place.in_app(&path) && fs.stat(&path).is_ok()) {
+            } else if is_offered(&e.name) && !(place.in_app(&path) && fs.stat(&path).is_ok()) {
                 // (An added program that changed itself is still the added one.)
                 found.push(path);
             }
@@ -134,11 +134,13 @@ mod tests {
             "C:\\Games\\Other\\other.EXE",
             "C:\\zts\\S-1\\apps\\1\\home\\AppData\\Local\\Programs\\Tool\\tool.exe",
             "C:\\Games\\Other\\data.pak",
+            "C:\\Games\\Other\\Play Other.cmd",
         ]);
         assert_eq!(
             find(&fs, &place()),
             [
                 "C:\\Games\\Other\\other.EXE",
+                "C:\\Games\\Other\\Play Other.cmd",
                 "C:\\Program Files (x86)\\Game\\bin\\Game.exe",
                 "C:\\zts\\S-1\\apps\\1\\home\\AppData\\Local\\Programs\\Tool\\tool.exe",
             ]
@@ -156,6 +158,7 @@ mod tests {
             "C:\\ProgramData\\Package Cache\\{1}\\VC_redist.x64.exe",
             "C:\\Games\\G\\unins000.exe",
             "C:\\Games\\G\\Uninstall.exe",
+            "C:\\Games\\G\\remove.bat",
             "C:\\Games\\G\\UnityCrashHandler64.exe",
             "C:\\Games\\G\\_CommonRedist\\DirectX\\any.exe",
             "C:\\Games\\G\\vcredist_x86.exe",

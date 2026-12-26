@@ -25,6 +25,9 @@ use zts_core::profile::DisplaySection;
 use zts_core::tools::{self, ToolRequirement};
 use zts_core::{Result, ZtsError};
 
+use crate::cgroup::{own_cgroup_dir, Cgroup, ENDS_WITHIN};
+use crate::sys::{deaf_to_end_requests, EndRequests};
+
 pub const SUBCOMMAND: &str = "__display-child";
 pub const SERVER_SUBCOMMAND: &str = "__display-server";
 
@@ -87,25 +90,47 @@ impl Screen {
     }
 
     /// The command that opens it and has `zts` start what `spec_path` says in it.
-    pub fn argv(&self, d: &DisplaySection, zts: &Path, spec_path: &Path) -> Vec<String> {
+    pub fn argv(&self, d: &DisplaySection, shown: Shown, zts: &Path, spec_path: &Path) -> Vec<String> {
         let (zts, spec) = (zts.display().to_string(), spec_path.display().to_string());
         match self {
-            Screen::Gamescope(program) => gamescope_argv(program, d, vec![zts, SUBCOMMAND.into(), spec]),
+            Screen::Gamescope(program) => gamescope_argv(program, d, shown, vec![zts, SUBCOMMAND.into(), spec]),
             Screen::XServer(program) => {
-                let shape = if d.fullscreen { "fullscreen" } else { "window" };
+                let shape = if shown.fullscreen(d) { "fullscreen" } else { "window" };
                 vec![zts, SERVER_SUBCOMMAND.into(), spec, program.display().to_string(), d.width.to_string(), d.height.to_string(), shape.into()]
             }
         }
     }
 }
 
-pub fn gamescope_argv(gamescope: &Path, d: &DisplaySection, child: Vec<String>) -> Vec<String> {
+/// What a window is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Shown {
+    App,
+    /// The program that runs beside it. Its display is as large as the app's (all programs of one Wine take that size from
+    /// the one that asks first), but its window is smaller.
+    Second,
+}
+
+impl Shown {
+    fn fullscreen(self, d: &DisplaySection) -> bool {
+        d.fullscreen && self == Shown::App
+    }
+}
+
+/// The widest window for a second program.
+const SECOND_WIDTH: u32 = 960;
+
+pub fn gamescope_argv(gamescope: &Path, d: &DisplaySection, shown: Shown, child: Vec<String>) -> Vec<String> {
+    let (width, height) = match shown {
+        Shown::Second if d.width > SECOND_WIDTH => (SECOND_WIDTH, (u64::from(d.height) * u64::from(SECOND_WIDTH) / u64::from(d.width)).max(1) as u32),
+        _ => (d.width, d.height),
+    };
     let mut v = vec![
         gamescope.display().to_string(),
         "-W".into(),
-        d.width.to_string(),
+        width.to_string(),
         "-H".into(),
-        d.height.to_string(),
+        height.to_string(),
         "-w".into(),
         d.width.to_string(),
         "-h".into(),
@@ -116,7 +141,7 @@ pub fn gamescope_argv(gamescope: &Path, d: &DisplaySection, child: Vec<String>) 
     if let Some(r) = d.refresh {
         v.extend(["-r".into(), r.to_string()]);
     }
-    if d.fullscreen {
+    if shown.fullscreen(d) {
         v.push("-f".into());
     }
     v.push("--".into());
@@ -124,12 +149,22 @@ pub fn gamescope_argv(gamescope: &Path, d: &DisplaySection, child: Vec<String>) 
     v
 }
 
-/// Written by the supervisor, read by `zts __display-child`.
+/// What `zts __display-child` is to do with its display. Written by the supervisor.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DisplayTask {
+    /// Start the app in it.
+    App(DisplayChildSpec),
+    /// Only write into this file which one it is: the app's second program is shown there ([`open_second`]).
+    SayName(PathBuf),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DisplayChildSpec {
     /// bwrap argv up to (not including) the `--` that precedes the command.
     pub bwrap_options: Vec<String>,
     pub command: Vec<String>,
+    /// The display for the app's second program, if it has one of its own.
+    pub beside: Option<String>,
 }
 
 /// `:N` / `:N.S` → (N, /tmp/.X11-unix/XN). Remote or odd displays are refused.
@@ -145,22 +180,27 @@ pub fn x11_socket_for(display: &str) -> Result<(u32, PathBuf)> {
     Ok((n, PathBuf::from(format!("/tmp/.X11-unix/X{n}"))))
 }
 
+/// Set for `zts-init` where Vulkan programs cannot show anything on the app's display (see [`look_at`]).
+pub const NO_VULKAN: &str = "ZTS_NO_VULKAN";
+
+/// Set for `zts-init`: the display of the app's second program.
+pub const DISPLAY_BESIDE: &str = "ZTS_DISPLAY_BESIDE";
+
 /// Final bwrap argv for the display child, given gamescope's DISPLAY.
-pub fn display_child_argv(spec: &DisplayChildSpec, display: &str) -> Result<Vec<String>> {
-    let (n, sock) = x11_socket_for(display)?;
+pub fn display_child_argv(spec: &DisplayChildSpec, display: &str, shows_vulkan: bool) -> Result<Vec<String>> {
     let mut argv = spec.bwrap_options.clone();
-    let s = sock.display().to_string();
-    argv.extend([
-        "--dir".into(),
-        "/tmp/.X11-unix".into(),
-        "--bind".into(),
-        s.clone(),
-        s,
-        "--setenv".into(),
-        "DISPLAY".into(),
-        format!(":{n}"),
-        "--".into(),
-    ]);
+    argv.extend(["--dir", "/tmp/.X11-unix"].map(String::from));
+    // (The window of the second program may be closed already.)
+    for (how, display, variable) in [("--bind", Some(display), "DISPLAY"), ("--bind-try", spec.beside.as_deref(), DISPLAY_BESIDE)] {
+        let Some(display) = display else { continue };
+        let (n, sock) = x11_socket_for(display)?;
+        let s = sock.display().to_string();
+        argv.extend([how.into(), s.clone(), s, "--setenv".into(), variable.into(), format!(":{n}")]);
+    }
+    if !shows_vulkan {
+        argv.extend(["--setenv", NO_VULKAN, "1"].map(String::from));
+    }
+    argv.push("--".into());
     argv.extend(spec.command.iter().cloned());
     Ok(argv)
 }
@@ -173,7 +213,7 @@ pub fn is_xwayland_start(arg0: Option<OsString>, variable: Option<OsString>) -> 
     variable.is_some() && arg0.is_some_and(|name| name == "Xwayland")
 }
 
-/// Becomes the real Xwayland, without the extension [`without_shared_memory`] is about. Returns only if it cannot.
+/// Becomes the real Xwayland, without the extension [`look_at`] is about. Returns only if it cannot.
 pub fn xwayland_main(args: impl IntoIterator<Item = OsString>) -> std::io::Error {
     Command::new("Xwayland").args(xwayland_args(args)).env_remove(XWAYLAND_VARIABLE).exec()
 }
@@ -202,6 +242,51 @@ fn x_server_args(program: &Path, help: &str, width: u32, height: u32, fullscreen
     args.extend(["-noreset", "-nolisten", "tcp", "-extension", SHARED_MEMORY].map(String::from));
     args
 }
+
+/// A display for the app's second program, in a window of its own. It ends with this value.
+#[derive(Debug)]
+pub struct Second {
+    screen: Child,
+    pub display: String,
+}
+
+impl Drop for Second {
+    fn drop(&mut self) {
+        let _ = self.screen.kill();
+        let _ = self.screen.wait();
+    }
+}
+
+/// Opens the first of `screens` that works. gamescope shows one window at a time, so a second program in the display of the
+/// first would hide it, or be hidden by it. `name_file` is where the screen's `zts` writes its display
+/// ([`DisplayTask::SayName`]); `usable` looks at that display.
+pub fn open_second(screens: &[(String, Vec<String>)], name_file: &Path, start: impl Fn(&[String]) -> std::io::Result<Child>, usable: impl Fn(&str) -> Result<()>) -> Option<Second> {
+    for (_, argv) in screens {
+        let _ = std::fs::remove_file(name_file);
+        let Ok(screen) = start(argv) else { continue };
+        let mut second = Second { screen, display: String::new() };
+        let began = Instant::now();
+        while began.elapsed() < SECOND_STARTS && matches!(second.screen.try_wait(), Ok(None)) {
+            if let Some(display) = std::fs::read_to_string(name_file).ok().filter(|name| !name.trim().is_empty()) {
+                second.display = display.trim().to_string();
+                if usable(&second.display).is_ok() {
+                    return Some(second);
+                }
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+    None
+}
+
+/// Whether the X server of `display` may show anything of a sandboxed app (see [`look_at`]).
+pub fn usable(display: &str) -> Result<()> {
+    look_at(&x11_socket_for(display)?.1).map(|_| ())
+}
+
+/// How long the window of the second program may take to open.
+const SECOND_STARTS: Duration = Duration::from_secs(10);
 
 /// How long an X server may take to start.
 const SERVER_STARTS: Duration = Duration::from_secs(20);
@@ -284,16 +369,44 @@ pub fn display_server_main(args: &[String]) -> Result<i32> {
     let [spec, program, width, height, shape] = args else { return Err(ZtsError::Usage("internal".into())) };
     let size = |n: &str| n.parse().map_err(|_| ZtsError::Usage("internal: size".into()));
     let (mut server, display) = start_x_server(Path::new(program), size(width)?, size(height)?, shape == "fullscreen")?;
-    let ended = run_and_say(Path::new(spec), &display, Some(&mut server));
+    let asked = end_requests()?;
+    let ended = run_and_say(Path::new(spec), &display, &mut || asked.signal().is_some() || !matches!(server.try_wait(), Ok(None)));
     let _ = server.kill();
     let _ = server.wait();
     ended
 }
 
 /// Asks the X server at `sock` whether it has MIT-SHM, and refuses it if it does: the server runs outside the sandbox, and
-/// with this extension a client has it map any System V shared memory of the user by its number.
-fn without_shared_memory(sock: &Path) -> Result<()> {
-    let ask = || -> std::io::Result<bool> {
+/// with this extension a client has it map any System V shared memory of the user by its number. Answers whether it can
+/// show what is drawn with Vulkan (DRI3); in Xephyr such a window stays black.
+fn look_at(sock: &Path) -> Result<bool> {
+    let ask = || -> std::io::Result<[bool; 2]> {
+        let (mut x, _) = XClient::connect(sock)?;
+        let mut has = |extension: &str| {
+            // QueryExtension: opcode, length in words, length of the name, the name padded to a word.
+            let words = 2 + extension.len().div_ceil(4);
+            let mut query = vec![98, 0, words as u8, 0, extension.len() as u8, 0, 0, 0];
+            query.extend_from_slice(extension.as_bytes());
+            query.resize(4 * words, 0);
+            Ok::<_, std::io::Error>(x.ask(&query)?[8] != 0)
+        };
+        Ok([has(SHARED_MEMORY)?, has("DRI3")?])
+    };
+    match ask() {
+        Ok([false, shows_vulkan]) => Ok(shows_vulkan),
+        Ok([true, _]) => Err(ZtsError::Sandbox(
+            "the X server for the app's window shares the memory of this computer's programs (MIT-SHM) and could not be started without that, so no app is started in it; update gamescope or Xwayland".into(),
+        )),
+        Err(e) => Err(ZtsError::io(format!("asking the X server {} about shared memory", sock.display()), e)),
+    }
+}
+
+/// A connection to an X server, for a few plain questions.
+struct XClient(UnixStream);
+
+impl XClient {
+    /// The connection, and what the server says about itself.
+    fn connect(sock: &Path) -> std::io::Result<(XClient, Vec<u8>)> {
         let mut x = UnixStream::connect(sock)?;
         x.set_read_timeout(Some(X_ANSWERS))?;
         x.set_write_timeout(Some(X_ANSWERS))?;
@@ -301,30 +414,61 @@ fn without_shared_memory(sock: &Path) -> Result<()> {
         x.write_all(&[b'l', 0, 11, 0, 0, 0, 0, 0, 0, 0, 0, 0])?;
         let mut head = [0u8; 8];
         x.read_exact(&mut head)?;
-        let more = u64::from(u16::from_le_bytes([head[6], head[7]])) * 4;
-        std::io::copy(&mut (&mut x).take(more), &mut std::io::sink())?;
+        let mut about = vec![0u8; usize::from(u16::from_le_bytes([head[6], head[7]])) * 4];
+        x.read_exact(&mut about)?;
         if head[0] != 1 {
             return Err(std::io::Error::other("it refused the connection"));
         }
-        // QueryExtension: opcode, length in words, length of the name, the name padded to a word.
-        let mut query = vec![98, 0, 4, 0, SHARED_MEMORY.len() as u8, 0, 0, 0];
-        query.extend_from_slice(SHARED_MEMORY.as_bytes());
-        query.resize(16, 0);
-        x.write_all(&query)?;
-        let mut answer = [0u8; 32];
-        x.read_exact(&mut answer)?;
-        if answer[0] != 1 {
-            return Err(std::io::Error::other("it gave no answer"));
-        }
-        Ok(answer[8] != 0)
-    };
-    match ask() {
-        Ok(false) => Ok(()),
-        Ok(true) => Err(ZtsError::Sandbox(
-            "the X server for the app's window shares the memory of this computer's programs (MIT-SHM) and could not be started without that, so no app is started in it; update gamescope or Xwayland".into(),
-        )),
-        Err(e) => Err(ZtsError::io(format!("asking the X server {} about shared memory", sock.display()), e)),
+        Ok((XClient(x), about))
     }
+
+    /// The whole answer to `request`, of at least 32 bytes.
+    fn ask(&mut self, request: &[u8]) -> std::io::Result<Vec<u8>> {
+        self.0.write_all(request)?;
+        let mut answer = vec![0u8; 32];
+        // (Some events go to everybody.)
+        while answer[0] != 1 {
+            self.0.read_exact(&mut answer)?;
+            if answer[0] == 0 {
+                return Err(std::io::Error::other("it gave no answer"));
+            }
+        }
+        let more = u32_at(&answer, 4).filter(|words| *words <= 1 << 16).ok_or_else(|| std::io::Error::other("its answer is too long"))?;
+        answer.resize(32 + more as usize * 4, 0);
+        self.0.read_exact(&mut answer[32..])?;
+        Ok(answer)
+    }
+}
+
+fn u32_at(bytes: &[u8], at: usize) -> Option<u32> {
+    Some(u32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?))
+}
+
+/// Waits until the X server at `sock` shows a window. `false`: none came within `limit`, or `goes_on` said that none will.
+pub fn window_shows(sock: &Path, limit: Duration, goes_on: &mut dyn FnMut() -> bool) -> bool {
+    let until = Instant::now() + limit;
+    let Ok((mut x, about)) = XClient::connect(sock) else { return false };
+    // The first screen comes after the vendor's name (padded) and the pixmap formats.
+    let at = |i: usize| about.get(i).copied().map_or(0, usize::from);
+    let Some(root) = u32_at(&about, 32 + (at(16) + (at(17) << 8)).div_ceil(4) * 4 + at(21) * 8) else { return false };
+    let mut shows = || -> std::io::Result<bool> {
+        let mut about_window = |opcode: u8, window: u32| x.ask(&[[opcode, 0, 2, 0], window.to_le_bytes()].concat());
+        let tree = about_window(15, root)?; // QueryTree
+        for child in tree[32..].as_chunks::<4>().0.iter().map(|w| u32::from_le_bytes(*w)) {
+            // GetWindowAttributes: its map state is 2 once it can be seen. (One that is gone by now is an error.)
+            if about_window(3, child).is_ok_and(|a| a[26] == 2) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    };
+    while Instant::now() < until && goes_on() {
+        match shows() {
+            Ok(false) => std::thread::sleep(Duration::from_millis(50)),
+            answer => return answer.unwrap_or(false),
+        }
+    }
+    false
 }
 
 /// How long the X server may take for one answer.
@@ -349,13 +493,19 @@ pub fn forget_exit_code(spec_path: &Path) {
 /// Entry point of `zts __display-child <spec.json>`; answers the app's exit code.
 pub fn display_child_main(spec_path: &Path) -> Result<i32> {
     let display = std::env::var("DISPLAY").map_err(|_| ZtsError::Sandbox("gamescope did not provide DISPLAY".into()))?;
-    run_and_say(spec_path, &display, None)
+    let asked = end_requests()?;
+    run_and_say(spec_path, &display, &mut || asked.signal().is_some())
 }
 
-/// Runs the app and leaves its exit code for [`app_exit_code`]. `server`: the X server it is shown by, if gamescope does
-/// not look after that. Closing the window ends the server, and then the app ends too, without a code of its own.
-fn run_and_say(spec_path: &Path, display: &str, server: Option<&mut Child>) -> Result<i32> {
-    let r = run_app(spec_path, display, server);
+/// gamescope passes the end of its window on as a signal, and waits.
+fn end_requests() -> Result<EndRequests> {
+    EndRequests::catch().map_err(|e| ZtsError::io("handling signals", e))
+}
+
+/// Runs the app and leaves its exit code for [`app_exit_code`]. Once its window is `closed`, the app ends too, without a
+/// code of its own.
+fn run_and_say(spec_path: &Path, display: &str, closed: &mut dyn FnMut() -> bool) -> Result<i32> {
+    let r = run_app(spec_path, display, closed);
     // An app that could not be started did not end well either.
     if let Some(code) = r.as_ref().map_or(Some(125), |code| *code) {
         std::fs::write(exit_file(spec_path), code.to_string()).map_err(|e| ZtsError::io("writing the exit code", e))?;
@@ -364,36 +514,55 @@ fn run_and_say(spec_path: &Path, display: &str, server: Option<&mut Child>) -> R
 }
 
 /// The app's exit code; `None`: its window was closed.
-fn run_app(spec_path: &Path, display: &str, mut server: Option<&mut Child>) -> Result<Option<i32>> {
+fn run_app(spec_path: &Path, display: &str, closed: &mut dyn FnMut() -> bool) -> Result<Option<i32>> {
     use std::os::unix::process::ExitStatusExt;
     let s = std::fs::read_to_string(spec_path).map_err(|e| ZtsError::io("reading display spec", e))?;
-    let spec: DisplayChildSpec =
-        serde_json::from_str(&s).map_err(|e| ZtsError::Sandbox(format!("display spec: {e}")))?;
+    let spec = match serde_json::from_str(&s).map_err(|e| ZtsError::Sandbox(format!("display spec: {e}")))? {
+        DisplayTask::App(spec) => spec,
+        DisplayTask::SayName(file) => {
+            let part = file.with_extension("part");
+            std::fs::write(&part, display).and_then(|()| std::fs::rename(&part, &file)).map_err(|e| ZtsError::io(format!("writing {}", file.display()), e))?;
+            while !closed() {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            return Ok(None);
+        }
+    };
     let (_, sock) = x11_socket_for(display)?;
     let ft = std::fs::symlink_metadata(&sock).map_err(|e| ZtsError::io(format!("{}", sock.display()), e))?;
     if !ft.file_type().is_socket() {
         return Err(ZtsError::Sandbox(format!("{} is not a socket", sock.display())));
     }
-    without_shared_memory(&sock)?;
-    let argv = display_child_argv(&spec, display)?;
+    let argv = display_child_argv(&spec, display, look_at(&sock)?)?;
     let (prog, args) = argv.split_first().ok_or_else(|| ZtsError::Sandbox("empty argv".into()))?;
     // bwrap --clearenv drops gamescope's environment inside the sandbox; it dies with this process.
-    let mut app = Command::new(prog).args(args).spawn().map_err(|e| ZtsError::io(format!("exec {prog}"), e))?;
-    let failed = |e| ZtsError::io("waiting for the app", e);
-    let status = match &mut server {
-        None => app.wait().map_err(failed)?,
-        Some(server) => loop {
-            if let Some(status) = app.try_wait().map_err(failed)? {
-                break status;
+    let mut app = Command::new(prog);
+    app.args(args);
+    deaf_to_end_requests(&mut app);
+    let mut app = app.spawn().map_err(|e| ZtsError::io(format!("exec {prog}"), e))?;
+    let mut last_moment = None;
+    let status = loop {
+        if let Some(status) = app.try_wait().map_err(|e| ZtsError::io("waiting for the app", e))? {
+            break status;
+        }
+        match last_moment {
+            None if closed() => {
+                // This process is in the sandbox's cgroup, too.
+                let told = own_cgroup_dir().and_then(Cgroup::existing).is_ok_and(|sandbox| sandbox.ask_to_end());
+                last_moment = Some(Instant::now() + if told { ENDS_WITHIN } else { Duration::ZERO });
             }
-            if server.try_wait().map_err(failed)?.is_some() {
+            Some(moment) if Instant::now() >= moment => {
                 let _ = app.kill();
                 let _ = app.wait();
                 return Ok(None);
             }
-            std::thread::sleep(Duration::from_millis(50));
-        },
+            _ => {}
+        }
+        std::thread::sleep(Duration::from_millis(50));
     };
+    if last_moment.is_some() {
+        return Ok(None);
+    }
     Ok(Some(status.code().unwrap_or_else(|| 128 + status.signal().unwrap_or(0))))
 }
 
@@ -412,12 +581,57 @@ mod tests {
 
     #[test]
     fn only_the_gamescope_socket_is_bound() {
-        let spec = DisplayChildSpec { bwrap_options: vec!["/usr/bin/bwrap".into(), "--unshare-net".into()], command: vec!["/run/zts/init".into()] };
-        let a = display_child_argv(&spec, ":3").unwrap();
+        let mut spec = DisplayChildSpec { bwrap_options: vec!["/usr/bin/bwrap".into(), "--unshare-net".into()], command: vec!["/run/zts/init".into()], beside: None };
+        let a = display_child_argv(&spec, ":3", true).unwrap();
         let j = a.join(" ");
         assert!(j.contains("--bind /tmp/.X11-unix/X3 /tmp/.X11-unix/X3"));
         assert!(j.contains("--setenv DISPLAY :3 -- /run/zts/init"));
         assert!(!j.contains("WAYLAND"));
+        assert!(display_child_argv(&spec, ":3", false).unwrap().join(" ").ends_with("--setenv ZTS_NO_VULKAN 1 -- /run/zts/init"));
+        // The second program's window is on a display of its own, which may be closed before the app starts.
+        spec.beside = Some(":4".into());
+        let j = display_child_argv(&spec, ":3", true).unwrap().join(" ");
+        assert!(j.contains("--bind /tmp/.X11-unix/X3 /tmp/.X11-unix/X3 --setenv DISPLAY :3"), "{j}");
+        assert!(j.contains("--bind-try /tmp/.X11-unix/X4 /tmp/.X11-unix/X4 --setenv ZTS_DISPLAY_BESIDE :4"), "{j}");
+        spec.beside = Some("other:0".into());
+        assert!(display_child_argv(&spec, ":3", true).is_err());
+    }
+
+    /// Two programs of one app: gamescope shows one window at a time, so each gets a display of its own.
+    #[test]
+    fn the_second_program_gets_a_window_of_its_own() {
+        let file = std::env::temp_dir().join(format!("zts-second-{}", std::process::id()));
+        let says = |display: &str| vec!["/bin/sh".to_string(), "-c".into(), format!("echo {display} > {}; exec sleep 20", file.display())];
+        let start = |argv: &[String]| Command::new(&argv[0]).args(&argv[1..]).spawn();
+        let screens = |argv: &[Vec<String>]| argv.iter().map(|a| ("x".to_string(), a.clone())).collect::<Vec<_>>();
+        let open = |all: &[Vec<String>]| open_second(&screens(all), &file, start, |display| if display == ":7" { Ok(()) } else { Err(ZtsError::Sandbox("shares memory".into())) });
+        let began = Instant::now();
+        let ends = vec!["/bin/false".to_string()];
+        let absent = vec!["/nonexistent/gamescope".to_string()];
+        let second = open(&[absent.clone(), ends.clone(), says(":6"), says(":7")]).expect("the last one can be used");
+        assert_eq!(second.display, ":7");
+        drop(second);
+        assert!(open(&[absent, ends, says(":6")]).is_none(), "the app then shows both in one window");
+        assert!(open(&[]).is_none());
+        assert!(began.elapsed() < Duration::from_secs(10), "one that ended is not waited for");
+        std::fs::remove_file(&file).unwrap();
+    }
+
+    #[test]
+    fn a_display_that_is_only_named_is_named_until_it_is_closed() {
+        let dir = std::env::temp_dir();
+        let (spec, name) = (dir.join(format!("zts-named-{}.json", std::process::id())), dir.join(format!("zts-named-{}", std::process::id())));
+        std::fs::write(&spec, serde_json::to_string(&DisplayTask::SayName(name.clone())).unwrap()).unwrap();
+        let mut looks = 0;
+        let mut closed = || {
+            looks += 1;
+            assert_eq!(std::fs::read_to_string(&name).unwrap(), ":9");
+            looks > 2
+        };
+        assert_eq!(run_app(&spec, ":9", &mut closed).unwrap(), None);
+        for f in [spec, name] {
+            std::fs::remove_file(f).unwrap();
+        }
     }
 
     /// gamescope hides how the app ended; an app that could not even start looked like a clean end.
@@ -430,8 +644,8 @@ mod tests {
         std::fs::remove_file(exit_file(&spec)).unwrap();
     }
 
-    /// An X server that answers one client: the setup, then whether it has the extension that was asked for.
-    fn x_server(tag: &str, has_it: bool) -> PathBuf {
+    /// An X server that answers one client: the setup, then whether it has MIT-SHM and DRI3.
+    fn x_server(tag: &str, has: [bool; 2]) -> PathBuf {
         use std::io::{Read, Write};
         let sock = std::env::temp_dir().join(format!("zts-x-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_file(&sock);
@@ -444,12 +658,14 @@ mod tests {
             // Accepted, with 5 words of what a client needs to know.
             client.write_all(&[1, 0, 11, 0, 0, 0, 5, 0]).unwrap();
             client.write_all(&[7; 20]).unwrap();
-            let mut ask = [0u8; 16];
-            client.read_exact(&mut ask).unwrap();
-            assert_eq!(ask, *b"\x62\0\x04\0\x07\0\0\0MIT-SHM\0");
-            let mut answer = [0u8; 32];
-            (answer[0], answer[8]) = (1, u8::from(has_it));
-            client.write_all(&answer).unwrap();
+            for (question, has_it) in [&b"\x62\0\x04\0\x07\0\0\0MIT-SHM\0"[..], b"\x62\0\x03\0\x04\0\0\0DRI3"].into_iter().zip(has) {
+                let mut ask = vec![0u8; question.len()];
+                client.read_exact(&mut ask).unwrap();
+                assert_eq!(ask, question);
+                let mut answer = [0u8; 32];
+                (answer[0], answer[8]) = (1, u8::from(has_it));
+                client.write_all(&answer).unwrap();
+            }
         });
         sock
     }
@@ -459,10 +675,60 @@ mod tests {
     /// write them. The app starts only on a server that does not have it, whatever started that server.
     #[test]
     fn an_x_server_that_maps_the_hosts_shared_memory_is_refused() {
-        let refused = without_shared_memory(&x_server("shm", true)).unwrap_err().to_string();
+        let refused = look_at(&x_server("shm", [true, true])).unwrap_err().to_string();
         assert!(refused.contains("MIT-SHM"), "{refused}");
-        without_shared_memory(&x_server("plain", false)).unwrap();
-        assert!(without_shared_memory(Path::new("/nonexistent/X0")).is_err(), "not asked is not answered");
+        assert!(look_at(&x_server("plain", [false, true])).unwrap());
+        assert!(!look_at(&x_server("xephyr", [false, false])).unwrap(), "a window that is drawn with Vulkan stays black there");
+        assert!(look_at(Path::new("/nonexistent/X0")).is_err(), "not asked is not answered");
+    }
+
+    /// The game is to be the last one that shows a window: that one is in front and gets the keys.
+    #[test]
+    fn a_window_is_waited_for() {
+        use std::io::{Read, Write};
+        let sock = std::env::temp_dir().join(format!("zts-x-window-{}", std::process::id()));
+        let _ = std::fs::remove_file(&sock);
+        let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        std::thread::spawn(move || {
+            let (mut client, _) = listener.accept().unwrap();
+            client.read_exact(&mut [0u8; 12]).unwrap();
+            // A vendor of 5 letters and one pixmap format, then the root window: 0x3fb.
+            let mut setup = vec![0u8; 32 + 8 + 8 + 40];
+            (setup[16], setup[21]) = (5, 1);
+            setup[48..52].copy_from_slice(&0x3fbu32.to_le_bytes());
+            client.write_all(&[1, 0, 11, 0, 0, 0, (setup.len() / 4) as u8, 0]).unwrap();
+            client.write_all(&setup).unwrap();
+            let (mut looks, mut ask) = (0, [0u8; 8]);
+            while client.read_exact(&mut ask).is_ok() {
+                let window = u32::from_le_bytes(ask[4..].try_into().unwrap());
+                let mut answer = vec![0u8; 32];
+                answer[0] = 1;
+                match ask[0] {
+                    15 => {
+                        assert_eq!(window, 0x3fb);
+                        looks += 1;
+                        // (An event that everybody gets comes in between.)
+                        client.write_all(&[[34].as_slice(), &[0; 31]].concat()).unwrap();
+                        (answer[4], answer[16]) = (2, 2);
+                        answer.extend([7u32, 8].iter().flat_map(|w| w.to_le_bytes()));
+                    }
+                    3 => {
+                        answer[4] = 3;
+                        answer[26] = if window == 8 && looks > 2 { 2 } else { 0 };
+                        answer.extend([0; 12]);
+                    }
+                    other => panic!("{other}"),
+                }
+                client.write_all(&answer).unwrap();
+            }
+        });
+        let began = Instant::now();
+        assert!(window_shows(&sock, Duration::from_secs(20), &mut || true));
+        assert!(began.elapsed() < Duration::from_secs(10));
+        assert!(!window_shows(&sock, Duration::from_millis(100), &mut || true), "nobody answers any more");
+        assert!(!window_shows(&sock, Duration::from_secs(20), &mut || false), "the program has ended");
+        assert!(!window_shows(Path::new("/nonexistent/X0"), Duration::from_secs(20), &mut || true));
+        assert!(began.elapsed() < Duration::from_secs(15));
     }
 
     #[test]
@@ -555,7 +821,14 @@ mod tests {
     #[test]
     fn gamescope_args() {
         let d = DisplaySection { refresh: Some(60), fullscreen: true, ..DisplaySection::default() };
-        let a = gamescope_argv(Path::new("/usr/bin/gamescope"), &d, vec!["child".into()]);
+        let a = gamescope_argv(Path::new("/usr/bin/gamescope"), &d, Shown::App, vec!["child".into()]);
         assert_eq!(a.join(" "), "/usr/bin/gamescope -W 1280 -H 720 -w 1280 -h 720 --xwayland-count 1 -r 60 -f -- child");
+        // All programs of one Wine take the size of the screen from the one that asks first, so it is the same for both;
+        // the second window is only drawn smaller, and never over the whole screen.
+        let second = |width, height| gamescope_argv(Path::new("/usr/bin/gamescope"), &DisplaySection { width, height, ..d.clone() }, Shown::Second, vec!["child".into()]).join(" ");
+        assert_eq!(second(1920, 1080), "/usr/bin/gamescope -W 960 -H 540 -w 1920 -h 1080 --xwayland-count 1 -r 60 -- child");
+        assert_eq!(second(800, 600), "/usr/bin/gamescope -W 800 -H 600 -w 800 -h 600 --xwayland-count 1 -r 60 -- child");
+        let xwayland = Screen::XServer("/usr/bin/Xwayland".into()).argv(&d, Shown::Second, Path::new("/zts"), Path::new("/s.json")).join(" ");
+        assert_eq!(xwayland, "/zts __display-server /s.json /usr/bin/Xwayland 1280 720 window");
     }
 }

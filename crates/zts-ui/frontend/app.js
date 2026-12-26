@@ -12,6 +12,8 @@ const busy = new Set();
 // Titles that are not silent but whose next Play is quiet ("Play quietly" on the card); the profile is not changed.
 const quietRuns = new Set();
 let removing = null;
+// The settings files of an app: whose they are, the one that is shown, and what is in it.
+let editing = null;
 // The title whose program is being chosen, and the titles seen running at the last look (to notice an installer's end).
 let choosing = null;
 let wasRunning = new Set();
@@ -19,8 +21,13 @@ const justEnded = new Set();
 // What was found in the box of a title without a chosen program (app name -> program paths).
 const installed = new Map();
 let lookingForPrograms = false;
+// The pictures of the apps' programs (`null`: it has none).
+const pictures = new Map();
+let lookingForPictures = false;
 // The title whose window, sound and graphics card are being changed.
 let configuring = null;
+// What zts has for fast 3D: `{ dx11, dx12 }`.
+let dxvk = { dx11: false, dx12: false };
 let library = null;
 let selected = null;
 let readiness = null;
@@ -29,6 +36,13 @@ let refreshPending = false;
 // Looks at the library that failed in a row. One alone (a computer busy with a big installation) is no news.
 let failedLooks = 0;
 let importBusy = false;
+// What zts unpacked for the Add dialog and nobody added yet: { folder, archive }.
+let unpacked = null;
+// The title that files are put into, what was picked for it ({ files, added }), and whether they are on their way.
+let putting = null;
+let freeing = null;
+let picked = null;
+let putBusy = false;
 let quitBusy = false;
 let rendered = "";
 
@@ -89,10 +103,18 @@ function appCard(app, instances, leftovers) {
   const name = readable(app.name);
   const rating = ratings.get(app.name);
   const node = make("article", "", "card");
+  node.dataset.app = app.name;
   const head = make("div", "", "card-head");
   const icon = make("span", "", "card-mark");
   icon.setAttribute("aria-hidden", "true");
-  if (app.kind === "windows" || app.kind === "linux") icon.classList.add(app.kind);
+  const picture = pictures.get(pictureOf(app));
+  if (picture) {
+    const canvas = make("canvas");
+    canvas.width = canvas.height = picture.width;
+    canvas.getContext("2d").putImageData(picture, 0, 0);
+    icon.classList.add("own");
+    icon.append(canvas);
+  } else if (app.kind === "windows" || app.kind === "linux") icon.classList.add(app.kind);
   const info = make("div");
   const platform = app.kind === "windows" ? "Windows" : app.kind === "linux" ? "Linux" : "Platform unavailable";
   info.append(make("h3", name), make("span", platform, "platform"));
@@ -113,9 +135,16 @@ function appCard(app, instances, leftovers) {
       ? "Installed inside the sandbox. Choose the game, then Play starts it there."
       : `This is an installer. It installs inside the sandbox; nothing is installed on this computer.${inTerminal ? " If nothing appears after Install, press Stop and use the terminal: some installers ask their questions in text." : ""}`, "card-note"));
   }
+  if (app.spare >= WORTH_FREEING && !instances.length && !library.pending.includes(app.name)) {
+    const line = make("p", "The game is installed. ", "card-note");
+    line.append(button(`Free ${readableSize(app.spare)} that only its installer needed`, "link", () => askFree(app)));
+    node.append(line);
+  }
   // What zts says about a run that needs the user (not supervised, unknown, or a stale leftover), each once.
   const shown = instances.length ? instances : library.pending.includes(app.name) ? [] : leftovers;
-  for (const why of new Set(shown.map((instance) => instance.status?.note).filter(Boolean))) node.append(make("p", why, "card-note"));
+  for (const why of new Set(shown.flatMap((instance) => [instance.status?.note, instance.about]).filter(Boolean))) node.append(make("p", why, "card-note"));
+  const tried = library.tried?.[app.name];
+  if (tried && !instances.length && !library.pending.includes(app.name)) node.append(make("p", tried, "card-note"));
   const controls = make("div", "", "actions");
   const frozen = instances.find((instance) => instance.state === "frozen");
   const primary = instances[0];
@@ -142,6 +171,7 @@ function appCard(app, instances, leftovers) {
     }
     if (rating && !rating.ok) controls.append(button("Check again", "quiet", () => verifyApp(app.name, true)));
     if (canChooseProgram(app) && !toInstall) controls.append(button("Programs", "quiet", () => openPrograms(app.name), busy.has(app.name)));
+    if (canChooseProgram(app) && !toInstall) controls.append(button("Add files", "quiet", () => openPut(app.name), busy.has(app.name)));
     if (library.settings && app.kind) controls.append(button("Settings", "quiet", () => openSettings(app.name), busy.has(app.name)));
     controls.append(button("Remove", "quiet remove-app", () => askRemove(app.name), busy.has(app.name)));
     if (!app.silent && app.kind) {
@@ -184,9 +214,30 @@ function frozenBanner(instance) {
   return banner;
 }
 
+// The box above the list appears when the list is longer than a look.
+const MANY_APPS = 6;
+// Less room than this is not worth a line on the card.
+const WORTH_FREEING = 100_000_000;
+
+// The app is called so, or the program that Play starts is.
+function isFound(app, wanted) {
+  const texts = [app.name, readable(app.name), app.program ? fileName(app.program) : ""].map((text) => text.toLowerCase());
+  return wanted.toLowerCase().split(/\s+/).every((word) => texts.some((text) => text.includes(word)));
+}
+
+// Brings an app's card into view (after its shortcut was opened, or it was added), also if the list showed only others.
+function showCard(name) {
+  if (byId("find").value) {
+    byId("find").value = "";
+    renderLibrary();
+  }
+  const card = [...byId("cards").children].find((node) => node.dataset.app === name);
+  card?.scrollIntoView({ block: "center" });
+}
+
 function renderLibrary() {
   if (!library) return;
-  const signature = JSON.stringify([library, [...ratings], [...busy], [...quietRuns], [...installed], readiness?.ready]);
+  const signature = JSON.stringify([byId("find").value, library, [...ratings], [...busy], [...quietRuns], [...installed], [...pictures.keys()], readiness?.ready]);
   if (signature === rendered) return;
   rendered = signature;
   const grouped = new Map();
@@ -200,7 +251,11 @@ function renderLibrary() {
   const apps = new Map(library.apps.map((app) => [app.name, app]));
   for (const name of [...grouped.keys(), ...stale.keys()]) if (!apps.has(name)) apps.set(name, { name, kind: null, listed: false });
   byId("frozen").replaceChildren(...live.filter((instance) => instance.state === "frozen").map(frozenBanner));
-  byId("cards").replaceChildren(...[...apps.values()].map((app) => appCard(app, grouped.get(app.name) || [], stale.get(app.name) || [])));
+  byId("find-row").hidden = apps.size <= MANY_APPS;
+  const wanted = apps.size > MANY_APPS ? byId("find").value.trim() : "";
+  const listed = [...apps.values()].filter((app) => isFound(app, wanted));
+  message("none-found", listed.length || !apps.size ? "" : `None of your ${apps.size} apps is called “${wanted}”.`);
+  byId("cards").replaceChildren(...listed.map((app) => appCard(app, grouped.get(app.name) || [], stale.get(app.name) || [])));
   byId("empty").hidden = apps.size > 0;
 }
 
@@ -215,6 +270,28 @@ async function verifyApp(name, force = false) {
   } finally {
     verifying.delete(name);
     renderLibrary();
+  }
+}
+
+// (Another program that Play starts has another picture.)
+const pictureOf = (app) => JSON.stringify([app.name, app.program || ""]);
+
+// zts reads the picture out of the program; the page gets nothing but its pixels.
+async function lookForPictures() {
+  if (lookingForPictures) return;
+  lookingForPictures = true;
+  try {
+    const wanted = new Set(library.apps.map(pictureOf));
+    for (const key of pictures.keys()) if (!wanted.has(key)) pictures.delete(key);
+    for (const app of library.apps) {
+      if (app.kind !== "windows" || pictures.has(pictureOf(app))) continue;
+      const found = await call("picture", { name: app.name }).catch(() => null);
+      const pixels = found && Uint8ClampedArray.from(atob(found.rgba), (c) => c.charCodeAt(0));
+      pictures.set(pictureOf(app), found?.side >= 16 ? new ImageData(pixels, found.side, found.side) : null);
+      renderLibrary();
+    }
+  } finally {
+    lookingForPictures = false;
   }
 }
 
@@ -240,6 +317,7 @@ async function refreshLibrary() {
     renderLibrary();
     void checkLibraryApps();
     void offerInstalledPrograms();
+    void lookForPictures();
   } catch (error) {
     failedLooks += library ? 1 : 2;
     if (failedLooks > 1) message("notice", String(error), "bad");
@@ -302,12 +380,24 @@ async function checkProtection() {
 
 async function selectSource(path, onlyFile = false, keepChoices = false) {
   if (importBusy) return;
+  if (unpacked && !path.startsWith(unpacked.folder)) forgetUnpacked();
   show("import");
   message("import-result", "");
+  byId("import-notes").hidden = true;
   try {
     selected = await call("inspect_source", { path, onlyFile, taken: (library?.apps || []).map((app) => app.name) });
     if (selected.warning) message("import-result", selected.warning, "warn");
     byId("selection").textContent = selected.label;
+    byId("unpack-form").hidden = !selected.archive;
+    if (selected.archive) {
+      const { parts, size } = selected.archive;
+      byId("import-form").hidden = true;
+      byId("unpack-text").textContent = `This is an archive (${parts > 1 ? `${parts} parts, ` : ""}${readableSize(size)}). zts unpacks it for you, then you choose what to start. Your download is not changed.`;
+      byId("unpack-password-row").hidden = true;
+      byId("unpack-password").value = "";
+      byId("unpack").focus();
+      return;
+    }
     // A game picked by its .exe: add its whole folder (DLLs, data) unless the user wants the file alone.
     const whole = selected.whole_folder;
     byId("whole-folder-row").hidden = !whole;
@@ -342,9 +432,73 @@ async function selectSource(path, onlyFile = false, keepChoices = false) {
     // The dialog is about what was chosen now, not about the choice before it.
     selected = null;
     byId("import-form").hidden = true;
+    byId("unpack-form").hidden = true;
     byId("selection").textContent = fileName(path) || path;
     message("import-result", String(error), "bad");
   }
+}
+
+function readableSize(bytes) {
+  const units = ["bytes", "KB", "MB", "GB", "TB"];
+  let unit = 0;
+  while (bytes >= 1000 && unit < units.length - 1) {
+    bytes /= 1000;
+    unit += 1;
+  }
+  return `${bytes < 10 && unit ? bytes.toFixed(1) : Math.round(bytes)} ${units[unit]}`;
+}
+
+function askPassword(row, field, result, wrong) {
+  byId(row).hidden = false;
+  byId(field).select();
+  message(result, wrong ? "That is not the password. Capital and small letters count." : "This archive needs a password. It is usually on the page the file came from, or in a text file next to it.", "warn");
+}
+
+async function unpackSource(event) {
+  event.preventDefault();
+  if (!selected?.archive || importBusy) return;
+  const { path, name } = selected;
+  importBusy = true;
+  byId("unpack").disabled = true;
+  byId("cancel-add").disabled = false;
+  byId("cancel-unpack").disabled = false;
+  byId("cancel-unpack").hidden = false;
+  message("import-result", "Unpacking…");
+  let folder = null;
+  try {
+    const answer = await call("unpack_source", { path, password: byId("unpack-password").value || null });
+    if (answer.password) askPassword("unpack-password-row", "unpack-password", "import-result", answer.password.wrong);
+    else folder = answer.done;
+  } catch (error) {
+    message("import-result", String(error), "bad");
+  } finally {
+    importBusy = false;
+    byId("cancel-unpack").hidden = true;
+    byId("unpack").disabled = false;
+  }
+  if (!folder) return;
+  unpacked = { folder, archive: path };
+  await selectSource(folder);
+  // The folder that was picked says more than one inside the archive.
+  if (selected) byId("app-name").value = name;
+}
+
+// (What is left is also taken away by zts itself after a day.)
+function forgetUnpacked() {
+  if (!unpacked) return;
+  call("forget_unpacked", { folder: unpacked.folder }).catch(() => {});
+  unpacked = null;
+}
+
+function closedImport() {
+  // A choice that is not added yet stays, unless zts unpacked it; what was added is done with.
+  if (importBusy || (selected && !unpacked)) return;
+  forgetUnpacked();
+  selected = null;
+  byId("import-form").hidden = true;
+  byId("selection").textContent = "Choose the app: its file, its folder, or the archive you downloaded.";
+  message("import-result", "");
+  byId("import-notes").hidden = true;
 }
 
 function partsText(parts) {
@@ -382,9 +536,9 @@ function pickStart(event) {
   matchPlatform();
 }
 
-// An .exe (.msi, .bat) is for Windows, also when its name is typed after the folder was picked.
+// An .exe (.msi, .bat, a DOS game's .com) is for Windows, also when its name is typed after the folder was picked.
 function matchPlatform() {
-  if (/\.(exe|msi|bat|cmd)$/i.test(byId("app-executable").value.trim())) byId("app-platform").value = "windows";
+  if (/\.(exe|com|msi|bat|cmd)$/i.test(byId("app-executable").value.trim())) byId("app-platform").value = "windows";
 }
 
 async function pick(directory) {
@@ -398,13 +552,19 @@ async function pick(directory) {
 }
 
 function showProgress({ step, percent }) {
-  if (!importBusy || byId("cancel-add").disabled) return;
-  message("import-result", step === "copying" ? `Step 1 of 2: copying the app's files into zts… ${percent}%` : `Step 2 of 2: checking the copy… ${percent}%`);
+  if (putBusy) {
+    // Copying over the app's files goes on to its end.
+    if (step !== "unpacking") byId("put-cancel").hidden = true;
+    if (!byId("put-cancel").disabled) message("put-result", step === "unpacking" ? `Unpacking… ${percent}%` : `Copying the files into the app… ${percent}%`);
+  } else if (importBusy && !byId("cancel-add").disabled && !byId("cancel-unpack").disabled) {
+    const steps = { unpacking: "Unpacking…", copying: "Step 1 of 2: copying the app's files into zts…", checking: "Step 2 of 2: checking the copy…" };
+    message("import-result", `${steps[step] || "Working…"} ${percent}%`);
+  }
 }
 
-async function cancelAdd() {
-  byId("cancel-add").disabled = true;
-  message("import-result", "Cancelling…");
+async function cancelWork(control, result) {
+  byId(control).disabled = true;
+  message(result, "Cancelling…");
   await call("cancel_add").catch(() => {});
 }
 
@@ -413,6 +573,7 @@ async function addApp(event) {
   if (!selected || importBusy) return;
   importBusy = true;
   byId("add-app").disabled = true;
+  byId("cancel-unpack").disabled = false;
   byId("cancel-add").disabled = false;
   byId("cancel-add").hidden = false;
   message("import-result", "Copying and checking app files…");
@@ -436,13 +597,36 @@ async function addApp(event) {
     message("import-result", result.ok ? `App added. Security checks passed.${next}` : `App added. ${result.message}`, result.ok ? "good" : "bad");
     byId("import-form").hidden = true;
     selected = null;
+    unpacked = null;
+    showCard(name);
+    void offerNotes("import-notes", name, () => !selected && byId("import-form").hidden);
   } catch (error) {
+    importBusy = false;
+    if (unpacked) await afterFailedAdd();
     message("import-result", String(error), "bad");
   } finally {
     importBusy = false;
     byId("cancel-add").hidden = true;
     byId("add-app").disabled = false;
   }
+}
+
+// zts moves what it unpacked instead of copying it: an add that was cancelled may have taken it with it.
+async function afterFailedAdd() {
+  const { folder, archive } = unpacked;
+  try {
+    await call("inspect_source", { path: folder, onlyFile: false, taken: [] });
+  } catch {
+    unpacked = null;
+    await selectSource(archive);
+  }
+}
+
+// A path in an app's sandbox, short enough to be read: on Windows its added files and its user folder lie deep in zts's own.
+function shown(path) {
+  return path
+    .replace(/^[a-z]:\\zts\\[^\\]+\\apps\\[^\\]+\\(app\\files|home)(?=\\|$)/i, (_, folder) => (folder.toLowerCase() === "home" ? "the app's user folder" : "the app's folder"))
+    .replace(/^(Z:\\app|\/app)(?=[\\/]|$)/i, "the app's folder");
 }
 
 function fileName(path) {
@@ -466,12 +650,139 @@ function radioChoice(group, value, title, detail, checked) {
   return row;
 }
 
-// `found`: the answer of `programs`, when the caller already has it (after an installer ended).
-async function openPrograms(name, found = null) {
+// A link to the readme that came with an app, in the row `id` of a dialog. `still` says whether the dialog is still about it.
+async function offerNotes(id, name, still) {
+  const row = byId(id);
+  row.hidden = true;
+  const notes = await call("notes", { name }).catch(() => []);
+  if (!still() || !notes.length) return;
+  row.replaceChildren(button(notes.length > 1 ? "Read the notes that came with it" : `Read ${fileName(notes[0].name)}, which came with it`, "link", () => openNotes(name, notes)));
+  row.hidden = false;
+}
+
+function openNotes(name, notes) {
+  byId("notes-title").textContent = `What came with ${readable(name)}`;
+  byId("note-edit").onclick = () => openEdit(name);
+  byId("note").replaceChildren(...notes.map((note, n) => new Option(note.name, n)));
+  byId("note-row").hidden = notes.length < 2;
+  const showNote = () => {
+    byId("note-text").textContent = notes[byId("note").value].text;
+    byId("note-text").scrollTo(0, 0);
+  };
+  byId("note").onchange = showNote;
+  showNote();
+  show("notes");
+}
+
+// The settings files of an app, as text: { name, file, text }.
+async function openEdit(name) {
+  const mine = { name, file: "", text: "" };
+  editing = mine;
+  byId("edit-title").textContent = `Settings files of ${readable(name)}`;
+  byId("edit-about").textContent = "Looking for them…";
+  byId("edit-form").hidden = byId("edit-undo").hidden = true;
+  message("edit-result", "");
+  show("edit");
+  try {
+    const files = await call("texts", { name });
+    if (editing !== mine) return;
+    byId("edit-about").textContent = files.length
+      ? "Text files in the app's sandbox that hold its settings, such as the language or your name in the game. What you save is only for this app."
+      : "zts found no settings file in this app. Many games make theirs when you play them for the first time.";
+    if (!files.length) return;
+    byId("edit-file").replaceChildren(...files.map((file) => new Option(shown(file), file)));
+    byId("edit-form").hidden = false;
+    await openText();
+  } catch (error) {
+    if (editing !== mine) return;
+    byId("edit-about").textContent = "";
+    message("edit-result", String(error), "bad");
+  }
+}
+
+const textChanged = () => Boolean(editing?.file) && byId("edit-text").value !== editing.text;
+
+// Shows the chosen file.
+async function openText() {
+  const mine = editing;
+  const file = byId("edit-file").value;
+  mine.file = "";
+  byId("edit-text").value = "";
+  editControls(false);
+  try {
+    const text = await call("text", { name: mine.name, file });
+    if (editing !== mine) return;
+    byId("edit-text").value = text;
+    byId("edit-text").scrollTo(0, 0);
+    // (As the page has it: a browser changes the ends of lines.)
+    Object.assign(mine, { file, text: byId("edit-text").value });
+  } catch (error) {
+    if (editing === mine) message("edit-result", String(error), "bad");
+  } finally {
+    if (editing === mine) editControls(true);
+  }
+}
+
+function editControls(on) {
+  byId("edit-undo").disabled = byId("edit-file").disabled = !on;
+  byId("edit-text").disabled = !on || !editing.file;
+  byId("edit-save").disabled = !on || !textChanged();
+}
+
+async function saveText(event) {
+  event.preventDefault();
+  const mine = editing;
+  if (!mine || !textChanged()) return;
+  const text = byId("edit-text").value;
+  editControls(false);
+  message("edit-result", "Saving…");
+  try {
+    await call("save_text", { name: mine.name, file: mine.file, text });
+    if (editing !== mine) return;
+    mine.text = text;
+    byId("edit-undo").hidden = false;
+    message("edit-result", "Saved. The app reads it the next time it starts.", "good");
+  } catch (error) {
+    if (editing === mine) message("edit-result", String(error), "bad");
+  } finally {
+    if (editing === mine) editControls(true);
+  }
+}
+
+async function undoText() {
+  if (!mayLeaveText()) return;
+  const mine = editing;
+  editControls(false);
+  try {
+    await call("take_back", { name: mine.name });
+    if (editing !== mine) return;
+    byId("edit-undo").hidden = true;
+    message("edit-result", "The file is as it was before.", "good");
+    await openText();
+  } catch (error) {
+    if (editing !== mine) return;
+    message("edit-result", String(error), "bad");
+    editControls(true);
+  }
+}
+
+// What was typed and not saved is kept until the user says otherwise: closing or another file asks once.
+let warnedOfText = false;
+function mayLeaveText() {
+  if (!textChanged() || warnedOfText) return true;
+  warnedOfText = true;
+  message("edit-result", "Your changes are not saved. Press Save, or do that again to drop them.", "bad");
+  return false;
+}
+
+// `found`: the answer of `programs`, when the caller already has it (after an installer ended). `beside`: marked as what is
+// to start together with the app.
+async function openPrograms(name, found = null, beside = "") {
   choosing = name;
+  void offerNotes("programs-notes", name, () => choosing === name);
   const installer = Boolean(library.apps.find((app) => app.name === name)?.installer);
   byId("programs-title").textContent = !found ? "What should Play start?" : installer ? "Installed. What should Play start?" : `${readable(name)} finished. What should Play start?`;
-  byId("programs-form").hidden = true;
+  byId("programs-form").hidden = byId("shortcut-row").hidden = true;
   message("programs-error", "");
   byId("programs-text").textContent = "Looking for programs…";
   show("programs");
@@ -492,19 +803,78 @@ async function openPrograms(name, found = null) {
     // zts lists the likeliest game first. After an installation that is the answer, not the installer again.
     const preset = found.chosen || (installer && paths[0]) || "";
     byId("program-choices").replaceChildren(
-      ...paths.map((path) => radioChoice("program", path, fileName(path), path, path === preset)),
+      ...paths.map((path) => radioChoice("program", path, fileName(path), shown(path), path === preset)),
       radioChoice("program", "", fileName(found.added), installer ? "The installer you added: choose it to run it again" : "The file you added", !preset),
       ...files.map((path) => {
         const row = radioChoice("program", path, fileName(path), `In the added folder: ${path}`, false);
         row.firstChild.dataset.added = "yes";
         return row;
+      }),
+      ...(found.registry || []).map((path) => {
+        const row = radioChoice("program", path, fileName(path), "Registry entries that came with it. Run it once brings them into this app's sandbox", false);
+        row.firstChild.dataset.once = "yes";
+        return row;
       })
     );
-    byId("programs-form").hidden = !paths.length && !files.length;
+    byId("programs-save").disabled = byId("program-options").disabled = false;
+    playsNow = { added: found.added, program: found.chosen || "", options: found.options || "" };
+    byId("program-options").value = preset === playsNow.program ? playsNow.options : "";
+    // (Windows Installer packages and the like end by themselves; nothing runs beside a game with them.)
+    besides = [...found.programs, ...(found.files || [])].filter((path, i, all) => all.indexOf(path) === i && !/\.(msi|reg)$/i.test(path));
+    if (found.beside && !besides.includes(found.beside)) besides.push(found.beside);
+    offerBesides(preset || found.added, beside || found.beside || "");
+    byId("programs-form").hidden = false;
+    // (One that would only start an installer again helps nobody.)
+    byId("shortcut-row").hidden = installer && !found.chosen;
   } catch (error) {
     byId("programs-text").textContent = "";
     message("programs-error", String(error), "bad");
   }
+}
+
+async function makeShortcut() {
+  const name = choosing;
+  if (!name) return;
+  byId("make-shortcut").disabled = true;
+  message("programs-error", "Making it…");
+  try {
+    const where = await call("add_shortcut", { name });
+    if (choosing === name) message("programs-error", where, "good");
+  } catch (error) {
+    if (choosing === name) message("programs-error", String(error), "bad");
+  } finally {
+    byId("make-shortcut").disabled = false;
+  }
+}
+
+// The title in the Programs dialog: its added file, what Play starts now, and with what.
+let playsNow = { added: "", program: "", options: "" };
+// What can run beside what Play starts.
+let besides = [];
+
+// Everything but what Play starts itself.
+function offerBesides(starts, chosen) {
+  const others = besides.filter((path) => path !== starts);
+  const option = (path, text) => {
+    const row = make("option", text);
+    row.value = path;
+    return row;
+  };
+  byId("program-beside").replaceChildren(option("", "Nothing"), ...others.map((path) => option(path, shown(path))));
+  byId("program-beside").value = others.includes(chosen) ? chosen : "";
+  byId("beside-row").hidden = !others.length;
+}
+
+async function runOnce(name, program, options, dialog) {
+  byId(dialog).close();
+  await action(name, "play_once", { name, program, options });
+}
+
+// Another program does not take the options of this one.
+function pickProgram(event) {
+  byId("programs-save").disabled = byId("program-options").disabled = Boolean(event.target.dataset.once);
+  byId("program-options").value = event.target.value === playsNow.program ? playsNow.options : "";
+  offerBesides(event.target.value || playsNow.added, byId("program-beside").value);
 }
 
 async function savePrograms(event) {
@@ -516,7 +886,7 @@ async function savePrograms(event) {
   message("programs-error", "");
   try {
     const added = Boolean(picked.dataset.added);
-    await call("choose_program", { name, program: added ? null : picked.value || null, file: added ? picked.value : null });
+    await call("choose_program", { name, program: added ? null : picked.value || null, file: added ? picked.value : null, options: byId("program-options").value, beside: byId("program-beside").value });
     byId("programs").close();
     await refreshLibrary();
     renderLibrary();
@@ -525,6 +895,200 @@ async function savePrograms(event) {
   } finally {
     byId("programs-save").disabled = false;
   }
+}
+
+async function openPut(name) {
+  putting = name;
+  picked = null;
+  byId("put-title").textContent = `Add files to ${readable(name)}`;
+  byId("put-extras-row").hidden = true;
+  byId("put-into").value = "";
+  byId("put-programs").hidden = true;
+  showPicked();
+  message("put-result", "");
+  show("put");
+  void offerNotes("put-notes", name, () => putting === name);
+  // An update or a patch often comes in the same download as the setup.
+  const extras = await call("programs", { name }).then((found) => found.extras || [], () => []);
+  if (putting !== name || !extras.length) return;
+  byId("put-extras").replaceChildren(new Option("Choose…", ""), ...extras.map((path) => new Option(path, path)));
+  byId("put-extras-row").hidden = false;
+}
+
+function showPicked() {
+  const names = (picked?.files || []).map((path) => (picked.added ? path : fileName(path)));
+  byId("put-selection").textContent = names.length > 3 ? `${names.slice(0, 3).join(", ")} and ${names.length - 3} more` : names.join(", ");
+  byId("put-selection").hidden = !names.length || picked.added;
+  byId("put-save").disabled = !names.length;
+  byId("put-password-row").hidden = true;
+  byId("put-password").value = "";
+  if (!picked?.added) byId("put-extras").value = "";
+}
+
+async function pickForPut(directory) {
+  if (putBusy) return;
+  try {
+    const answer = await call("plugin:dialog|open", { options: { directory, multiple: !directory } });
+    const files = Array.isArray(answer) ? answer : answer ? [answer] : [];
+    if (!files.length) return;
+    picked = { files, added: false };
+    message("put-result", "");
+    byId("put-programs").hidden = true;
+    showPicked();
+  } catch (error) {
+    message("put-result", String(error), "bad");
+  }
+}
+
+function putControls(on) {
+  for (const id of ["put-files", "put-folder", "put-extras", "put-into", "put-undo"]) byId(id).disabled = !on;
+  byId("put-save").disabled = !on || !picked;
+  byId("put-cancel").hidden = on;
+  byId("put-cancel").disabled = false;
+}
+
+async function putFiles(event) {
+  event.preventDefault();
+  if (!picked || !putting || putBusy) return;
+  const name = putting;
+  putBusy = true;
+  putControls(false);
+  byId("put-programs").hidden = true;
+  message("put-result", "Copying the files into the app…");
+  try {
+    const answer = await call("put_files", { name, files: picked.files, added: picked.added, into: byId("put-into").value || null, password: byId("put-password").value || null });
+    if (answer.password) {
+      askPassword("put-password-row", "put-password", "put-result", answer.password.wrong);
+      return;
+    }
+    const { into, files, replaced, programs, warnings = [] } = answer.done;
+    const count = files === 1 ? "1 file is" : `${files} files are`;
+    message("put-result", `${count} in ${shown(into)} now${replaced ? `, ${replaced === files ? (files === 1 ? "in place of the old one" : "all in place of old ones") : `${replaced} in place of ${replaced === 1 ? "an old one" : "old ones"}`}` : ""}.${warnings.map((w) => ` ${w}.`).join("")}`, warnings.length ? "bad" : "good");
+    picked = null;
+    showPicked();
+    // An update or a patch is a program that has to run; the app's own program is started by Play.
+    const own = library?.apps.find((app) => app.name === name)?.program?.toLowerCase();
+    const others = programs.filter((path) => path.toLowerCase() !== own).slice(0, 4);
+    const each = button("Start it with the app each time…", "quiet", () => {
+      byId("put").close();
+      void openPrograms(name, null, others[0]);
+    });
+    byId("put-programs").replaceChildren(...others.map((path) => button(`Run ${fileName(path)} once`, "quiet", () => runOnce(name, path, "", "put"))), ...(others.length === 1 ? [each] : []));
+    byId("put-programs").hidden = !others.length;
+  } catch (error) {
+    message("put-result", String(error), "bad");
+  } finally {
+    putBusy = false;
+    putControls(true);
+  }
+}
+
+async function takeBack() {
+  if (putBusy || !putting) return;
+  putBusy = true;
+  putControls(false);
+  byId("put-cancel").hidden = true;
+  byId("put-programs").hidden = true;
+  try {
+    const { into, restored, removed } = await call("take_back", { name: putting });
+    message("put-result", `Everything in ${shown(into)} is as it was before (${restored} put back, ${removed} taken away).`, "good");
+  } catch (error) {
+    message("put-result", String(error), "bad");
+  } finally {
+    putBusy = false;
+    putControls(true);
+  }
+}
+
+// The saved games of an app: what it has, the ones of another app or of a copy, and a copy for the user.
+let saving = null;
+let savesBusy = false;
+
+async function openSaves(name) {
+  saving = name;
+  byId("saves-title").textContent = `Saved games of ${readable(name)}`;
+  message("saves-result", "");
+  byId("saves-undo").hidden = true;
+  const kind = library?.apps.find((app) => app.name === name)?.kind;
+  const others = (library?.apps || []).filter((app) => app.name !== name && app.kind === kind).map((app) => app.name);
+  byId("saves-from").replaceChildren(new Option("Choose…", ""), ...others.map((other) => new Option(readable(other), other)));
+  byId("saves-from-row").hidden = byId("saves-bring").hidden = !others.length;
+  byId("saves-list").hidden = true;
+  byId("saves-text").textContent = "Looking…";
+  savesControls(true);
+  show("saves");
+  await listSaves();
+}
+
+async function listSaves() {
+  const name = saving;
+  try {
+    const saves = await call("saves", { name });
+    if (saving !== name) return;
+    byId("saves-text").textContent = saves.length ? "zts found saves and settings in these folders of its sandbox:" : "It has saved nothing yet.";
+    byId("saves-list").replaceChildren(...saves.map((save) => make("li", `${save.name} · ${save.files === 1 ? "1 file" : `${save.files} files`} · ${new Date(save.changed).toLocaleDateString()}`)));
+    byId("saves-list").hidden = !saves.length;
+    byId("saves-out").hidden = !saves.length;
+  } catch (error) {
+    if (saving !== name) return;
+    byId("saves-text").textContent = String(error);
+    byId("saves-out").hidden = true;
+  }
+}
+
+function savesControls(on) {
+  for (const id of ["saves-from", "saves-out", "saves-back", "saves-undo"]) byId(id).disabled = !on;
+  byId("saves-bring").disabled = !on || !byId("saves-from").value;
+}
+
+// Runs `work` for the app of the dialog and shows what it answers.
+async function withSaves(doing, work) {
+  if (savesBusy || !saving) return;
+  savesBusy = true;
+  savesControls(false);
+  message("saves-result", doing);
+  try {
+    message("saves-result", await work(saving), "good");
+    await listSaves();
+  } catch (error) {
+    message("saves-result", String(error), "bad");
+  } finally {
+    savesBusy = false;
+    savesControls(true);
+  }
+}
+
+function bringSaves(from) {
+  return withSaves("Copying the saves…", async (name) => {
+    const { files, replaced } = await call("bring_saves", { name, from });
+    byId("saves-undo").hidden = false;
+    return `${files === 1 ? "1 file was" : `${files} files were`} copied into ${readable(name)}${replaced ? `, ${replaced} in place of its own` : ""}.`;
+  });
+}
+
+async function chooseSavesFolder(use) {
+  if (savesBusy) return;
+  try {
+    const folder = await call("plugin:dialog|open", { options: { directory: true, multiple: false } });
+    if (folder) await use(folder);
+  } catch (error) {
+    message("saves-result", String(error), "bad");
+  }
+}
+
+function copySavesTo(to) {
+  return withSaves("Copying the saves…", async (name) => {
+    const copied = await call("copy_saves", { name, to });
+    return `${copied.files === 1 ? "1 file is" : `${copied.files} files are`} in ${copied.to} now.`;
+  });
+}
+
+function undoSaves() {
+  return withSaves("Taking them back…", async (name) => {
+    await call("take_back", { name });
+    byId("saves-undo").hidden = true;
+    return "The app's own saves are back.";
+  });
 }
 
 // What was offered after a run is remembered, so a title that is no installer by its name is not asked about again
@@ -596,14 +1160,51 @@ async function openSettings(name) {
     byId("set-window").checked = now.window;
     byId("set-fullscreen").checked = now.fullscreen;
     byId("set-sound").checked = now.sound;
+    byId("set-controller").checked = now.controller;
     const size = `${now.width}x${now.height}`;
     fillSelect("set-size", (SIZES.includes(size) ? SIZES : [size, ...SIZES]).map((s) => [s, s.replace("x", " × ")]), size);
     const cards = now.cards.map((card) => [card.id, `${card.maker}${card.main ? " (main card)" : ""}`]);
     if (now.gpu === "custom") cards.push(["custom", "As written in the app's profile"]);
     fillSelect("set-gpu", [...cards, ["off", "None: draw in software (slow in 3D)"]], now.gpu);
+    byId("set-dxvk").checked = now.dxvk !== false;
+    byId("set-dxvk-row").hidden = now.dxvk === null;
+    showDxvk(now.dxvk_there);
+    fillSelect("set-language", now.languages.map((language) => [language.id, language.name]), now.language);
+    byId("set-language-row").hidden = now.language === null;
     byId("settings-form").hidden = false;
   } catch (error) {
     message("settings-error", String(error), "bad");
+  }
+}
+
+// What is missing for fast 3D and where to get it: zts downloads nothing.
+function showDxvk(there) {
+  dxvk = there;
+  const missing = [];
+  if (!there.dx11) missing.push("dxvk-….tar.gz from github.com/doitsujin/dxvk/releases");
+  if (!there.dx12) missing.push("vkd3d-proton-….tar.zst from github.com/HansKristian-Work/vkd3d-proton/releases");
+  byId("dxvk-how").textContent = `zts does not have ${there.dx11 ? "the part for DirectX 12" : "DXVK"} yet. Download ${missing.join(" and ")}, once for all apps.`;
+  offerDxvk();
+}
+
+function offerDxvk() {
+  const row = byId("set-dxvk-row");
+  byId("dxvk-get").hidden = row.hidden || !byId("set-dxvk").checked || byId("set-gpu").value === "off" || (dxvk.dx11 && dxvk.dx12);
+}
+
+async function takeDxvk() {
+  try {
+    const answer = await call("plugin:dialog|open", { options: { directory: false, multiple: true } });
+    const files = Array.isArray(answer) ? answer : answer ? [answer] : [];
+    if (!files.length) return;
+    byId("dxvk-take").disabled = true;
+    message("settings-error", "Unpacking…");
+    showDxvk(await call("take_dxvk", { files }));
+    message("settings-error", dxvk.dx11 && dxvk.dx12 ? "DXVK is ready, for all apps." : "That was one of the two. The other one is still missing.", "good");
+  } catch (error) {
+    message("settings-error", String(error), "bad");
+  } finally {
+    byId("dxvk-take").disabled = false;
   }
 }
 
@@ -623,7 +1224,10 @@ async function saveSettings(event) {
         height,
         fullscreen: byId("set-fullscreen").checked,
         sound: byId("set-sound").checked,
+        controller: byId("set-controller").checked,
         gpu: byId("set-gpu").value,
+        dxvk: byId("set-dxvk-row").hidden ? null : byId("set-dxvk").checked,
+        language: byId("set-language-row").hidden ? null : byId("set-language").value,
       },
     });
     byId("settings").close();
@@ -639,7 +1243,38 @@ function askRemove(name) {
   byId("remove-title").textContent = `Remove ${readable(name)}?`;
   message("remove-error", "");
   byId("remove-confirm").disabled = false;
+  byId("remove-room").hidden = true;
   show("remove");
+  call("room", { name }).then((room) => {
+    if (removing !== name) return;
+    byId("remove-room").textContent = `This frees ${readableSize(room.added + room.written)}.`;
+    byId("remove-room").hidden = false;
+  }, () => {});
+}
+
+function askFree(app) {
+  freeing = app.name;
+  byId("free-title").textContent = `Free ${readableSize(app.spare)}?`;
+  message("free-error", "");
+  byId("free-confirm").disabled = false;
+  show("free");
+}
+
+async function confirmFree() {
+  const name = freeing;
+  if (!name) return;
+  byId("free-confirm").disabled = true;
+  try {
+    const freed = await call("free", { name });
+    byId("free").close();
+    message("notice", `${freed} freed. ${readable(name)} plays as before.`, "good");
+  } catch (error) {
+    message("free-error", String(error), "bad");
+  } finally {
+    byId("free-confirm").disabled = false;
+    await refreshLibrary();
+    renderLibrary();
+  }
 }
 
 async function confirmRemove() {
@@ -717,26 +1352,96 @@ async function quit(stopApps) {
 }
 
 for (const control of document.querySelectorAll("[data-dismiss]")) {
-  control.addEventListener("click", () => byId(control.dataset.dismiss).close());
+  control.addEventListener("click", () => {
+    if (control.dataset.dismiss !== "edit" || mayLeaveText()) byId(control.dataset.dismiss).close();
+  });
 }
 byId("open-import").addEventListener("click", () => show("import"));
 byId("pick-file").addEventListener("click", () => pick(false));
 byId("pick-folder").addEventListener("click", () => pick(true));
 byId("import-form").addEventListener("submit", addApp);
-byId("cancel-add").addEventListener("click", cancelAdd);
+byId("cancel-add").addEventListener("click", () => cancelWork("cancel-add", "import-result"));
+byId("unpack-form").addEventListener("submit", unpackSource);
+byId("cancel-unpack").addEventListener("click", () => cancelWork("cancel-unpack", "import-result"));
+byId("import").addEventListener("close", closedImport);
+byId("put-files").addEventListener("click", () => pickForPut(false));
+byId("put-folder").addEventListener("click", () => pickForPut(true));
+byId("put-extras").addEventListener("change", (event) => {
+  picked = event.target.value ? { files: [event.target.value], added: true } : null;
+  message("put-result", "");
+  byId("put-programs").hidden = true;
+  showPicked();
+});
+byId("put-form").addEventListener("submit", putFiles);
+byId("put-cancel").addEventListener("click", () => cancelWork("put-cancel", "put-result"));
+byId("put-undo").addEventListener("click", takeBack);
+byId("put-saves").addEventListener("click", () => {
+  if (putBusy) return;
+  byId("put").close();
+  openSaves(putting);
+});
+byId("put-edit").addEventListener("click", () => {
+  if (putBusy) return;
+  byId("put").close();
+  openEdit(putting);
+});
+byId("edit-form").addEventListener("submit", saveText);
+byId("edit-undo").addEventListener("click", undoText);
+byId("edit-text").addEventListener("input", () => {
+  warnedOfText = false;
+  editControls(true);
+});
+byId("edit-file").addEventListener("change", () => {
+  if (!mayLeaveText()) {
+    byId("edit-file").value = editing.file;
+    return;
+  }
+  message("edit-result", "");
+  void openText();
+});
+byId("edit").addEventListener("cancel", (event) => {
+  if (!mayLeaveText()) event.preventDefault();
+});
+byId("edit").addEventListener("close", () => {
+  editing = null;
+});
+byId("remove-saves").addEventListener("click", () => {
+  if (!removing || busy.has(removing)) return;
+  byId("remove").close();
+  openSaves(removing);
+});
+byId("saves-form").addEventListener("submit", (event) => {
+  event.preventDefault();
+  if (byId("saves-from").value) bringSaves(byId("saves-from").value);
+});
+byId("saves-from").addEventListener("change", () => savesControls(true));
+byId("saves-out").addEventListener("click", () => chooseSavesFolder(copySavesTo));
+byId("saves-back").addEventListener("click", () => chooseSavesFolder(bringSaves));
+byId("saves-undo").addEventListener("click", undoSaves);
 byId("app-executable").addEventListener("input", matchPlatform);
 byId("start-choices").addEventListener("change", pickStart);
 byId("app-whole-folder").addEventListener("change", (event) => {
   const whole = selected?.whole_folder;
   if (whole) void selectSource(whole.file, !event.target.checked, true);
 });
+byId("find").addEventListener("input", renderLibrary);
 byId("open-alerts").addEventListener("click", () => openAlerts());
 byId("protection").addEventListener("click", () => show("readiness"));
 byId("recheck").addEventListener("click", checkProtection);
 byId("drive").addEventListener("change", chooseDrive);
 byId("remove-confirm").addEventListener("click", confirmRemove);
+byId("free-confirm").addEventListener("click", confirmFree);
 byId("programs-form").addEventListener("submit", savePrograms);
+byId("program-choices").addEventListener("change", pickProgram);
+byId("programs-once").addEventListener("click", () => {
+  const choice = document.querySelector('input[name="program"]:checked');
+  if (choosing && choice) void runOnce(choosing, choice.value || playsNow.added, byId("program-options").value, "programs");
+});
 byId("settings-form").addEventListener("submit", saveSettings);
+byId("set-dxvk").addEventListener("change", offerDxvk);
+byId("set-gpu").addEventListener("change", offerDxvk);
+byId("dxvk-take").addEventListener("click", takeDxvk);
+byId("make-shortcut").addEventListener("click", makeShortcut);
 byId("stop-quit").addEventListener("click", () => quit(true));
 byId("close-only").addEventListener("click", () => quit(false));
 
@@ -744,18 +1449,37 @@ byId("close-only").addEventListener("click", () => quit(false));
 // the Add flow with that file exactly as if it had been dropped on the window; nothing is added until Add is pressed.
 async function openStartupTarget() {
   try {
-    const path = await call("initial_target");
-    if (typeof path === "string" && path) await selectSource(path);
+    await asked(await call("initial_target"));
   } catch (error) {
     message("notice", String(error), "bad");
+  }
+}
+
+// What this start or a later one asked for: `{ open }`, `{ play }`, `{ notice }`, or only to come to the front.
+async function asked(request) {
+  if (request?.notice) message("notice", request.notice, "bad");
+  else if (request?.open) await selectSource(request.open);
+  else if (request?.play) await playAsked(request.play);
+}
+
+// The shortcut of an app was opened: Play, as soon as zts knows whether it may.
+async function playAsked(name) {
+  for (let tries = 0; tries < 240 && !(library && readiness); tries++) await new Promise((done) => setTimeout(done, 250));
+  if (!library?.apps.some((app) => app.name === name)) {
+    message("notice", `${readable(name)} is not among your apps${library?.apps.length ? " here" : ""}. If you removed it, delete its shortcut too.`, "bad");
+  } else if (!readiness?.ready) {
+    show("readiness");
+  } else if (!library.pending.includes(name) && !library.instances.some((instance) => instance.app === name && instance.state !== "stale")) {
+    showCard(name);
+    await action(name, "play", { name, quiet: false });
   }
 }
 
 if (bridge) {
   bridge.event.listen("zts-adding", ({ payload }) => showProgress(payload)).catch(() => {});
   bridge.event.listen("zts-import", ({ payload }) => selectSource(payload)).catch((error) => message("notice", String(error), "bad"));
-  // A later "Run in zts" whose argument could not be taken (see `zts_ui::single`) says why here.
-  bridge.event.listen("zts-notice", ({ payload }) => message("notice", String(payload), "bad")).catch((error) => message("notice", String(error), "bad"));
+  // A later start ("Run in zts", the shortcut of an app) hands what it was asked for to this window (see `zts_ui::single`).
+  bridge.event.listen("zts-asked", ({ payload }) => asked(payload)).catch((error) => message("notice", String(error), "bad"));
   bridge.event.listen("zts-close", () => {
     if (!quitBusy) message("quit-error", "");
     show("quit");

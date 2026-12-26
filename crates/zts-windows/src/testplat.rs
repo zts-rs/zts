@@ -204,6 +204,8 @@ pub struct TestState {
     pub basic_graphics: bool,
     /// Beside C: an NTFS drive D:, a USB stick E: and an exFAT drive F:.
     pub more_drives: bool,
+    /// Two disc drives: G: with a disc in it, and H: without one.
+    pub disc_drives: bool,
     /// The drive that titles and boxes are on; none means C:.
     pub store_drive: Option<char>,
     /// Someone else made the store.
@@ -279,6 +281,8 @@ pub struct TestState {
     pub fail_exit_code: bool,
     /// What the title ends with.
     pub ends_with: i32,
+    /// A started program whose path ends so does not end by itself.
+    pub stays: Option<String>,
     /// While the probe runs, a host client sends this request over the control pipe and waits up to 1 s for the
     /// answer (what the real pipe server does with its own timeout); the answer, if any, goes to `probe_time_reply`.
     pub request_during_probe: Option<crate::pipe::PipeRequest>,
@@ -637,6 +641,10 @@ impl Platform for TestPlatform {
         if self.with(|s| s.more_drives) {
             volumes.extend([volume(6, 'F', VolumeKind::Fixed, "exFAT"), volume(5, 'E', VolumeKind::Removable, "NTFS"), volume(4, 'D', VolumeKind::Fixed, "NTFS")]);
         }
+        if self.with(|s| s.disc_drives) {
+            let drive = |n: u32, letter, fs_name| Volume { device: format!("\\Device\\CdRom{n}"), ..volume(20 + n, letter, VolumeKind::CdRom, fs_name) };
+            volumes.extend([drive(0, 'H', ""), drive(1, 'G', "CDFS")]);
+        }
         Ok(HostInfo {
             user: USER.into(),
             sid: SID.into(),
@@ -705,6 +713,7 @@ impl Platform for TestPlatform {
             *n
         };
         self.sys.spawn(pid, Some(&spec.box_name), 2);
+        self.sys.with(|s| s.images.insert(pid, spec.exe.clone()));
         let created = self.sys.proc(pid).unwrap().created;
         self.with(|s| s.launches.push(spec.clone()));
         if let (Some(req), Some(tx)) = self.with(|s| (s.request_during_launch, s.control_tx.clone())) {
@@ -716,6 +725,9 @@ impl Platform for TestPlatform {
         let game = self.game.lock().unwrap().clone();
         if let Some(g) = game {
             g(&GameView { plat: self, spec });
+        }
+        if self.with(|s| s.stays.as_ref().is_some_and(|end| spec.exe.ends_with(end.as_str()))) {
+            return Ok(ProcId { pid, created });
         }
         // The title runs until released (if held), then exits.
         let hold = self.with(|s| s.hold.clone());

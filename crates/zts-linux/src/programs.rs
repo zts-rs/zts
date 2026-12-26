@@ -10,7 +10,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use zts_core::programs::{is_program_name, is_skipped_folder, MAX_DEPTH, MAX_ENTRIES, MAX_FOUND};
+use zts_core::programs::{is_offered, is_skipped_folder, MAX_DEPTH, MAX_ENTRIES, MAX_FOUND};
 
 /// The prefix's drive C, below the title's home.
 pub const DRIVE_C: &str = ".wine/drive_c";
@@ -54,7 +54,7 @@ pub fn find_all(home: &Path, changes: &Path) -> Vec<String> {
 
 /// `named`: what the title calls `root`.
 fn find_below(root: &Path, named: &str, skips: impl Fn(&[String]) -> bool) -> Vec<String> {
-    let found = walk(root, skips, |_, name| is_program_name(name));
+    let found = walk(root, skips, |_, name| is_offered(name));
     // A name Windows could not have (Wine shows it mangled) cannot be chosen, so it is not offered either.
     found.into_iter().map(|p| format!("{named}\\{}", p.join("\\"))).filter(|p| zts_core::profile::validate_windows_program(p).is_ok()).collect()
 }
@@ -89,7 +89,7 @@ pub(crate) fn walk(root: &Path, skips: impl Fn(&[String]) -> bool, wanted: impl 
 }
 
 /// Every part of `below` under `root` is a real folder (no link).
-fn real_folder(root: &Path, below: &str) -> bool {
+pub(crate) fn real_folder(root: &Path, below: &str) -> bool {
     let mut at = root.to_path_buf();
     Path::new(below).components().all(|c| {
         at.push(c);
@@ -218,11 +218,13 @@ mod tests {
             "Games/Other/other.EXE",
             "users/player/AppData/Local/Programs/Tool/tool.exe",
             "Games/Other/data.pak",
+            "Games/Other/Play Other.bat",
         ]);
         assert_eq!(
             find(&h.0),
             [
                 "C:\\Games\\Other\\other.EXE",
+                "C:\\Games\\Other\\Play Other.bat",
                 "C:\\Program Files (x86)\\Game\\bin\\Game.exe",
                 "C:\\users\\player\\AppData\\Local\\Programs\\Tool\\tool.exe",
             ]
@@ -241,6 +243,7 @@ mod tests {
             "users/player/AppData/Local/Temp/is-1.tmp/setup.exe",
             "Games/G/unins000.exe",
             "Games/G/_CommonRedist/any.exe",
+            "Games/G/Verify files.bat",
         ]);
         assert_eq!(find(&h.0), Vec::<String>::new());
     }

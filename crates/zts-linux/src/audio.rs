@@ -154,8 +154,8 @@ struct Stream {
 }
 
 impl Stream {
-    fn start(player: Option<Command>, pipe: File, format: Format) -> io::Result<Stream> {
-        let theirs = pipe.try_clone()?;
+    /// `theirs`: the end of `pipe` that the player reads.
+    fn start(player: Option<Command>, pipe: File, theirs: File, format: Format) -> io::Result<Stream> {
         let player = player.and_then(|mut p| p.stdin(Stdio::from(theirs)).stdout(Stdio::null()).stderr(Stdio::null()).spawn().ok());
         Ok(Stream { pipe, player, bytes_a_second: format.bytes_a_second(), unheard: None })
     }
@@ -241,12 +241,20 @@ impl AudioRelay {
     }
 
     fn start_with(player: Option<Command>, fifo: &Path, format: Format) -> io::Result<AudioRelay> {
-        let mut stream = Stream::start(player, OpenOptions::new().read(true).write(true).open(fifo)?, format)?;
+        let mut stream = Self::stream(player, fifo, format)?;
         let worker = Worker::start(move || {
             std::thread::sleep(LOOK);
             stream.goes_on()
         })?;
         Ok(AudioRelay { _worker: worker })
+    }
+
+    fn stream(player: Option<Command>, fifo: &Path, format: Format) -> io::Result<Stream> {
+        let pipe = OpenOptions::new().read(true).write(true).open(fifo)?;
+        // Only for reading: if zts is killed, the player hears the end once the app is gone too. With `pipe` itself it
+        // would be a writer of its own and wait for ever.
+        let theirs = OpenOptions::new().read(true).open(fifo)?;
+        Stream::start(player, pipe, theirs, format)
     }
 
     pub fn stop(self) {
@@ -305,7 +313,8 @@ impl StreamServer {
         if !std::os::unix::fs::FileTypeExt::is_fifo(&pipe.metadata().ok()?.file_type()) || !readable(&pipe) {
             return None;
         }
-        let stream = Stream::start(player(format), pipe, format).ok()?;
+        let theirs = pipe.try_clone().ok()?;
+        let stream = Stream::start(player(format), pipe, theirs, format).ok()?;
         let _ = s.write_all(b"K");
         Some(stream)
     }
@@ -362,6 +371,30 @@ mod tests {
         c
     }
 
+    /// zts can be ended without a chance to clean up (`kill -9`, out of memory). Its player must not stay behind for ever.
+    #[test]
+    fn the_player_ends_when_zts_and_the_app_are_gone() {
+        let dir = std::env::temp_dir().join(format!("zts-orphan-{}", zts_core::canary::random_token()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fifo = dir.join("a.fifo");
+        create_fifo(&fifo).unwrap();
+        let mut stream = AudioRelay::stream(Some(shell("exec cat > /dev/null")), &fifo, STEREO).unwrap();
+        let mut player = stream.player.take().unwrap();
+        let mut app = OpenOptions::new().write(true).open(&fifo).unwrap();
+        app.write_all(&[0; 64]).unwrap();
+        drop(stream);
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(player.try_wait().unwrap().is_none(), "the app still has its sound");
+        drop(app);
+        let ended = (0..200).any(|_| {
+            std::thread::sleep(Duration::from_millis(10));
+            player.try_wait().unwrap().is_some()
+        });
+        let _ = player.kill();
+        assert!(ended);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     fn player_that_says_its_number(dir: &Path) -> Option<Command> {
         Some(shell(&format!("echo $$ > '{0}/n'; mv '{0}/n' '{0}/number'; exec cat > /dev/null", dir.display())))
     }
@@ -402,7 +435,8 @@ mod tests {
         let slow = Format { rate: 4000, channels: 1, sample: Sample::S16 };
         for player in [None, Some(shell("exit 1"))] {
             let (theirs, mut ours) = io::pipe().unwrap();
-            let mut stream = Stream::start(player, File::from(std::os::fd::OwnedFd::from(theirs)), slow).unwrap();
+            let pipe = File::from(std::os::fd::OwnedFd::from(theirs));
+            let mut stream = Stream::start(player, pipe.try_clone().unwrap(), pipe, slow).unwrap();
             ours.write_all(&[0; 4000]).unwrap();
             let began = std::time::Instant::now();
             let mut left = 4000;

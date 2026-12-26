@@ -12,17 +12,21 @@
     - the programs in the install folder;
     - Sandboxie-Plus, the version zts is tested with: the installer from its GitHub release, run only if its SHA-256 is
       the one written in this script. One that is already there stays as it is;
+    - 7-Zip's 7z.exe and 7z.dll, for the .rar and .7z archives games are downloaded in, unless this PC has 7-Zip: taken
+      out of the installer of its GitHub release (SHA-256 checked, never run) into the folder 7-Zip of the install folder.
+      7-Zip is free software under the GNU LGPL and other licenses, see License.txt there and https://www.7-zip.org;
     - your account's membership in Performance Log Users, which Windows applies at the next sign-in;
     - the zts store C:\zts\<your SID>, open to you, the system and the administrators.
-  -SkipSetup leaves out the last three.
+  -SkipSetup leaves out all but the programs.
 
   While an app runs, Sandboxie's control program runs too, hidden in the tray: the monitoring needs it. At its first start
   it would ask to add settings for other programs to every sandbox. The setup turns that question off for your account.
 
   Copies zts.exe, zts-probe.exe, zts-ui.exe and zts.ico into the install folder, adds that folder to the
   user PATH, creates a Desktop and a Start menu shortcut for zts-ui.exe, and registers the per-user Explorer
-  entry "Run in zts" for .exe files and folders (HKCU\Software\Classes\exefile\shell\RunInZts and
-  HKCU\Software\Classes\Directory\shell\RunInZts, command
+  entry "Run in zts" for .exe files, folders and .zip, .rar, .7z, .iso and .msi files
+  (HKCU\Software\Classes\exefile\shell\RunInZts, HKCU\Software\Classes\Directory\shell\RunInZts and
+  HKCU\Software\Classes\SystemFileAssociations\<.zip ...>\shell\RunInZts, command
   "<folder>\zts-ui.exe" "%1").
 
   C:\Program Files is writable only by administrators, and that is also why a program there cannot be replaced by an
@@ -61,7 +65,7 @@
   Where to install. Default: C:\Program Files\zts (the Program Files folder of this Windows).
 
 .PARAMETER SkipSetup
-  Install the files, the PATH entry, the shortcuts and the Explorer entry only: no Sandboxie-Plus, group or store.
+  Install the files, the PATH entry, the shortcuts and the Explorer entry only: no Sandboxie-Plus, 7-Zip, group or store.
 
 .PARAMETER AppUser
   The SID of the account that will run apps (it gets the group membership and the store). Default: the account that starts
@@ -90,9 +94,13 @@ $required = @('zts.exe', 'zts-probe.exe', 'zts-ui.exe', 'zts.ico')
 $sandboxieVersion = '1.19.2'
 $sandboxieUrl = 'https://github.com/sandboxie-plus/Sandboxie/releases/download/v1.19.2/Sandboxie-Plus-x64-v1.19.2.exe'
 $sandboxieSha256 = '5ae95088171a4b57fc0263add36a576e3218abc2ab2e93197d82b84f2892773d'
+$sevenZipVersion = '26.06'
+$sevenZipUrl = 'https://github.com/ip7z/7zip/releases/download/26.06/7z2606-x64.exe'
+$sevenZipSha256 = '9b697f65ecc2d9b0152f5ee96d72dde522a7827690349d9307935dacf40f42ec'
+$sevenZipFiles = @('7z.exe', '7z.dll', 'License.txt')
 $traceGroup = 'S-1-5-32-559'   # Performance Log Users
-# "Run in zts" for .exe files and for folders (a multi-file game is added as its folder).
-$classesKeys = @('Software\Classes\exefile\shell\RunInZts', 'Software\Classes\Directory\shell\RunInZts')
+# "Run in zts" for .exe files, for folders (a multi-file game is added as its folder) and for what games are downloaded in.
+$classesKeys = @('Software\Classes\exefile\shell\RunInZts', 'Software\Classes\Directory\shell\RunInZts') + @('.zip', '.rar', '.7z', '.iso', '.msi' | ForEach-Object { "Software\Classes\SystemFileAssociations\$_\shell\RunInZts" })
 
 # The folder zts is installed INTO also goes on the PATH: `;` would split it into several entries and `%` would be
 # expanded there, so neither is allowed in it. The folder the files are read FROM is only ever read.
@@ -435,6 +443,38 @@ function Install-Sandboxie {
     return "installed ($sandboxieVersion); its driver starts at the next restart"
 }
 
+# What takes .rar and .7z archives apart, unless the PC has it. The installer of 7-Zip is not run: Windows' own tar.exe
+# takes the three files out of it. Without them zts works, only those archives do not, so nothing here is an error.
+function Install-SevenZip {
+    $key = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('SOFTWARE\7-Zip')
+    $theirs = $null
+    if ($key) { try { $theirs = $key.GetValue('Path') } finally { $key.Close() } }
+    if ($theirs -and (Test-Path -LiteralPath (Join-Path $theirs '7z.exe') -PathType Leaf)) { return 'already installed' }
+    $to = Join-Path $InstallDir '7-Zip'
+    $exe = Join-Path $to '7z.exe'
+    if ((Test-Path -LiteralPath $exe -PathType Leaf) -and ((Get-Item -LiteralPath $exe).VersionInfo.FileVersion -eq $sevenZipVersion)) { return "already there ($sevenZipVersion)" }
+    $dir = Join-Path $InstallDir ('setup-' + [Guid]::NewGuid().ToString('N'))
+    try {
+        New-Item -ItemType Directory -Path $dir | Out-Null
+        $setup = Join-Path $dir '7-Zip.exe'
+        [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+        $ProgressPreference = 'SilentlyContinue'
+        Invoke-WebRequest -UseBasicParsing -Uri $sevenZipUrl -OutFile $setup
+        $hash = (Get-FileHash -LiteralPath $setup -Algorithm SHA256).Hash
+        if ($hash -ine $sevenZipSha256) { throw "the download is not the expected file (SHA-256 $hash)" }
+        & "$env:SystemRoot\System32\tar.exe" -xf $setup -C $dir @sevenZipFiles
+        if ($LASTEXITCODE -ne 0) { throw "tar.exe could not take it apart (code $LASTEXITCODE)" }
+        Assert-SafeInstallLocation $to $sevenZipFiles
+        New-Item -ItemType Directory -Force -Path $to | Out-Null
+        foreach ($name in $sevenZipFiles) { Copy-Item -LiteralPath (Join-Path $dir $name) -Destination (Join-Path $to $name) -Force }
+        return "$sevenZipVersion, for .rar and .7z archives (free software, www.7-zip.org)"
+    } catch {
+        return ('NOT there (' + $_.Exception.Message + '). zts opens .zip archives without it; for .rar and .7z run this again, or install 7-Zip from www.7-zip.org')
+    } finally {
+        Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
 # Sandboxie's control program (it comes up with the first app) opens its "Software Compatibility" window once, which offers
 # to open every sandbox, those of zts too, for other programs. Sandboxie writes a UserSettings_* value into the section of
 # the account that asks, so this runs as the user.
@@ -521,10 +561,11 @@ function Install-Machine {
     if ($SkipSetup) { return }
     & (Join-Path $InstallDir 'zts.exe') --version | Out-Null
     if ($LASTEXITCODE -ne 0) { throw "zts.exe is installed but does not start on this PC (code $LASTEXITCODE)." }
-    # The download is last: a store or an account that cannot be used is found before it.
+    # The downloads are last: a store or an account that cannot be used is found before it.
     Write-Host "  Store:      $(Initialize-Store $AppUser)"
     Write-Host "  Account:    $(Add-TraceGroupMember $AppUser)"
     Write-Host "  Sandboxie:  $(Install-Sandboxie)"
+    Write-Host "  7-Zip:      $(Install-SevenZip)"
 }
 
 # Runs this script again with administrator rights, in a window of its own, and waits for it.
@@ -617,7 +658,7 @@ try {
     Write-Host ('  PATH:       ' + $(if ($pathAdded) { 'added to your user PATH (open a new terminal to use `zts`)' } else { 'already on your user PATH' }))
     Write-Host "  Shortcuts:  $desktopLink"
     Write-Host "              $menuLink"
-    Write-Host '  Explorer:   right-click an .exe or a game folder and choose "Run in zts"'
+    Write-Host '  Explorer:   right-click an .exe, a game folder or an archive and choose "Run in zts"'
 
     $me = [Security.Principal.WindowsIdentity]::GetCurrent().Name
     $desktopUser = Get-DesktopUser

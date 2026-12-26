@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use crate::error::{Result, ZtsError};
 use crate::hash::is_sha256_hex;
 use crate::policy::Action;
+use crate::programs::WindowsFile;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -25,6 +26,8 @@ pub struct Profile {
     pub audio: AudioSection,
     #[serde(default)]
     pub gpu: GpuSection,
+    #[serde(default, skip_serializing_if = "InputSection::is_default")]
+    pub input: InputSection,
     #[serde(default)]
     pub policy: PolicySection,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -72,6 +75,53 @@ pub struct AppSection {
     /// change its own files, and the program runs in the same box as they do.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub program: Option<String>,
+    /// Arguments of `program`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub program_args: Vec<String>,
+    /// A second program that is started with that one, in the same box, and closed when it has ended: a trainer, a mod
+    /// loader, a stand-in for a server. One of the added files (`tools/trainer.exe`), or an absolute path as `program` is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub beside: Option<String>,
+    /// The language of the Windows it finds (`ja_JP`; see [`crate::language`]), for a Windows title on Linux. Not set:
+    /// English.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
+}
+
+impl AppSection {
+    /// What a run starts: `program`, or the added file.
+    pub fn started(&self) -> &str {
+        self.program.as_ref().unwrap_or(&self.executable)
+    }
+
+    fn starts(&self, program: &str) -> bool {
+        if self.kind == AppKind::Windows { self.started().eq_ignore_ascii_case(program) } else { self.started() == program }
+    }
+
+    /// What a run starts has changed: it is not started a second time beside itself.
+    pub(crate) fn once_is_enough(&mut self) {
+        if self.beside.as_ref().is_some_and(|beside| self.starts(beside)) {
+            self.beside = None;
+        }
+    }
+
+    /// The arguments of what a run starts.
+    pub fn started_args(&self) -> &Vec<String> {
+        if self.program.is_some() { &self.program_args } else { &self.args }
+    }
+
+    pub fn set_started_args(&mut self, args: Vec<String>) {
+        *(if self.program.is_some() { &mut self.program_args } else { &mut self.args }) = args;
+    }
+
+    /// Makes `program` (one in the title's box) what a run starts, or the added file again. Arguments are of one program.
+    pub fn start_program(&mut self, program: Option<String>) {
+        if program.is_some() && self.program != program {
+            self.program_args.clear();
+        }
+        self.program = program;
+        self.once_is_enough();
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -228,13 +278,45 @@ pub enum GpuMode {
     Allowlist,
 }
 
-#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GpuSection {
     #[serde(default)]
     pub mode: GpuMode,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub devices: Vec<String>,
+    /// A Windows app draws with DXVK where a card is allowed and zts has it (see [`crate::dxvk`]), not with Wine's own.
+    #[serde(default = "yes", skip_serializing_if = "is_yes")]
+    pub dxvk: bool,
+}
+
+fn yes() -> bool {
+    true
+}
+fn is_yes(on: &bool) -> bool {
+    *on
+}
+
+impl Default for GpuSection {
+    fn default() -> Self {
+        GpuSection { mode: GpuMode::default(), devices: Vec::new(), dxvk: true }
+    }
+}
+
+/// What the title gets from the user's hands besides its own window (Linux).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InputSection {
+    /// The game controllers that are connected when it starts, to look at only. Never a keyboard or a mouse: those would
+    /// tell it what is typed in other windows.
+    #[serde(default)]
+    pub controllers: bool,
+}
+
+impl InputSection {
+    pub fn is_default(&self) -> bool {
+        *self == InputSection::default()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -358,12 +440,16 @@ impl Profile {
                 executable: executable.to_string(),
                 sha256: sha256.to_string(),
                 args: Vec::new(),
+                program_args: Vec::new(),
+                beside: None,
+                language: None,
                 program: None,
             },
             sandbox: SandboxSection::default(),
             display: DisplaySection::default(),
             audio: AudioSection::default(),
             gpu: GpuSection::default(),
+            input: InputSection::default(),
             policy: PolicySection::default(),
             mods: Vec::new(),
             windows: WindowsSection::default(),
@@ -397,7 +483,7 @@ impl Profile {
         if let Err(e) = validate_relative_path(&self.app.executable) {
             errs.push(format!("app.executable: {e}"));
         }
-        if self.app.kind == AppKind::Windows && crate::programs::windows_file(&self.app.executable).is_none() {
+        if self.app.kind == AppKind::Windows && !crate::programs::runs_once(&self.app.executable) {
             errs.push("app.executable: windows apps must point at a .exe, .msi, .bat or .cmd file".into());
         }
         if let Some(p) = &self.app.program {
@@ -409,10 +495,32 @@ impl Profile {
                 errs.push(format!("app.program: {e}"));
             }
         }
+        if let Some(p) = &self.app.beside {
+            let place = match (crate::programs::is_in_the_box(p), self.app.kind) {
+                (true, AppKind::Windows) => validate_windows_path(p),
+                (true, AppKind::Linux) => validate_absolute_path(p),
+                (false, _) => validate_relative_path(p),
+            };
+            let runs = |name: &str| matches!(crate::programs::windows_file(name), Some(WindowsFile::Program | WindowsFile::Script));
+            if let Err(e) = place {
+                errs.push(format!("app.beside: {e}"));
+            } else if self.app.kind == AppKind::Windows && !runs(p) {
+                errs.push("app.beside: must name an .exe, .bat or .cmd".into());
+            } else if self.app.starts(p) {
+                errs.push("app.beside: is what the app starts already".into());
+            }
+        }
+        if let Some(l) = &self.app.language {
+            if self.app.kind != AppKind::Windows {
+                errs.push("app.language: is for Windows apps".into());
+            } else if !crate::language::LANGUAGES.iter().any(|known| known.id == l) {
+                errs.push(format!("app.language: {l:?} is not one zts knows (ja_JP, for example)"));
+            }
+        }
         if !is_sha256_hex(&self.app.sha256) {
             errs.push("app.sha256: must be 64 lowercase hex characters".into());
         }
-        for (i, a) in self.app.args.iter().enumerate() {
+        for (i, a) in self.app.args.iter().chain(&self.app.program_args).enumerate() {
             if a.contains('\0') {
                 errs.push(format!("app.args[{i}]: contains NUL"));
             }
@@ -496,7 +604,7 @@ impl Profile {
         }
         for p in &self.policy.exec_allow {
             if let Err(e) = validate_posix_absolute_path(p) {
-                errs.push(format!("policy.exec_allow: {p:?}: {e}"));
+                errs.push(format!("policy.exec_allow: {}: {e}", crate::quoted(p)));
             }
         }
         for p in &self.policy.windows.exec_allow {
@@ -505,7 +613,7 @@ impl Profile {
                 None => validate_windows_path(p),
             };
             if let Err(e) = r {
-                errs.push(format!("policy.windows.exec_allow: {p:?}: {e} (use an absolute drive path or {{app}}\\<relative path>)"));
+                errs.push(format!("policy.windows.exec_allow: {}: {e} (use an absolute drive path or {{app}}\\<relative path>)", crate::quoted(p)));
             }
         }
 
@@ -728,11 +836,11 @@ pub fn validate_windows_path(p: &str) -> std::result::Result<(), String> {
     validate_windows_components(&p[3..])
 }
 
-/// An absolute Windows path that names an `.exe`.
+/// An absolute Windows path that names what Windows can start, or entries for its registry.
 pub fn validate_windows_program(p: &str) -> std::result::Result<(), String> {
     validate_windows_path(p)?;
-    if !p.to_ascii_lowercase().ends_with(".exe") {
-        return Err("must name an .exe".into());
+    if !crate::programs::runs_once(p) {
+        return Err("must name an .exe, .msi, .bat or .cmd".into());
     }
     Ok(())
 }
@@ -824,6 +932,49 @@ sha256 = "{SHA}"
     }
 
     #[test]
+    fn a_windows_title_can_be_given_the_language_it_was_made_for() {
+        let mut p = Profile::new("g", AppKind::Windows, "g.exe", &"0".repeat(64));
+        assert!(!toml::to_string(&p).unwrap().contains("language"), "a profile without one stays as it was");
+        p.app.language = Some("ja_JP".into());
+        p.validate().unwrap();
+        assert_eq!(toml::from_str::<Profile>(&toml::to_string(&p).unwrap()).unwrap(), p);
+        for bad in ["", "ja", "Japanese", "ja_JP.UTF-8", "xx_YY", "../ja_JP"] {
+            p.app.language = Some(bad.into());
+            assert!(p.validate().unwrap_err().to_string().contains("app.language"), "{bad}");
+        }
+        let linux = Profile { app: AppSection { kind: AppKind::Linux, executable: "g".into(), language: Some("ja_JP".into()), ..p.app.clone() }, ..p };
+        assert!(linux.validate().unwrap_err().to_string().contains("Windows"));
+    }
+
+    /// A trainer, a mod loader, a stand-in for a server: it runs beside the game, in the same sandbox.
+    #[test]
+    fn a_second_program_can_be_named_that_starts_with_the_app() {
+        let mut p = Profile::new("g", AppKind::Windows, "bin/game.exe", &"0".repeat(64));
+        assert!(!toml::to_string(&p).unwrap().contains("beside"), "a profile without one stays as it was");
+        for good in ["trainer.exe", "extra/start server.bat", "C:\\Games\\trainer.exe"] {
+            p.app.beside = Some(good.into());
+            p.validate().unwrap_or_else(|e| panic!("{good}: {e}"));
+            assert_eq!(toml::from_str::<Profile>(&toml::to_string(&p).unwrap()).unwrap(), p);
+        }
+        for bad in ["", "../x.exe", "readme.txt", "fix.reg", "update.msi", "C:\\a\\..\\b.exe", "C:\\a\\fix.reg", "\\\\server\\x.exe", "bin/game.exe"] {
+            p.app.beside = Some(bad.into());
+            assert!(p.validate().unwrap_err().to_string().contains("app.beside"), "{bad}");
+        }
+        // Once it is what a run starts itself, there is nothing beside it any more.
+        p.app.beside = Some("C:\\Games\\trainer.exe".into());
+        p.app.start_program(Some("C:\\Games\\game.exe".into()));
+        assert!(p.app.beside.is_some());
+        p.app.start_program(Some("c:\\games\\Trainer.exe".into()));
+        assert_eq!(p.app.beside, None);
+
+        let mut p = Profile::new("g", AppKind::Linux, "game", &"0".repeat(64));
+        for (path, good) in [("tools/server", true), ("/home/zts/x/server", true), ("/home/../x", false), ("game", false)] {
+            p.app.beside = Some(path.into());
+            assert_eq!(p.validate().is_ok(), good, "{path}");
+        }
+    }
+
+    #[test]
     fn minimal_profile_gets_secure_defaults() {
         let p = Profile::from_toml_str(&base()).unwrap();
         assert_eq!(p.sandbox.network, NetworkMode::Offline);
@@ -870,8 +1021,12 @@ sha256 = "{SHA}"
     #[test]
     fn a_windows_app_starts_from_what_windows_can_start() {
         for (exe, ok) in [("Game.exe", true), ("Tool.msi", true), ("bin/play.bat", true), ("Game.dll", false), ("game", false)] {
-            let r = Profile::new("g", AppKind::Windows, exe, &"0".repeat(64)).validate();
-            assert_eq!(r.is_ok(), ok, "{exe}: {r:?}");
+            let mut p = Profile::new("g", AppKind::Windows, exe, &"0".repeat(64));
+            assert_eq!(p.validate().is_ok(), ok, "{exe}: {:?}", p.validate());
+            // The same for a program in its box.
+            p.app.executable = "Game.exe".into();
+            p.app.program = Some(format!("C:\\Games\\{}", exe.replace('/', "\\")));
+            assert_eq!(p.validate().is_ok(), ok, "{:?}: {:?}", p.app.program, p.validate());
         }
     }
 
@@ -919,6 +1074,15 @@ sha256 = "{SHA}"
         ] {
             assert!(validate_device_path(bad).is_err(), "{bad}");
         }
+    }
+
+    /// Faster 3D is on unless someone turned it off, and a profile that has nothing to say about it stays as it was.
+    #[test]
+    fn dxvk_is_on_unless_it_was_turned_off() {
+        let p = Profile::from_toml_str(&base()).unwrap();
+        assert!(p.gpu.dxvk && !p.to_toml_string().unwrap().contains("dxvk"));
+        let p = Profile::from_toml_str(&(base() + "\n[gpu]\ndxvk = false\n")).unwrap();
+        assert!(!p.gpu.dxvk && p.to_toml_string().unwrap().contains("dxvk = false"));
     }
 
     #[test]

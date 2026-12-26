@@ -16,14 +16,14 @@ use windows_sys::Win32::System::Pipes::{ConnectNamedPipe, CreateNamedPipeW, Disc
 use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, Thread32First, Thread32Next, TH32CS_SNAPTHREAD, THREADENTRY32};
 use windows_sys::Win32::System::JobObjects::{
-    CreateJobObjectW, IsProcessInJob, JobObjectBasicAccountingInformation, JobObjectExtendedLimitInformation, OpenJobObjectW, QueryInformationJobObject, SetInformationJobObject, TerminateJobObject,
+    AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob, JobObjectBasicAccountingInformation, JobObjectExtendedLimitInformation, OpenJobObjectW, QueryInformationJobObject, SetInformationJobObject, TerminateJobObject,
     JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_ACTIVE_PROCESS, JOB_OBJECT_LIMIT_JOB_MEMORY, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
 };
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows_sys::Win32::System::Threading::{
     CreateEventW, CreateProcessW, DeleteProcThreadAttributeList, GetCurrentProcess, GetCurrentProcessId, GetExitCodeProcess, GetProcessTimes, InitializeProcThreadAttributeList, OpenProcess,
     OpenEventW, OpenThread, ResetEvent, ResumeThread, SetEvent, SetPriorityClass, SuspendThread, TerminateProcess, UpdateProcThreadAttribute, WaitForMultipleObjects, WaitForSingleObject, INFINITE, CREATE_NO_WINDOW, HIGH_PRIORITY_CLASS, CREATE_UNICODE_ENVIRONMENT, EXTENDED_STARTUPINFO_PRESENT,
-    PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SUSPEND_RESUME, PROC_THREAD_ATTRIBUTE_JOB_LIST, QueryFullProcessImageNameW, STARTUPINFOEXW,
+    PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA, PROCESS_SUSPEND_RESUME, PROCESS_TERMINATE, PROC_THREAD_ATTRIBUTE_JOB_LIST, QueryFullProcessImageNameW, STARTUPINFOEXW,
     THREAD_SUSPEND_RESUME, CREATE_BREAKAWAY_FROM_JOB, CREATE_NEW_PROCESS_GROUP, STARTF_USESTDHANDLES, STARTUPINFOW,
 };
 
@@ -145,6 +145,9 @@ impl ProcessCtl for Procs {
     fn creation_time(&self, pid: u32) -> io::Result<u64> {
         let h = open_process(pid, PROCESS_QUERY_LIMITED_INFORMATION)?;
         handle_creation_time(h.0)
+    }
+    fn image_path(&self, pid: u32) -> io::Result<String> {
+        PinnedProc::open(pid)?.image_path()
     }
     fn suspend(&self, pid: u32, created: u64) -> io::Result<()> {
         let h = open_checked(pid, created, PROCESS_SUSPEND_RESUME)?;
@@ -870,6 +873,16 @@ impl Job {
             return Err(last_error("setting job limits"));
         }
         Ok(Job(h, name.to_string()))
+    }
+
+    /// Puts a running process of ours into the job. (Its handle is still held by who started it, so the id is its own.)
+    pub fn add(&self, pid: u32) -> io::Result<()> {
+        let p = open_process(pid, PROCESS_SET_QUOTA | PROCESS_TERMINATE)?;
+        // SAFETY: valid handles.
+        if unsafe { AssignProcessToJobObject(self.0 .0, p.0) } == 0 {
+            return Err(last_error("AssignProcessToJobObject"));
+        }
+        Ok(())
     }
 
     pub fn open(name: &str) -> io::Result<Job> {

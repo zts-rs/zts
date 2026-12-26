@@ -7,6 +7,8 @@
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
+use crate::single::Handoff;
+
 /// What the command line asks for.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Target {
@@ -14,19 +16,21 @@ pub enum Target {
     None,
     /// An existing file or folder to add, as an absolute path.
     Open(PathBuf),
+    /// The app of this name is to be played (its shortcut was opened).
+    Play(String),
     /// Something was asked for that cannot be opened; the text is shown to the user.
     Refused(String),
 }
 
 impl Target {
-    /// What the page is told, once, when it asks: `None` = nothing to open, `Ok(path)` = open the Add flow with
-    /// it, `Err(text)` = show that notice. A path that is not valid text cannot be sent to the page and is
-    /// refused like `import::inspect` refuses it.
-    pub fn handoff(self) -> Option<Result<String, String>> {
+    /// What the page is told. A path that is not valid text cannot be sent to it and is refused like `import::inspect`
+    /// refuses it.
+    pub fn handoff(self) -> Handoff {
         match self {
-            Target::None => None,
-            Target::Open(path) => Some(path.to_str().map(str::to_owned).ok_or_else(|| "That path uses an unsupported name.".to_owned())),
-            Target::Refused(why) => Some(Err(why)),
+            Target::None => Handoff::Focus,
+            Target::Open(path) => path.to_str().map_or_else(|| Handoff::Notice("That path uses an unsupported name.".to_owned()), |p| Handoff::Open(p.to_owned())),
+            Target::Play(name) => Handoff::Play(name),
+            Target::Refused(why) => Handoff::Notice(why),
         }
     }
 }
@@ -36,12 +40,20 @@ pub fn target(args: impl IntoIterator<Item = OsString>) -> Target {
     target_for(args, cfg!(windows))
 }
 
-/// [`target`] with the platform made explicit, so both rules are tested on any host. On Windows a file must be
-/// an `.exe` (what "Run in zts" is registered for); elsewhere any file is passed on and the import decides.
+/// [`target`] with the platform made explicit, so both rules are tested on any host. What a file is good for (a program,
+/// an archive, a shortcut) is the import's to say.
 fn target_for(args: impl IntoIterator<Item = OsString>, windows: bool) -> Target {
     let mut args = args.into_iter().skip(1);
     let Some(first) = args.next() else { return Target::None };
-    if args.next().is_some() {
+    let second = args.next();
+    if first == "--play" {
+        // (The page is told a name that can be one, and says itself if there is no such app.)
+        return match second.as_deref().and_then(|name| name.to_str()).filter(|name| zts_core::profile::validate_name(name).is_ok()) {
+            Some(name) if args.next().is_none() => Target::Play(name.to_owned()),
+            _ => Target::Refused("This shortcut names no app that zts could play.".into()),
+        };
+    }
+    if second.is_some() {
         return Target::Refused("Open one app at a time: zts was started with more than one file.".into());
     }
     let text = first.to_string_lossy();
@@ -49,7 +61,7 @@ fn target_for(args: impl IntoIterator<Item = OsString>, windows: bool) -> Target
         return Target::None;
     }
     if text.starts_with('-') {
-        return Target::Refused(format!("Unknown option {text:?}. Start zts with no arguments, or with the app file to add."));
+        return Target::Refused(format!("Unknown option {}. Start zts with no arguments, or with the app file to add.", zts_core::quoted(&text)));
     }
     // Decided from the text alone, before anything is looked up: on Windows a `\\server\share` path (or the
     // `\\?\` / `\\.\` forms) makes the lookup itself a request to that server.
@@ -68,9 +80,6 @@ fn target_for(args: impl IntoIterator<Item = OsString>, windows: bool) -> Target
     }
     if !metadata.is_file() {
         return Target::Refused(format!("{} is not an app file or folder.", path.display()));
-    }
-    if windows && !path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("exe")) {
-        return Target::Refused(format!("{} is not an .exe program, so it was not added.", path.display()));
     }
     Target::Open(path)
 }
@@ -99,14 +108,15 @@ mod tests {
 
     #[test]
     fn the_handoff_carries_the_path_or_the_notice_and_nothing_for_a_normal_start() {
-        assert_eq!(Target::None.handoff(), None);
-        assert_eq!(Target::Open(PathBuf::from("/a/b.exe")).handoff(), Some(Ok("/a/b.exe".to_owned())));
-        assert_eq!(Target::Refused("no".into()).handoff(), Some(Err("no".to_owned())));
+        assert_eq!(Target::None.handoff(), Handoff::Focus);
+        assert_eq!(Target::Open(PathBuf::from("/a/b.exe")).handoff(), Handoff::Open("/a/b.exe".to_owned()));
+        assert_eq!(Target::Play("game".into()).handoff(), Handoff::Play("game".to_owned()));
+        assert_eq!(Target::Refused("no".into()).handoff(), Handoff::Notice("no".to_owned()));
         #[cfg(unix)]
         {
             use std::os::unix::ffi::OsStringExt;
             let odd = PathBuf::from(OsString::from_vec(b"/caf\xE9".to_vec()));
-            assert!(matches!(Target::Open(odd).handoff(), Some(Err(why)) if why.contains("unsupported name")));
+            assert!(matches!(Target::Open(odd).handoff(), Handoff::Notice(why) if why.contains("unsupported name")));
         }
     }
 
@@ -115,6 +125,15 @@ mod tests {
         assert_eq!(target_for(args(&[]), true), Target::None);
         assert_eq!(target_for(args(&[""]), true), Target::None);
         assert_eq!(target_for(Vec::<OsString>::new(), true), Target::None, "not even a program name");
+    }
+
+    /// What a shortcut of an app starts. Only a name goes on, never a path or an option.
+    #[test]
+    fn an_app_can_be_played_by_its_name() {
+        assert_eq!(target_for(args(&["--play", "my-game_2"]), true), Target::Play("my-game_2".into()));
+        for odd in [&["--play"][..], &["--play", ""], &["--play", "../x"], &["--play", "--silent"], &["--play", "a", "b"], &["--play", "My Game"]] {
+            assert!(matches!(target_for(args(odd), false), Target::Refused(_)), "{odd:?}");
+        }
     }
 
     #[test]
@@ -206,16 +225,15 @@ mod tests {
     }
 
     #[test]
-    fn on_windows_only_an_exe_file_is_taken() {
+    fn any_file_is_passed_on() {
         let dir = scratch("notexe");
-        let text = dir.join("notes.txt");
-        std::fs::write(&text, b"hello").unwrap();
-        match target_for(args(&[text.to_str().unwrap()]), true) {
-            Target::Refused(why) => assert!(why.contains("notes.txt") && why.contains(".exe"), "{why}"),
-            other => panic!("{other:?}"),
+        for name in ["Game.part1.rar", "setup.msi", "notes.txt"] {
+            let file = dir.join(name);
+            std::fs::write(&file, b"hello").unwrap();
+            for windows in [true, false] {
+                assert_eq!(target_for(args(&[file.to_str().unwrap()]), windows), Target::Open(file.clone()), "the import knows what to say about it");
+            }
         }
-        // Elsewhere the import decides (a Linux app is a script or a binary, not an .exe).
-        assert_eq!(target_for(args(&[text.to_str().unwrap()]), false), Target::Open(text.clone()));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

@@ -23,6 +23,9 @@ pub struct App {
     /// The added file is an installer: it is run once, and what it installs is then played from the box.
     #[serde(default)]
     pub installer: bool,
+    /// The bytes of the installer's packed data that the installed game does not need (see [`zts_core::store::Store::spare`]).
+    #[serde(default)]
+    pub spare: u64,
 }
 
 /// A drive that can hold apps, as the page offers it.
@@ -62,6 +65,18 @@ pub struct Programs {
     /// The programs among the added files, `added` with them (an older `zts` does not say).
     #[serde(default)]
     pub files: Vec<String>,
+    /// The folders and archives that came with it (see [`zts_core::store::Store::added_extras`]).
+    #[serde(default)]
+    pub extras: Vec<String>,
+    /// The added files with entries for the registry: they are imported once, Play cannot start them.
+    #[serde(default)]
+    pub registry: Vec<String>,
+    /// What it is started with, as it is typed.
+    #[serde(default)]
+    pub options: String,
+    /// The program that is started with it each time.
+    #[serde(default)]
+    pub beside: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
@@ -81,6 +96,37 @@ pub struct Instance {
     pub id: String,
     pub app: String,
     pub state: InstanceState,
+    /// The names of the programs that run in it (an older `zts` does not say).
+    #[serde(default)]
+    pub programs: Vec<String>,
+    /// What the card says about them.
+    #[serde(skip)]
+    pub about: Option<String>,
+}
+
+impl Instance {
+    pub fn new(id: &str, app: &str, state: InstanceState) -> Self {
+        Instance { id: id.into(), app: app.into(), state, programs: Vec::new(), about: None }
+    }
+
+    /// What is worth a line about the programs that run: one that is not what Play starts for this `app`.
+    fn what_runs(&self, app: &App) -> Option<String> {
+        let started = app.program.as_deref().or(app.entry.as_deref())?.rsplit(['/', '\\']).next()?;
+        let others: Vec<&str> = self.programs.iter().map(String::as_str).filter(|p| !p.eq_ignore_ascii_case(started)).collect();
+        if others.is_empty() || !matches!(self.state, InstanceState::Running | InstanceState::Orphaned) {
+            return None;
+        }
+        let (names, one) = (others.join(", "), others.len() == 1);
+        if others.len() < self.programs.len() {
+            // (An installer starts helpers of its own.)
+            return (!app.installer || app.program.is_some()).then(|| format!("Also running in its sandbox: {names}."));
+        }
+        if !started.to_lowercase().ends_with(".exe") {
+            return Some(format!("Running in its sandbox: {names}."));
+        }
+        let (are, them) = if one { ("is", "it") } else { ("are", "them") };
+        Some(format!("{started} is not running, but {names} {are}. Press Stop to end {them}."))
+    }
 }
 
 /// What the page says about an instance: a short label, whether it needs the user, the label of the one button that
@@ -120,11 +166,12 @@ impl InstanceState {
 impl Serialize for Instance {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeStruct;
-        let mut out = serializer.serialize_struct("Instance", 4)?;
+        let mut out = serializer.serialize_struct("Instance", 5)?;
         out.serialize_field("id", &self.id)?;
         out.serialize_field("app", &self.app)?;
         out.serialize_field("state", &self.state)?;
         out.serialize_field("status", &self.state.status())?;
+        out.serialize_field("about", &self.about)?;
         out.end()
     }
 }
@@ -137,13 +184,16 @@ pub struct Library {
     pub pending: Vec<String>,
     #[serde(default)]
     pub notices: BTreeMap<String, String>,
+    /// What a title did and tried in its last run, in words. It is no notice: nothing has to be done about it.
+    #[serde(default)]
+    pub tried: BTreeMap<String, String>,
     /// This computer can start a program that an installer put inside a title's box (`zts programs`).
     #[serde(default)]
     pub installed_programs: bool,
     /// An installer can also be run in the user's terminal (see [`crate::terminal`]).
     #[serde(default)]
     pub terminal: bool,
-    /// An app has its own window, sound and graphics card settings here (Linux, `zts settings`).
+    /// An app has its own window, sound, controller and graphics card settings here (Linux, `zts settings`).
     #[serde(default)]
     pub settings: bool,
 }
@@ -156,10 +206,35 @@ pub struct Settings {
     pub height: u32,
     pub fullscreen: bool,
     pub sound: bool,
+    #[serde(default)]
+    pub controller: bool,
     /// `off`, `on`, the id of one of `cards`, or `custom` (a device list written into the profile by hand).
     pub gpu: String,
     #[serde(default)]
     pub cards: Vec<Card>,
+    /// Whether it draws DirectX with DXVK where zts has that. `None`: it is no Windows app.
+    #[serde(default)]
+    pub dxvk: Option<bool>,
+    #[serde(default)]
+    pub dxvk_there: Dxvk,
+    /// The one of `languages` that the Windows of the app speaks. `None`: it is no Windows app.
+    #[serde(default)]
+    pub language: Option<String>,
+    #[serde(default)]
+    pub languages: Vec<Language>,
+}
+
+/// `zts dxvk --json`: what zts has for games made for DirectX 8 to 11, and for 12.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+pub struct Dxvk {
+    pub dx11: bool,
+    pub dx12: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct Language {
+    pub id: String,
+    pub name: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
@@ -174,6 +249,9 @@ pub fn parse_library(output: &[u8]) -> Result<Library, String> {
     for app in &mut library.apps {
         let file = app.entry.as_deref().and_then(|entry| entry.rsplit('/').next());
         app.installer = app.kind.is_some() && file.is_some_and(zts_core::programs::is_installer_name);
+    }
+    for instance in &mut library.instances {
+        instance.about = library.apps.iter().find(|app| app.name == instance.app).and_then(|app| instance.what_runs(app));
     }
     Ok(library)
 }
@@ -197,7 +275,11 @@ pub fn parse_preflight(success: bool, output: &[u8]) -> Check {
         Ok(report) if success && report.passed() => Check { ok: true, message: "App checks passed.".into() },
         Ok(report) if report.problems.iter().any(|p| p == zts_core::preflight::WINDOWS_AS_LINUX) => Check { ok: false, message: "This is a Windows program that was added as a Linux one. Remove it and add it again.".into() },
         Ok(report) if !report.problems.is_empty() => Check { ok: false, message: changed_files(&report.problems) },
-        Ok(_) => Check { ok: false, message: "Security checks found a problem with this executable.".into() },
+        Ok(report) => {
+            let name = report.executable.file_name().unwrap_or_default().to_string_lossy().into_owned();
+            let why = report.pe.iter().flat_map(|pe| &pe.findings).find(|f| f.severity == Severity::Critical);
+            Check { ok: false, message: why.map_or("Security checks found a problem with this executable.".into(), |why| format!("{name}: {}.", why.message)) }
+        }
         Err(_) => Check { ok: false, message: "Could not verify this app. Check its executable and app files.".into() },
     }
 }
@@ -406,6 +488,32 @@ pub fn run_evidence(output: &str, app: &str, since_ms: u64) -> Result<RunEvidenc
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Someone who runs a download they do not trust wants to see what else is running, and an app that seems to have
+    /// ended but goes on (its helper is still there) has to say what it is.
+    #[test]
+    fn the_card_names_what_else_runs() {
+        let about = |app: &str, state: &str, programs: &str| {
+            let json = format!(r#"{{"apps":[{{"name":"g","kind":"windows",{app}}}],"instances":[{{"id":"g-1","app":"g","state":"{state}","programs":{programs}}}]}}"#);
+            parse_library(json.as_bytes()).unwrap().instances.remove(0).about
+        };
+        let game = r#""program":"C:\\Games\\SV\\SpaceValley.exe","entry":"setup.exe""#;
+        assert_eq!(about(game, "running", r#"["SpaceValley.exe"]"#), None);
+        assert_eq!(about(game, "running", "[]"), None);
+        assert_eq!(about(game, "running", r#"["spacevalley.exe","svhelper.exe","b.exe"]"#).unwrap(), "Also running in its sandbox: svhelper.exe, b.exe.");
+        assert_eq!(about(game, "running", r#"["svhelper.exe"]"#).unwrap(), "SpaceValley.exe is not running, but svhelper.exe is. Press Stop to end it.");
+        assert_eq!(about(game, "orphaned", r#"["svhelper.exe"]"#).unwrap(), "SpaceValley.exe is not running, but svhelper.exe is. Press Stop to end it.");
+        // An installer starts helpers of its own; only what stays after it is news.
+        let setup = r#""entry":"x/setup.exe""#;
+        assert_eq!(about(setup, "running", r#"["setup.exe","setup.tmp"]"#), None);
+        assert_eq!(about(setup, "running", r#"["svhelper.exe","b.exe"]"#).unwrap(), "setup.exe is not running, but svhelper.exe, b.exe are. Press Stop to end them.");
+        // What a script or another file starts has another name by nature.
+        assert_eq!(about(r#""entry":"start.sh""#, "running", r#"["game.x86_64"]"#).unwrap(), "Running in its sandbox: game.x86_64.");
+        // An older zts does not say.
+        let old = parse_library(br#"{"apps":[],"instances":[{"id":"g-1","app":"g","state":"running"}]}"#).unwrap();
+        assert_eq!(old.instances[0].about, None);
+    }
+
 
     #[test]
     fn unknown_and_empty_library_results_remain_distinct() {
@@ -681,6 +789,15 @@ mod tests {
         assert!(parse_preflight(true, report).ok);
         assert!(!parse_preflight(false, report).ok);
         assert!(!parse_preflight(true, b"invalid").ok);
+    }
+
+    /// Half a download, or a game for DOS on Windows: the page says which, and what to do.
+    #[test]
+    fn a_program_that_cannot_start_says_why() {
+        let report = br#"{"executable":"/store/files/bin/KEEN4.EXE","exe_sha256":"a","expected_sha256":"a","problems":[],"pe":{"machine":0,"is_64":false,"is_dll":false,"findings":[
+            {"severity":"info","code":"pe.a","message":"small talk"},{"severity":"critical","code":"pe.dos","message":"this is a program for DOS"}]}}"#;
+        let check = parse_preflight(false, report);
+        assert_eq!((check.ok, check.message.as_str()), (false, "KEEN4.EXE: this is a program for DOS."));
     }
 
     /// Antivirus programs take files out of cracked and modded games, from zts's copy too. The page names the file and

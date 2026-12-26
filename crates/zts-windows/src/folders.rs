@@ -43,6 +43,11 @@ const PROFILE_LIST: &str = "HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Windows NT\
 /// The box's own `C:\Users\Public` (`PUBLIC`): shared documents, and the shortcuts of an install "for all users".
 const PUBLIC: &str = "Public";
 
+/// Where the box's `C:\Users\Public` is, for the home `home`.
+pub fn public_folder(home: &str) -> String {
+    winpath::join(home, PUBLIC)
+}
+
 /// Folders created in the private home before launch (relative).
 pub fn home_folders() -> Vec<&'static str> {
     let mut v: Vec<&'static str> = Vec::new();

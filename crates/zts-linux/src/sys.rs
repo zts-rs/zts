@@ -72,6 +72,26 @@ pub fn pid_alive(pid: u32) -> bool {
     r == 0 || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
 }
 
+/// The signals that ask a program to end: Ctrl+C, `kill` or signing out, a closed terminal.
+pub const END_REQUESTS: [libc::c_int; 3] = [libc::SIGINT, libc::SIGTERM, libc::SIGHUP];
+
+/// Has the program of `cmd` ignore [`END_REQUESTS`]. For bwrap: with it ends the whole sandbox at once, and then the app
+/// in there cannot save anything. `zts-init` listens to them instead, and whoever started bwrap ends it in the end.
+pub fn deaf_to_end_requests(cmd: &mut std::process::Command) {
+    use std::os::unix::process::CommandExt;
+    // SAFETY: only signal(2) between fork and exec.
+    unsafe {
+        cmd.pre_exec(|| {
+            for signal in END_REQUESTS {
+                if libc::signal(signal, libc::SIG_IGN) == libc::SIG_ERR {
+                    return Err(io::Error::last_os_error());
+                }
+            }
+            Ok(())
+        });
+    }
+}
+
 static ASKED_TO_END: AtomicI32 = AtomicI32::new(0);
 
 extern "C" fn note_request(signal: libc::c_int) {
@@ -88,7 +108,7 @@ impl EndRequests {
     pub fn catch() -> io::Result<EndRequests> {
         ASKED_TO_END.store(0, Ordering::SeqCst);
         let mut asked = EndRequests { before: Vec::new() };
-        for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+        for signal in END_REQUESTS {
             // SAFETY: plain sigaction(2) calls on zeroed structures; the handler only stores to an atomic.
             unsafe {
                 let mut before: libc::sigaction = std::mem::zeroed();

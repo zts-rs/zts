@@ -31,16 +31,20 @@
         Add app
       </button>
     </div>
-    <label id="drive-row" class="drive" hidden title="Your apps, their saves and what they install are kept on this drive. Each drive has its own apps.">Keep apps on <select id="drive"></select></label>
+    <div class="list-tools">
+      <label id="drive-row" class="drive" hidden title="Your apps, their saves and what they install are kept on this drive. Each drive has its own apps.">Keep apps on <select id="drive"></select></label>
+      <label id="find-row" class="find" hidden>Find <input id="find" type="search" placeholder="an app by its name" autocomplete="off" spellcheck="false"></label>
+    </div>
     <p id="notice" class="notice" role="status" hidden></p>
     <section id="frozen" aria-label="Apps needing action"></section>
+    <p id="none-found" class="none-found" role="status" hidden></p>
     <section id="cards" class="cards" aria-label="App library"></section>
     <section id="empty" class="empty" hidden>
       <svg class="icon drop-icon" viewBox="0 0 32 32" aria-hidden="true">
         <path d="M3 25V6h10l3 3h13v16H3Zm1-12h24M12 20l4-4 4 4m-4-4v13"/>
       </svg>
       <h2>No apps yet</h2>
-      <p>Drop an app file or folder here, or choose <strong>Add app</strong>.</p>
+      <p>Drop an app here (a file, a folder or a downloaded archive), or choose <strong>Add app</strong>.</p>
     </section>
   </main>
 
@@ -49,9 +53,9 @@
       <h2 id="import-title">Add an app</h2>
       <button class="icon-button" type="button" data-dismiss="import" aria-label="Close">×</button>
     </div>
-    <p id="selection">Choose an app file or folder, or drop it into the window.</p>
+    <p id="selection">Choose the app: its file, its folder, or the archive you downloaded (.zip, .rar, .7z, .iso). You can also drop it into the window.</p>
     <div class="actions pickers">
-      <button class="quiet" id="pick-file" type="button">
+      <button class="quiet" id="pick-file" type="button" autofocus>
         <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 3h9l5 5v13H5zM14 3v6h5"/></svg>
         Choose file
       </button>
@@ -60,6 +64,12 @@
         Choose folder
       </button>
     </div>
+    <form id="unpack-form" hidden>
+      <p id="unpack-text"></p>
+      <label id="unpack-password-row" hidden>Password of the archive <input id="unpack-password" spellcheck="false" autocomplete="off"></label>
+      <button type="submit" class="primary" id="unpack">Unpack</button>
+      <button type="button" class="quiet" id="cancel-unpack" hidden>Cancel</button>
+    </form>
     <form id="import-form" hidden>
       <label class="check" id="whole-folder-row" hidden><input id="app-whole-folder" type="checkbox"> <span id="whole-folder-text"></span></label>
       <label class="check" id="parts-row" hidden><input id="app-parts" type="checkbox"> <span id="parts-text"></span></label>
@@ -75,6 +85,7 @@
       <button type="submit" class="primary" id="add-app">Add &amp; check</button>
       <button type="button" class="quiet" id="cancel-add" hidden>Cancel</button>
     </form>
+    <p id="import-notes" hidden></p>
     <p id="import-result" class="feedback" role="status" hidden></p>
   </dialog>
 
@@ -104,9 +115,95 @@
     <p id="programs-text"></p>
     <form id="programs-form">
       <div id="program-choices" class="choices" role="radiogroup" aria-labelledby="programs-title"></div>
-      <button type="submit" class="primary" id="programs-save">Save</button>
+      <label>Options for this program <input id="program-options" spellcheck="false" autocomplete="off" placeholder="usually empty; for example -windowed"></label>
+      <label id="beside-row">Start together with it <select id="program-beside"></select><small>A trainer or a mod loader, for example. It runs in the same sandbox and closes when the app does.</small></label>
+      <div class="actions">
+        <button type="submit" class="primary" id="programs-save">Save</button>
+        <button type="button" class="quiet" id="programs-once" title="Starts the marked program now; Play stays as it is">Run it once</button>
+      </div>
     </form>
+    <p id="programs-notes" hidden></p>
+    <p id="shortcut-row" hidden><button type="button" class="link" id="make-shortcut">Put a shortcut to this app on the desktop</button></p>
     <p id="programs-error" class="feedback" role="status" hidden></p>
+  </dialog>
+
+  <dialog id="put" aria-labelledby="put-title">
+    <div class="dialog-heading">
+      <h2 id="put-title">Add files</h2>
+      <button class="icon-button" type="button" data-dismiss="put" aria-label="Close">×</button>
+    </div>
+    <p id="put-text">For an update, a patch, a mod or a saved game. zts copies the files over the app's own, inside its sandbox. Nothing else on this computer changes.</p>
+    <p>A new version of a game? <button type="button" class="link" id="put-saves">Bring the saves of the old one</button></p>
+    <p>Only the language or a name? <button type="button" class="link" id="put-edit">Change a settings file</button></p>
+    <div class="actions pickers">
+      <button class="quiet" id="put-files" type="button" autofocus>
+        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 3h9l5 5v13H5zM14 3v6h5"/></svg>
+        Files or archive
+      </button>
+      <button class="quiet" id="put-folder" type="button">
+        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M2 5h8l2 2h10v13H2zM2 11h20"/></svg>
+        Folder
+      </button>
+    </div>
+    <p id="put-notes" hidden></p>
+    <form id="put-form">
+      <label id="put-extras-row" hidden>Or something from the app's own download <select id="put-extras"></select></label>
+      <p id="put-selection" class="selection" hidden></p>
+      <label>Folder in the app <input id="put-into" spellcheck="false" autocomplete="off" placeholder="empty: zts finds where the files fit"></label>
+      <label id="put-password-row" hidden>Password of the archive <input id="put-password" spellcheck="false" autocomplete="off"></label>
+      <button type="submit" class="primary" id="put-save" disabled>Copy into the app</button>
+      <button type="button" class="quiet" id="put-cancel" hidden>Cancel</button>
+    </form>
+    <p id="put-result" class="feedback" role="status" hidden></p>
+    <div id="put-programs" class="actions" hidden></div>
+    <button type="button" class="quiet" id="put-undo">Take the last files back</button>
+  </dialog>
+
+  <dialog id="notes" aria-labelledby="notes-title">
+    <div class="dialog-heading">
+      <h2 id="notes-title">Notes</h2>
+      <button class="icon-button" type="button" data-dismiss="notes" aria-label="Close">×</button>
+    </div>
+    <p>Whoever made the download wrote this. Follow it inside zts only: if it tells you to turn off the antivirus or to start something outside zts, do not.</p>
+    <label id="note-row">Text <select id="note"></select></label>
+    <pre id="note-text" tabindex="0" dir="auto"></pre>
+    <p>Does it ask you to change a file such as an .ini? <button type="button" class="link" id="note-edit">Change a settings file</button></p>
+  </dialog>
+
+  <dialog id="edit" aria-labelledby="edit-title">
+    <div class="dialog-heading">
+      <h2 id="edit-title">Settings files</h2>
+      <button class="icon-button" type="button" data-dismiss="edit" aria-label="Close">×</button>
+    </div>
+    <p id="edit-about"></p>
+    <form id="edit-form" hidden>
+      <label id="edit-file-row">File <select id="edit-file"></select></label>
+      <textarea id="edit-text" aria-label="Text of the file" spellcheck="false" autocomplete="off" autocapitalize="off" dir="auto" wrap="off" disabled></textarea>
+      <div class="actions">
+        <button type="submit" class="primary" id="edit-save" disabled>Save</button>
+        <button type="button" class="quiet" id="edit-undo" hidden>Undo</button>
+      </div>
+    </form>
+    <p id="edit-result" class="feedback" role="status" hidden></p>
+  </dialog>
+
+  <dialog id="saves" aria-labelledby="saves-title">
+    <div class="dialog-heading">
+      <h2 id="saves-title">Saved games</h2>
+      <button class="icon-button" type="button" data-dismiss="saves" aria-label="Close">×</button>
+    </div>
+    <p id="saves-text"></p>
+    <ul id="saves-list" class="places" hidden></ul>
+    <form id="saves-form">
+      <label id="saves-from-row">Bring the saves of another app <select id="saves-from"></select></label>
+      <button type="submit" class="primary" id="saves-bring" disabled>Copy them into this app</button>
+    </form>
+    <div class="actions">
+      <button type="button" class="quiet" id="saves-out">Copy to a folder</button>
+      <button type="button" class="quiet" id="saves-back">Bring back a copy</button>
+    </div>
+    <p id="saves-result" class="feedback" role="status" hidden></p>
+    <button type="button" class="quiet" id="saves-undo" hidden>Undo</button>
   </dialog>
 
   <dialog id="settings" aria-labelledby="settings-title">
@@ -119,7 +216,14 @@
       <label>Window size <select id="set-size"></select></label>
       <label class="check"><input id="set-fullscreen" type="checkbox"> <span>Start in full screen</span></label>
       <label class="check"><input id="set-sound" type="checkbox"> <span>Play sound (the app can never record)</span></label>
+      <label class="check"><input id="set-controller" type="checkbox"> <span>Use game controllers (connect them before you press Play; they do not vibrate)</span></label>
       <label>Graphics card <select id="set-gpu"></select></label>
+      <label class="check" id="set-dxvk-row"><input id="set-dxvk" type="checkbox"> <span>Draw DirectX games with DXVK (usually much faster; turn it off if a game shows errors)</span></label>
+      <div id="dxvk-get" class="aside" hidden>
+        <p id="dxvk-how"></p>
+        <button type="button" class="quiet" id="dxvk-take">Use the downloaded files</button>
+      </div>
+      <label id="set-language-row">Windows language (for old games that show wrong letters) <select id="set-language"></select></label>
       <button type="submit" class="primary" id="settings-save">Save</button>
     </form>
     <p id="settings-error" class="feedback" role="status" hidden></p>
@@ -128,10 +232,23 @@
   <dialog id="remove" aria-labelledby="remove-title">
     <h2 id="remove-title">Remove this app?</h2>
     <p>zts deletes its copy of the app, everything installed inside its sandbox, and its saves. The files you added it from are not touched.</p>
+    <p id="remove-room" hidden></p>
+    <p><button type="button" class="link" id="remove-saves">Keep a copy of its saves first</button></p>
     <p id="remove-error" class="feedback" role="status" hidden></p>
     <div class="actions quit-actions">
       <button id="remove-confirm" class="danger" type="button">Remove</button>
       <button class="quiet" type="button" data-dismiss="remove">Cancel</button>
+    </div>
+  </dialog>
+
+  <dialog id="free" aria-labelledby="free-title">
+    <h2 id="free-title">Free room?</h2>
+    <p>The game is installed in its sandbox, so zts deletes its copy of the installer's packed data. The game and its saves stay as they are, and so does your download.</p>
+    <p>To install the game again later, add the download again.</p>
+    <p id="free-error" class="feedback" role="status" hidden></p>
+    <div class="actions quit-actions">
+      <button id="free-confirm" class="primary" type="button">Free</button>
+      <button class="quiet" type="button" data-dismiss="free">Cancel</button>
     </div>
   </dialog>
 

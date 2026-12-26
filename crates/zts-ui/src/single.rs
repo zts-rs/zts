@@ -32,23 +32,18 @@ pub struct Guard {
     dir: PathBuf,
 }
 
-/// What a later start asked the running launcher for.
-#[derive(Debug, PartialEq, Eq)]
+/// What a start asks its launcher for, also as the page gets it.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Handoff {
     /// Only to come to the front.
     Focus,
-    /// To open the Add flow with this file or folder (already checked again).
+    /// To open the Add flow with this file or folder.
     Open(String),
-    /// To show this notice (the later start could not take its argument).
+    /// To play this app.
+    Play(String),
+    /// To show this notice (the start could not take its argument).
     Notice(String),
-}
-
-#[derive(Default, Deserialize, Serialize)]
-struct Message {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    open: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    notice: Option<String>,
 }
 
 /// The launcher's private folder: `%LOCALAPPDATA%\zts-ui` on Windows, `$XDG_RUNTIME_DIR/zts-ui` elsewhere (or
@@ -75,23 +70,17 @@ pub fn acquire(dir: &Path) -> io::Result<Start> {
     }
 }
 
-/// Hands this start's request to the running launcher: `handoff` is what the command line asked for
-/// ([`crate::startup::Target::handoff`]); `None` only brings that launcher to the front. A later request replaces one
-/// that was not taken yet. The file appears whole or not at all.
-pub fn hand_over(dir: &Path, handoff: Option<Result<String, String>>) -> io::Result<()> {
-    let message = match handoff {
-        None => Message::default(),
-        Some(Ok(path)) => Message { open: Some(path), notice: None },
-        Some(Err(text)) => Message { open: None, notice: Some(text) },
-    };
+/// Hands this start's request to the running launcher ([`crate::startup::Target::handoff`]). A later request replaces
+/// one that was not taken yet. The file appears whole or not at all.
+pub fn hand_over(dir: &Path, handoff: Handoff) -> io::Result<()> {
     let tmp = dir.join(format!("handoff.{}.tmp", std::process::id()));
-    std::fs::write(&tmp, serde_json::to_vec(&message).map_err(io::Error::other)?)?;
+    std::fs::write(&tmp, serde_json::to_vec(&handoff).map_err(io::Error::other)?)?;
     std::fs::rename(&tmp, dir.join(HANDOFF))
 }
 
 impl Guard {
     /// The request a later start handed over, once; `None` when there is none. It is claimed by renaming it first, so a
-    /// request that arrives while one is being read is kept for the next call. An "open" path is checked again as the
+    /// request that arrives while one is being read is kept for the next call. A path or a name is checked again as the
     /// launcher's own command line is; a request that cannot be read still brings the window to the front.
     pub fn take(&self) -> Option<Handoff> {
         let taken = self.dir.join(TAKEN);
@@ -102,15 +91,12 @@ impl Guard {
         if read.is_err() || bytes.len() as u64 > HANDOFF_LIMIT {
             return Some(Handoff::Focus);
         }
-        let Ok(message) = serde_json::from_slice::<Message>(&bytes) else { return Some(Handoff::Focus) };
-        Some(match (message.open, message.notice) {
-            (Some(path), _) => match crate::startup::target([std::ffi::OsString::from("zts-ui"), path.into()]).handoff() {
-                Some(Ok(path)) => Handoff::Open(path),
-                Some(Err(text)) => Handoff::Notice(text),
-                None => Handoff::Focus,
-            },
-            (None, Some(text)) => Handoff::Notice(text),
-            (None, None) => Handoff::Focus,
+        let again = |args: &[&str]| crate::startup::target(["zts-ui"].iter().chain(args).map(std::ffi::OsString::from)).handoff();
+        Some(match serde_json::from_slice(&bytes) {
+            Ok(Handoff::Open(path)) => again(&[&path]),
+            Ok(Handoff::Play(name)) => again(&["--play", &name]),
+            Ok(other) => other,
+            Err(_) => Handoff::Focus,
         })
     }
 }
@@ -155,12 +141,16 @@ mod tests {
         let app = dir.join("game.exe");
         std::fs::write(&app, b"MZ").unwrap();
         let path = app.to_str().unwrap().to_owned();
-        hand_over(&dir, Some(Ok(path.clone()))).unwrap();
+        hand_over(&dir, Handoff::Open(path.clone())).unwrap();
         assert_eq!(guard.take(), Some(Handoff::Open(path)));
         assert_eq!(guard.take(), None, "taken once");
-        hand_over(&dir, None).unwrap();
+        hand_over(&dir, Handoff::Play("game".into())).unwrap();
+        assert_eq!(guard.take(), Some(Handoff::Play("game".into())));
+        hand_over(&dir, Handoff::Play("../x".into())).unwrap();
+        assert!(matches!(guard.take(), Some(Handoff::Notice(_))), "checked again");
+        hand_over(&dir, Handoff::Focus).unwrap();
         assert_eq!(guard.take(), Some(Handoff::Focus));
-        hand_over(&dir, Some(Err("Open one app at a time".into()))).unwrap();
+        hand_over(&dir, Handoff::Notice("Open one app at a time".into())).unwrap();
         assert_eq!(guard.take(), Some(Handoff::Notice("Open one app at a time".into())));
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -171,7 +161,7 @@ mod tests {
     fn a_handed_over_path_is_checked_again_by_the_running_launcher() {
         let dir = scratch("recheck");
         let Start::First(guard) = acquire(&dir).unwrap() else { panic!("first") };
-        hand_over(&dir, Some(Ok(dir.join("gone.exe").to_str().unwrap().to_owned()))).unwrap();
+        hand_over(&dir, Handoff::Open(dir.join("gone.exe").to_str().unwrap().to_owned())).unwrap();
         match guard.take() {
             Some(Handoff::Notice(text)) => assert!(text.contains("not found"), "{text}"),
             other => panic!("{other:?}"),

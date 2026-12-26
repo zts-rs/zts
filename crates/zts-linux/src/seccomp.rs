@@ -46,9 +46,20 @@ const X32_SYSCALL_BIT: u32 = 0x4000_0000;
 const BPF_LD_W_ABS: u16 = 0x20;
 const BPF_JMP_JEQ_K: u16 = 0x15;
 const BPF_JMP_JGE_K: u16 = 0x35;
+const BPF_AND_K: u16 = 0x54;
 const BPF_RET_K: u16 = 0x06;
 const OFF_NR: u32 = 0;
 const OFF_ARCH: u32 = 4;
+/// The lower half of the second argument (every ABI here is little-endian).
+const OFF_SECOND_ARG: u32 = 24;
+
+/// In the number of an `ioctl`: that it hands something to the device, and which kind of device (`E`: input).
+const IOCTL_WRITES_AND_KIND: u32 = 0x4000_ff00;
+const IOCTL_WRITES_TO_INPUT: u32 = 0x4000_4500;
+/// What changes the device itself, for every program that has it open: repeat rate, key codes, force feedback (two),
+/// having it alone; and from this one on, the range of an axis.
+const INPUT_CHANGES: [u32; 5] = [0x03, 0x04, 0x80, 0x81, 0x90];
+const INPUT_AXIS_CHANGES_FROM: u32 = 0xc0;
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -111,6 +122,7 @@ pub struct ArchTable {
     pub audit_arch: u32,
     pub watched: &'static [(u32, Watched)],
     pub denied: &'static [u32],
+    pub ioctl: u32,
     pub reject_x32: bool,
 }
 
@@ -124,6 +136,7 @@ pub const X86_64: ArchTable = ArchTable {
         (425, Watched::IoUringSetup),
     ],
     denied: &[426, 427],
+    ioctl: 16,
     reject_x32: true,
 };
 
@@ -138,6 +151,7 @@ pub const I386: ArchTable = ArchTable {
         (425, Watched::IoUringSetup),
     ],
     denied: &[426, 427],
+    ioctl: 54,
     reject_x32: false,
 };
 
@@ -151,6 +165,7 @@ pub const AARCH64: ArchTable = ArchTable {
         (425, Watched::IoUringSetup),
     ],
     denied: &[426, 427],
+    ioctl: 29,
     reject_x32: false,
 };
 
@@ -184,8 +199,29 @@ fn jump(code: u16, k: u32, jt: u8, jf: u8) -> SockFilter {
     SockFilter { code, jt, jf, k }
 }
 
+/// What is decided about an `ioctl`: no change to an input device (the sandbox may only look at a game controller, which
+/// the desktop uses too), anything else is allowed.
+fn input_changes() -> Vec<SockFilter> {
+    let mut block = vec![
+        stmt(BPF_LD_W_ABS, OFF_SECOND_ARG),
+        stmt(BPF_AND_K, IOCTL_WRITES_AND_KIND),
+        jump(BPF_JMP_JEQ_K, IOCTL_WRITES_TO_INPUT, 1, 0),
+        stmt(BPF_RET_K, SECCOMP_RET_ALLOW),
+        stmt(BPF_LD_W_ABS, OFF_SECOND_ARG),
+        stmt(BPF_AND_K, 0xff),
+        jump(BPF_JMP_JGE_K, INPUT_AXIS_CHANGES_FROM, 0, 1),
+        stmt(BPF_RET_K, SECCOMP_RET_ERRNO | libc::EPERM as u32),
+    ];
+    for nr in INPUT_CHANGES {
+        block.push(jump(BPF_JMP_JEQ_K, nr, 0, 1));
+        block.push(stmt(BPF_RET_K, SECCOMP_RET_ERRNO | libc::EPERM as u32));
+    }
+    block.push(stmt(BPF_RET_K, SECCOMP_RET_ALLOW));
+    block
+}
+
 /// Build the BPF program. Layout per arch block:
-/// `JEQ arch ? next : skip-block`, `LD nr`, [x32 check], then for each
+/// `JEQ arch ? next : skip-block`, `LD nr`, [x32 check], the `ioctl` part, then for each
 /// syscall `JEQ nr ? next : skip-one`, `RET action`, and finally `RET ALLOW`.
 /// Anything matching no block hits the trailing `RET KILL_PROCESS`.
 pub fn build_filter(tables: &[ArchTable]) -> Vec<SockFilter> {
@@ -196,6 +232,9 @@ pub fn build_filter(tables: &[ArchTable]) -> Vec<SockFilter> {
             block.push(jump(BPF_JMP_JGE_K, X32_SYSCALL_BIT, 0, 1));
             block.push(stmt(BPF_RET_K, SECCOMP_RET_KILL_PROCESS));
         }
+        let changes = input_changes();
+        block.push(jump(BPF_JMP_JEQ_K, t.ioctl, 0, changes.len() as u8));
+        block.extend(changes);
         for (nr, _) in t.watched {
             block.push(jump(BPF_JMP_JEQ_K, *nr, 0, 1));
             block.push(stmt(BPF_RET_K, SECCOMP_RET_USER_NOTIF));
@@ -498,12 +537,24 @@ mod tests {
 
     /// Small BPF interpreter so the program's verdicts are tested, not just its shape.
     fn run(prog: &[SockFilter], arch: u32, nr: u32) -> u32 {
+        run_with(prog, arch, nr, 0)
+    }
+
+    fn run_with(prog: &[SockFilter], arch: u32, nr: u32, second_argument: u32) -> u32 {
         let mut a = 0u32;
         let mut pc = 0usize;
         loop {
             let i = prog[pc];
             match i.code {
-                BPF_LD_W_ABS => a = if i.k == OFF_ARCH { arch } else { nr },
+                BPF_LD_W_ABS => {
+                    a = match i.k {
+                        OFF_NR => nr,
+                        OFF_ARCH => arch,
+                        OFF_SECOND_ARG => second_argument,
+                        k => panic!("reads at {k}"),
+                    }
+                }
+                BPF_AND_K => a &= i.k,
                 BPF_JMP_JEQ_K => {
                     pc += if a == i.k { i.jt as usize } else { i.jf as usize };
                 }
@@ -514,6 +565,28 @@ mod tests {
                 c => panic!("unknown opcode {c:#x}"),
             }
             pc += 1;
+        }
+    }
+
+    /// A controller that the sandbox may read is also the desktop's: it must not be given other buttons, other axes, or
+    /// be taken away from the programs outside.
+    #[test]
+    fn an_input_device_can_be_read_and_not_changed() {
+        let p = build_filter(&[X86_64, I386, AARCH64]);
+        let refused = SECCOMP_RET_ERRNO | libc::EPERM as u32;
+        for (arch, ioctl) in [(AUDIT_ARCH_X86_64, 16), (AUDIT_ARCH_I386, 54), (AUDIT_ARCH_AARCH64, 29)] {
+            // EVIOCSREP, EVIOCSKEYCODE, EVIOCSKEYCODE_V2, EVIOCSFF (64 and 32 bit), EVIOCRMFF, EVIOCGRAB, EVIOCSABS of the
+            // first and the last axis.
+            for change in [0x4008_4503, 0x4008_4504, 0x4028_4504, 0x4030_4580, 0x402c_4580, 0x4004_4581, 0x4004_4590, 0x4018_45c0, 0x4018_45ff] {
+                assert_eq!(run_with(&p, arch, ioctl, change), refused, "{arch:#x} {change:#x}");
+                // The same number in another call is only a number.
+                assert_eq!(run_with(&p, arch, if arch == AUDIT_ARCH_AARCH64 { 63 } else { 0 }, change), SECCOMP_RET_ALLOW);
+            }
+            // Its name, buttons and axes, its state; which clock it counts by; and calls of other devices (a terminal, a
+            // graphics card).
+            for look in [0x8100_4506, 0x8060_4521, 0x8018_4540, 0x8008_4504, 0x4004_45a0, 0x5401, 0xc010_6409, 0x4004_4690] {
+                assert_eq!(run_with(&p, arch, ioctl, look), SECCOMP_RET_ALLOW, "{arch:#x} {look:#x}");
+            }
         }
     }
 

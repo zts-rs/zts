@@ -1,7 +1,8 @@
-//! `zts settings <app>`: the window, sound and graphics card of a title (Linux). On Windows a title uses the desktop's
+//! `zts settings <app>`: the window, sound, game controllers, graphics card and language of a title (Linux). On Windows a title uses the desktop's
 //! own, so there is nothing to choose.
 
-use zts_core::profile::{AudioMode, DisplayMode, GpuMode, GpuSection, Profile};
+use zts_core::language;
+use zts_core::profile::{AppKind, AudioMode, DisplayMode, GpuMode, GpuSection, Profile};
 use zts_core::{Result, ZtsError};
 
 /// A graphics card the user can pick, with the device nodes it needs.
@@ -30,8 +31,13 @@ pub struct Changes {
     pub size: Option<(u32, u32)>,
     pub fullscreen: Option<bool>,
     pub sound: Option<bool>,
+    pub controller: Option<bool>,
     /// `off`, `on` (the main card) or a card's id.
     pub gpu: Option<String>,
+    /// Whether a Windows app draws with DXVK on that card, where zts has it.
+    pub dxvk: Option<bool>,
+    /// The language of the Windows it finds.
+    pub language: Option<&'static language::Language>,
 }
 
 fn on_off(option: &str, v: &str) -> Result<bool> {
@@ -52,7 +58,7 @@ impl Changes {
                     .ok_or_else(|| ZtsError::Usage(format!("--size must look like 1920x1080, not {v:?}")))
             })
             .transpose()?;
-        Ok(Changes { window: switch("--window")?, size, fullscreen: switch("--fullscreen")?, sound: switch("--sound")?, gpu: get("--gpu") })
+        Ok(Changes { window: switch("--window")?, size, fullscreen: switch("--fullscreen")?, sound: switch("--sound")?, controller: switch("--controller")?, gpu: get("--gpu"), dxvk: switch("--dxvk")?, language: get("--language").map(|l| language::named(&l)).transpose()? })
     }
 
     pub fn is_empty(&self) -> bool {
@@ -70,7 +76,7 @@ impl Changes {
                 ZtsError::Usage(format!("--gpu must be on, off or one of: {}", if known.is_empty() { "(no card found)".into() } else { known.join(", ") }))
             })?,
         };
-        Ok(Some(GpuSection { mode: GpuMode::Allowlist, devices: card.devices.clone() }))
+        Ok(Some(GpuSection { mode: GpuMode::Allowlist, devices: card.devices.clone(), ..GpuSection::default() }))
     }
 
     /// The change to make to a profile, or why it cannot be made.
@@ -89,8 +95,17 @@ impl Changes {
             if let Some(on) = self.sound {
                 p.audio.mode = if on { AudioMode::OutputOnly } else { AudioMode::None };
             }
+            if let Some(on) = self.controller {
+                p.input.controllers = on;
+            }
             if let Some(gpu) = gpu {
-                p.gpu = gpu;
+                p.gpu = GpuSection { dxvk: p.gpu.dxvk, ..gpu };
+            }
+            if let Some(on) = self.dxvk {
+                p.gpu.dxvk = on;
+            }
+            if let Some(l) = self.language {
+                p.app.language = (l.id != language::USUAL).then(|| l.id.into());
             }
         })
     }
@@ -108,7 +123,12 @@ pub fn json(p: &Profile, cards: &[Card]) -> serde_json::Value {
         "height": p.display.height,
         "fullscreen": p.display.fullscreen,
         "sound": p.audio.mode == AudioMode::OutputOnly,
+        "controller": p.input.controllers,
         "gpu": gpu,
+        // (A Linux app has nothing to do with it.)
+        "dxvk": (p.app.kind == AppKind::Windows).then_some(p.gpu.dxvk),
+        "language": (p.app.kind == AppKind::Windows).then(|| p.app.language.as_deref().unwrap_or(language::USUAL)),
+        "languages": language::LANGUAGES.iter().map(|l| serde_json::json!({ "id": l.id, "name": l.name })).collect::<Vec<_>>(),
         "cards": cards.iter().map(|c| serde_json::json!({ "id": c.id, "maker": c.maker, "main": c.main })).collect::<Vec<_>>(),
     })
 }
@@ -116,7 +136,6 @@ pub fn json(p: &Profile, cards: &[Card]) -> serde_json::Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use zts_core::profile::AppKind;
 
     fn cards() -> Vec<Card> {
         let c = |id: &str, maker: &str, main, devices: &[&str]| Card { id: id.into(), maker: maker.into(), main, devices: devices.iter().map(|d| d.to_string()).collect() };
@@ -133,12 +152,13 @@ mod tests {
 
     #[test]
     fn a_game_gets_its_window_sound_and_card() {
-        let p = changed(&[("--window", "on"), ("--sound", "on"), ("--gpu", "on"), ("--size", "1920x1080"), ("--fullscreen", "on")]).unwrap();
+        let p = changed(&[("--window", "on"), ("--sound", "on"), ("--controller", "on"), ("--gpu", "on"), ("--size", "1920x1080"), ("--fullscreen", "on")]).unwrap();
         let v = json(&p, &cards());
         assert_eq!(
             (&v["window"], &v["width"], &v["height"], &v["fullscreen"], &v["sound"], &v["gpu"]),
             (&true.into(), &1920.into(), &1080.into(), &true.into(), &true.into(), &"renderD129".into())
         );
+        assert!(p.input.controllers && v["controller"] == true);
         assert_eq!(p.gpu.devices, ["/dev/dri/renderD129"]);
         assert_eq!(changed(&[("--gpu", "renderD128")]).unwrap().gpu.devices, ["/dev/dri/renderD128", "/dev/nvidia0"]);
     }
@@ -146,13 +166,33 @@ mod tests {
     #[test]
     fn what_is_not_named_stays_as_it_was() {
         let p = changed(&[("--sound", "on")]).unwrap();
-        assert_eq!((p.display.mode, p.gpu.mode), (DisplayMode::None, GpuMode::Software));
+        assert_eq!((p.display.mode, p.gpu.mode, p.input.controllers), (DisplayMode::None, GpuMode::Software, false));
         assert_eq!(json(&changed(&[("--gpu", "off")]).unwrap(), &cards())["gpu"], "off");
     }
 
     #[test]
+    fn dxvk_stays_off_when_another_card_is_chosen() {
+        let mut p = changed(&[("--gpu", "on"), ("--dxvk", "off")]).unwrap();
+        assert!(!p.gpu.dxvk && json(&p, &cards())["dxvk"] == false);
+        let other = Changes { gpu: Some("renderD128".into()), ..Changes::default() };
+        other.resolve(&cards()).unwrap()(&mut p);
+        assert!(!p.gpu.dxvk && p.gpu.devices.len() == 2);
+    }
+
+    #[test]
+    fn a_game_made_for_another_windows_gets_its_language() {
+        let p = changed(&[("--language", "ja")]).unwrap();
+        assert_eq!((p.app.language.as_deref(), &json(&p, &cards())["language"]), (Some("ja_JP"), &"ja_JP".into()));
+        let usual = changed(&[("--language", "english")]).unwrap();
+        assert_eq!((usual.app.language.as_deref(), &json(&usual, &cards())["language"]), (None, &"en_US".into()));
+        assert_eq!(json(&usual, &cards())["languages"][0], serde_json::json!({ "id": "en_US", "name": "English" }));
+        let linux = Profile::new("g", AppKind::Linux, "g", &"0".repeat(64));
+        assert!(json(&linux, &cards())["language"].is_null(), "there is nothing to choose");
+    }
+
+    #[test]
     fn a_wrong_value_is_refused_with_what_is_allowed() {
-        for (option, value, why) in [("--window", "yes", "on or off"), ("--size", "big", "1920x1080"), ("--gpu", "renderD7", "renderD129 (AMD)"), ("--size", "10x10", "width")] {
+        for (option, value, why) in [("--window", "yes", "on or off"), ("--size", "big", "1920x1080"), ("--gpu", "renderD7", "renderD129 (AMD)"), ("--size", "10x10", "width"), ("--language", "elvish", "ja_JP (Japanese)")] {
             let e = changed(&[(option, value)]).unwrap_err().to_string();
             assert!(e.contains(why), "{option} {value}: {e}");
         }
@@ -163,7 +203,7 @@ mod tests {
     #[test]
     fn a_device_list_written_by_hand_is_called_custom() {
         let mut p = changed(&[]).unwrap();
-        p.gpu = GpuSection { mode: GpuMode::Allowlist, devices: vec!["/dev/dri/card0".into()] };
+        p.gpu = GpuSection { mode: GpuMode::Allowlist, devices: vec!["/dev/dri/card0".into()], ..GpuSection::default() };
         assert_eq!(json(&p, &cards())["gpu"], "custom");
     }
 }

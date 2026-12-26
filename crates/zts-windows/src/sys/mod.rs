@@ -13,7 +13,10 @@ mod pipesrv;
 mod proc;
 mod sbie;
 mod trace;
+mod unpack;
 mod watch;
+
+pub use unpack::{main as unpacker_main, Unpacker, SUBCOMMAND as UNPACKER_SUBCOMMAND};
 
 use std::ffi::c_void;
 use std::io;
@@ -360,6 +363,7 @@ impl Platform for WinPlatform {
     fn diagnostics(&self) -> Vec<Diagnostic> {
         let mut v = self.sbie.diagnostics();
         v.extend(watch::diagnostics());
+        v.extend(Unpacker::new().ok().map(|unpacker| zts_core::unpack::check(&unpacker)));
         v
     }
 }

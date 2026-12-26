@@ -176,7 +176,7 @@ mod tests {
 
     #[test]
     fn allowlist_requires_real_char_devices() {
-        let g = GpuSection { mode: GpuMode::Allowlist, devices: vec!["/dev/dri/renderD128".into()] };
+        let g = GpuSection { mode: GpuMode::Allowlist, devices: vec!["/dev/dri/renderD128".into()], ..GpuSection::default() };
         // A regular file / directory standing in for the device is refused.
         let reg = std::fs::metadata("/etc/hostname").or_else(|_| std::fs::metadata("/usr")).unwrap().file_type();
         assert!(resolve_with(&g, |_| Ok(reg)).is_err());
@@ -186,7 +186,7 @@ mod tests {
             let x = resolve_with(&g, |_| Ok(chr)).unwrap();
             assert_eq!(x.devices, vec![PathBuf::from("/dev/dri/renderD128")]);
             assert!(x.env.is_empty(), "a Mesa card needs no choice: {:?}", x.env);
-            let g = GpuSection { mode: GpuMode::Allowlist, devices: vec!["/dev/dri/renderD128".into(), "/dev/nvidia0".into(), "/dev/nvidiactl".into()] };
+            let g = GpuSection { mode: GpuMode::Allowlist, devices: vec!["/dev/dri/renderD128".into(), "/dev/nvidia0".into(), "/dev/nvidiactl".into()], ..GpuSection::default() };
             let x = resolve_with(&g, |_| Ok(chr)).unwrap();
             assert!(x.env.contains(&("__GLX_VENDOR_LIBRARY_NAME".into(), "nvidia".into())), "{:?}", x.env);
             // Without this one file NVIDIA's driver thinks its module is not loaded, and Vulkan games draw on the processor.
@@ -195,7 +195,7 @@ mod tests {
             assert!(x.sys_ro.iter().all(|p| guard.check(p).is_ok()));
             assert!(guard.check(Path::new("/sys/module/nvidia/sections")).is_err() && guard.check(Path::new("/sys/module")).is_err());
         }
-        let wild = GpuSection { mode: GpuMode::Allowlist, devices: vec!["/dev/dri/*".into()] };
+        let wild = GpuSection { mode: GpuMode::Allowlist, devices: vec!["/dev/dri/*".into()], ..GpuSection::default() };
         assert!(resolve_with(&wild, |_| Ok(chr)).is_err());
     }
 }

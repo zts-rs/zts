@@ -5,12 +5,12 @@ use std::sync::{Arc, Mutex};
 
 use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
 use zts_core::profile::AppKind;
-use zts_ui::{import, single, startup, Added, Adding, Alert, Check, CloseDecision, Drive, Library, NewApp, Programs, Readiness, Settings, Start, Ui};
+use zts_ui::{import, shortcut, single, startup, Added, Adding, Alert, Answer, Back, Brought, Check, CloseDecision, Copied, Done, Drive, Dxvk, Library, NewApp, NewFiles, Note, Picture, Room, Programs, Readiness, Save, Settings, Start, Ui};
 
 type SharedUi = Arc<Mutex<Ui>>;
 
 /// What the command line asked to open ("Run in zts" starts `zts-ui.exe "<file>"`), handed to the page once.
-struct Startup(Mutex<Option<Result<String, String>>>);
+struct Startup(Mutex<Option<single::Handoff>>);
 
 async fn blocking<T: Send + 'static>(operation: impl FnOnce() -> Result<T, String> + Send + 'static) -> Result<T, String> {
     tauri::async_runtime::spawn_blocking(operation)
@@ -46,11 +46,8 @@ async fn doctor() -> Result<Readiness, String> {
 /// could be lost before the page is listening), then opens the Add flow with it exactly as a dropped file does.
 /// A start with no argument answers `None`; an argument that cannot be opened answers an error the page shows.
 #[tauri::command]
-fn initial_target(startup: State<'_, Startup>) -> Result<Option<String>, String> {
-    match startup.0.lock().ok().and_then(|mut target| target.take()) {
-        Some(handoff) => handoff.map(Some),
-        None => Ok(None),
-    }
+fn initial_target(startup: State<'_, Startup>) -> Option<single::Handoff> {
+    startup.0.lock().ok().and_then(|mut target| target.take())
 }
 
 #[tauri::command]
@@ -78,7 +75,95 @@ async fn add_app(window: tauri::WebviewWindow, adding: State<'_, Arc<Adding>>, p
     .await
 }
 
-/// Ends the add that is running; `add_app` then answers that it was cancelled.
+/// Has zts take an archive apart for the Add flow, which then goes on with the folder that this answers.
+#[tauri::command]
+async fn unpack_source(window: tauri::WebviewWindow, adding: State<'_, Arc<Adding>>, path: String, password: Option<String>) -> Result<Answer<String>, String> {
+    let adding = adding.inner().clone();
+    command(move |ui| {
+        ui.unpack(Path::new(&path), password.as_deref(), &adding, &|progress| {
+            let _ = window.emit("zts-adding", progress);
+        })
+    })
+    .await
+}
+
+/// The unpacked files are not added after all.
+#[tauri::command]
+async fn forget_unpacked(folder: String) -> Result<(), String> {
+    command(move |ui| ui.forget_unpacked(Path::new(&folder))).await
+}
+
+/// Puts files of the user's (or some that were `added` with the app) over the ones in the app's sandbox. zts itself refuses
+/// while the app runs.
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+async fn put_files(window: tauri::WebviewWindow, adding: State<'_, Arc<Adding>>, name: String, files: Vec<String>, added: bool, into: Option<String>, password: Option<String>) -> Result<Answer<Done>, String> {
+    let adding = adding.inner().clone();
+    command(move |ui| {
+        let new = NewFiles { files: &files, added, into: into.as_deref(), password: password.as_deref() };
+        ui.put(&name, &new, &adding, &|progress| {
+            let _ = window.emit("zts-adding", progress);
+        })
+    })
+    .await
+}
+
+#[tauri::command]
+async fn take_back(name: String) -> Result<Back, String> {
+    command(move |ui| ui.take_back(&name)).await
+}
+
+#[tauri::command]
+async fn picture(name: String) -> Result<Option<Picture>, String> {
+    command(move |ui| ui.picture(&name)).await
+}
+
+#[tauri::command]
+async fn notes(name: String) -> Result<Vec<Note>, String> {
+    command(move |ui| ui.notes(&name)).await
+}
+
+#[tauri::command]
+async fn texts(name: String) -> Result<Vec<String>, String> {
+    command(move |ui| ui.texts(&name)).await
+}
+
+#[tauri::command]
+async fn text(name: String, file: String) -> Result<String, String> {
+    command(move |ui| ui.text(&name, &file)).await
+}
+
+#[tauri::command]
+async fn save_text(name: String, file: String, text: String) -> Result<bool, String> {
+    command(move |ui| ui.save_text(&name, &file, &text)).await
+}
+
+#[tauri::command]
+async fn room(name: String) -> Result<Room, String> {
+    command(move |ui| ui.room(&name)).await
+}
+
+#[tauri::command]
+async fn free(name: String) -> Result<String, String> {
+    command(move |ui| ui.free(&name)).await
+}
+
+#[tauri::command]
+async fn saves(name: String) -> Result<Vec<Save>, String> {
+    command(move |ui| ui.saves(&name)).await
+}
+
+#[tauri::command]
+async fn bring_saves(name: String, from: String) -> Result<Brought, String> {
+    command(move |ui| ui.bring_saves(&name, &from)).await
+}
+
+#[tauri::command]
+async fn copy_saves(name: String, to: String) -> Result<Copied, String> {
+    command(move |ui| ui.copy_saves(&name, &to)).await
+}
+
+/// Ends the add or the unpacking that is running, which then answers that it was cancelled.
 #[tauri::command]
 async fn cancel_add(adding: State<'_, Arc<Adding>>) -> Result<(), String> {
     adding.cancel();
@@ -104,6 +189,12 @@ async fn play(window: tauri::WebviewWindow, ui: State<'_, SharedUi>, name: Strin
         tauri::async_runtime::spawn_blocking(move || watch_quiet_title(&ui, &window, &watched));
     }
     Ok(())
+}
+
+/// Starts another program of the title's this one time: an update that was put into its sandbox, a settings tool.
+#[tauri::command]
+async fn play_once(ui: State<'_, SharedUi>, name: String, program: String, options: String) -> Result<(), String> {
+    with_ui(ui.inner().clone(), move |ui| ui.play_once(&name, &program, &options)).await
 }
 
 /// Starts a Linux installer in the user's terminal, where it can ask its questions.
@@ -158,17 +249,17 @@ async fn programs(name: String) -> Result<Programs, String> {
     command(move |ui| ui.programs(&name)).await
 }
 
-/// `program`: a program from the title's box; `file`: one of the added files; neither: the added file as it is. Under the
-/// launcher's mutex, like Play.
+/// `program`: a program from the title's box; `file`: one of the added files; neither: the added file as it is. `options`:
+/// what it is started with; `beside`: what runs beside it (empty: nothing). Under the launcher's mutex, like Play.
 #[tauri::command]
-async fn choose_program(ui: State<'_, SharedUi>, name: String, program: Option<String>, file: Option<String>) -> Result<(), String> {
+async fn choose_program(ui: State<'_, SharedUi>, name: String, program: Option<String>, file: Option<String>, options: Option<String>, beside: Option<String>) -> Result<(), String> {
     with_ui(ui.inner().clone(), move |ui| {
         let start = match (&program, &file) {
             (Some(program), _) => Start::InBox(program),
             (None, Some(file)) => Start::OfTheAdded(file),
             (None, None) => Start::Added,
         };
-        ui.choose_program(&name, start)
+        ui.choose_program(&name, start, options.as_deref(), beside.as_deref())
     })
     .await
 }
@@ -181,6 +272,11 @@ async fn settings(name: String) -> Result<Settings, String> {
 #[tauri::command]
 async fn change_settings(ui: State<'_, SharedUi>, name: String, settings: Settings) -> Result<(), String> {
     with_ui(ui.inner().clone(), move |ui| ui.change_settings(&name, &settings)).await
+}
+
+#[tauri::command]
+async fn take_dxvk(files: Vec<String>) -> Result<Dxvk, String> {
+    command(move |ui| ui.take_dxvk(&files)).await
 }
 
 /// The drives that can hold apps (none to choose from on Linux).
@@ -209,7 +305,19 @@ async fn resume_once(instance: String) -> Result<(), String> {
 /// title cannot start in between the running check and `zts remove`.
 #[tauri::command]
 async fn remove_app(ui: State<'_, SharedUi>, name: String) -> Result<(), String> {
-    with_ui(ui.inner().clone(), move |ui| ui.remove(&name)).await
+    with_ui(ui.inner().clone(), move |ui| {
+        ui.remove(&name)?;
+        shortcut::forget(&name);
+        Ok(())
+    }).await
+}
+
+#[tauri::command]
+async fn add_shortcut(name: String) -> Result<String, String> {
+    command(move |ui| {
+        let launcher = std::env::current_exe().map_err(|_| "Could not find the desktop app installation.")?;
+        ui.add_shortcut(&name, &launcher)
+    }).await
 }
 
 #[tauri::command]
@@ -238,15 +346,7 @@ fn forward_later_starts(guard: single::Guard, app: AppHandle) {
         let _ = window.unminimize();
         let _ = window.show();
         let _ = window.set_focus();
-        match request {
-            single::Handoff::Open(path) => {
-                let _ = window.emit("zts-import", path);
-            }
-            single::Handoff::Notice(text) => {
-                let _ = window.emit("zts-notice", text);
-            }
-            single::Handoff::Focus => {}
-        }
+        let _ = window.emit("zts-asked", request);
     });
 }
 
@@ -276,13 +376,13 @@ fn main() {
                 None => ui,
             })));
             app.manage(Arc::new(Adding::default()));
-            app.manage(Startup(Mutex::new(target)));
+            app.manage(Startup(Mutex::new(Some(target))));
             if let Some(guard) = guard.take() {
                 forward_later_starts(guard, app.handle().clone());
             }
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![library, doctor, initial_target, inspect_source, add_app, cancel_add, verify_app, play, play_in_terminal, programs, choose_program, settings, change_settings, drives, use_drive, stop, resume_once, remove_app, alerts, confirm_close])
+        .invoke_handler(tauri::generate_handler![library, doctor, initial_target, inspect_source, unpack_source, forget_unpacked, add_app, cancel_add, put_files, take_back, notes, texts, text, save_text, room, free, picture, saves, bring_saves, copy_saves, verify_app, play, play_once, play_in_terminal, programs, choose_program, settings, change_settings, take_dxvk, drives, use_drive, stop, resume_once, remove_app, add_shortcut, alerts, confirm_close])
         .on_window_event(|window, event| match event {
             WindowEvent::DragDrop(tauri::DragDropEvent::Drop { paths, .. }) => {
                 if let Some(path) = paths.first().and_then(|path| path.to_str()) {

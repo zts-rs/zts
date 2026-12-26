@@ -30,6 +30,11 @@ pub struct RunReport {
     pub clue: Option<String>,
     /// Something about this PC that keeps many apps from working and may be the reason.
     pub hint: Option<String>,
+    /// Why videos of the title could not play, and what plays them.
+    pub videos: Option<String>,
+    /// See [`crate::policy::Tally`].
+    pub internet: usize,
+    pub autostart: usize,
 }
 
 impl RunReport {
@@ -45,6 +50,26 @@ impl RunReport {
             return None;
         }
         serde_json::from_slice(&text).ok()
+    }
+
+    /// What the title tried that matters to someone who does not trust it. `None`: neither of these.
+    pub fn what_it_tried(&self) -> Option<String> {
+        let mut tried = Vec::new();
+        match self.internet {
+            0 => {}
+            1 => tried.push("tried to reach the internet once (blocked)".to_string()),
+            n => tried.push(format!("tried to reach the internet {n} times (blocked)")),
+        }
+        if self.autostart > 0 {
+            tried.push("set itself to start with the computer (only inside its sandbox, so it does not)".into());
+        }
+        (!tried.is_empty()).then(|| format!("In its last run it {}.", tried.join(" and ")))
+    }
+
+    /// What it did without, though it ended well. (No full stop: it may end with a command to copy.)
+    pub fn what_it_missed(&self) -> Option<String> {
+        // (Otherwise it is a part of why it ended.)
+        self.videos.as_deref().filter(|_| self.exit_code == Some(0)).map(sentence)
     }
 
     /// Why the title ended with an error, in words for someone who does not know the codes. `None`: nothing is known
@@ -63,9 +88,9 @@ impl RunReport {
             (None, Some(signal)) => signal_end(signal),
             _ => None,
         };
-        match (known, &self.hint) {
+        match (known, self.hint.as_ref().or(self.videos.as_ref())) {
             (Some(known), Some(hint)) => Some(format!("{known}. {}", sentence(hint))),
-            (known, hint) => known.or_else(|| hint.clone()),
+            (known, hint) => known.or_else(|| hint.cloned()),
         }
     }
 }
@@ -108,12 +133,29 @@ pub fn clue(output: &str) -> Option<String> {
         if line.contains("Wine Mono is not installed") {
             return Some("it is made for the .NET Framework, which Wine only has with the wine-mono package".into());
         }
+        if line.contains("Failed to initialize DXVK") || line.contains("DXVK: No adapters found") {
+            return Some("DXVK could not start: this graphics card or its driver is too old for it. Turn DXVK off in the app's settings".into());
+        }
         if let Some(library) = between(line, "error while loading shared libraries: ", ":") {
             return Some(format!("{} is missing", plain(library)));
         }
+        if ["fuse: device not found", "fuse: failed to open", "fusermount"].iter().any(|says| line.contains(says)) {
+            return Some("it mounts an image with its files (FUSE), and an app in the sandbox cannot mount anything. Unpack that image first and add the folder".into());
+        }
+    }
+    if let Some(program) = output.lines().rfind(|line| !line.trim().is_empty()).and_then(not_there) {
+        return Some(format!("its start script needs {}, which is not on this computer", plain(program)));
     }
     let missing = missing_dlls(output);
     (!missing.is_empty()).then(|| needs::are_missing(&missing))
+}
+
+/// The program that a shell did not find: `start.sh: line 3: dwarfs: command not found`, or `start.sh: 3: dwarfs: not found`.
+fn not_there(line: &str) -> Option<&str> {
+    let (rest, program) = line.trim_end().strip_suffix(": command not found").or_else(|| line.trim_end().strip_suffix(": not found"))?.rsplit_once(": ")?;
+    let (_, place) = rest.rsplit_once(": ")?;
+    let number = place.strip_prefix("line ").unwrap_or(place);
+    (!number.is_empty() && number.bytes().all(|b| b.is_ascii_digit())).then_some(program)
 }
 
 /// The `.dll` files that Wine did not find and that kept the program from starting.
@@ -138,7 +180,7 @@ fn between<'a>(line: &'a str, from: &str, to: &str) -> Option<&'a str> {
 
 /// Why a title without a window could not go on: it asked for one.
 pub fn no_window_clue(output: &str) -> Option<String> {
-    const SAYS: &[&str] = &["cannot open display", "can't open display", "unable to open display", "could not open display", "cannot connect to x server", "failed to open display", "no protocol specified", "could not connect to display", "missing x server or $display", "couldn't open x11 display"];
+    const SAYS: &[&str] = &["cannot open display", "can't open display", "unable to open display", "could not open display", "cannot connect to x server", "failed to open display", "no protocol specified", "could not connect to display", "missing x server or $display", "couldn't open x11 display", "nodrv_createwindow"];
     let output = output.to_lowercase();
     SAYS.iter().any(|says| output.contains(says)).then(|| "it needs a window, and this app has none: turn Window on in its settings".into())
 }
@@ -152,9 +194,52 @@ pub(crate) fn plain(name: &str) -> String {
 mod tests {
     use super::*;
 
+    /// Linux downloads often start with a script that mounts an image, with tools of the one who packed it.
+    #[test]
+    fn a_start_script_that_cannot_go_on_says_why() {
+        for says in ["fuse: device not found, try 'modprobe fuse' first\n", "fusermount3: mount failed: Operation not permitted\ndone\n", "fuse: failed to open /dev/fuse: No such file or directory"] {
+            let clue = clue(says).unwrap();
+            assert!(clue.contains("mount") && clue.contains("npack"), "{clue}");
+        }
+        for says in ["/app/start.sh: line 3: dwarfs: command not found\n", "hello\n./start.sh: 3: dwarfs: not found\n\n"] {
+            assert_eq!(clue(says).as_deref(), Some("its start script needs dwarfs, which is not on this computer"), "{says}");
+        }
+        // Many a script tries a program that it can do without.
+        assert_eq!(clue("start.sh: line 3: gamemoderun: command not found\nthe game: no save found\n"), None);
+        assert_eq!(clue("texture: not found\n"), None);
+    }
+
+    #[test]
+    fn videos_that_did_not_play_are_told_after_any_end() {
+        let videos = Some("its videos could not play here".to_string());
+        assert_eq!(RunReport::default().what_it_missed(), None);
+        let clean = RunReport { exit_code: Some(0), videos: videos.clone(), ..RunReport::default() };
+        assert_eq!(clean.what_it_missed().as_deref(), Some("Its videos could not play here"));
+        assert_eq!(clean.why_it_ended(), None);
+        // They may well be the reason: many a game cannot go on without its first video. Then once is enough.
+        let crash = RunReport { signal: Some(11), exit_code: None, ..clean.clone() };
+        assert_eq!(crash.why_it_ended().as_deref(), Some("it crashed (signal 11). Its videos could not play here"));
+        assert_eq!(crash.what_it_missed(), None);
+        assert_eq!(RunReport { exit_code: Some(1), ..clean.clone() }.why_it_ended(), videos);
+        assert_eq!(RunReport { exit_code: Some(1), clue: Some("x.dll is missing".into()), ..clean }.why_it_ended().as_deref(), Some("x.dll is missing"));
+    }
+
+    #[test]
+    fn what_a_program_tried_is_said_in_one_sentence() {
+        let tried = |internet: usize, autostart: usize| RunReport { internet, autostart, ..RunReport::default() }.what_it_tried();
+        assert_eq!(tried(0, 0), None);
+        assert_eq!(tried(1, 0).unwrap(), "In its last run it tried to reach the internet once (blocked).");
+        assert_eq!(tried(57, 0).unwrap(), "In its last run it tried to reach the internet 57 times (blocked).");
+        assert_eq!(tried(0, 3).unwrap(), "In its last run it set itself to start with the computer (only inside its sandbox, so it does not).");
+        assert_eq!(
+            tried(2, 1).unwrap(),
+            "In its last run it tried to reach the internet 2 times (blocked) and set itself to start with the computer (only inside its sandbox, so it does not)."
+        );
+    }
+
     #[test]
     fn a_program_that_found_no_screen_says_so_in_many_ways() {
-        for says in ["browser_x64: cannot connect to X server ", "Error: Can't open display: ", "Gtk-WARNING **: cannot open display: ", "qt.qpa.xcb: could not connect to display"] {
+        for says in ["browser_x64: cannot connect to X server ", "Error: Can't open display: ", "Gtk-WARNING **: cannot open display: ", "qt.qpa.xcb: could not connect to display", "0074:err:winediag:nodrv_CreateWindow Application tried to create a window, but no driver could be loaded."] {
             assert!(no_window_clue(says).unwrap().contains("Window"), "{says}");
         }
         assert_eq!(no_window_clue("display settings loaded"), None);
@@ -190,6 +275,13 @@ mod tests {
         let mono = "0024:err:mscoree:CLRRuntimeInfo_GetRuntimeHost Wine Mono is not installed\n";
         let says = clue(mono).unwrap();
         assert!(says.contains(".NET Framework") && says.contains("wine-mono"), "{says}");
+    }
+
+    #[test]
+    fn a_card_that_is_too_old_for_dxvk_says_what_to_turn_off() {
+        let says = clue("err:   DxvkInstance::createInstance: Failed to create Vulkan instance\nerr:   Failed to initialize DXVK.\n").unwrap();
+        assert!(says.contains("Turn DXVK off"), "{says}");
+        assert_eq!(clue("info:  DXVK: v3.2.1\n"), None);
     }
 
     #[test]

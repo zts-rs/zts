@@ -22,7 +22,19 @@ const SKIPPED_PARTS: &[&str] = &["crashhandler", "crashpad", "crashreport", "cra
 /// Whether a file called `name` is worth offering: an `.exe` that is no uninstaller, runtime or crash reporter.
 pub fn is_program_name(name: &str) -> bool {
     let n = name.to_lowercase();
-    n.ends_with(".exe") && !SKIPPED_STARTS.iter().any(|s| n.starts_with(s)) && !SKIPPED_PARTS.iter().any(|s| n.contains(s))
+    windows_file(name) == Some(WindowsFile::Program) && !SKIPPED_STARTS.iter().any(|s| n.starts_with(s)) && !SKIPPED_PARTS.iter().any(|s| n.contains(s))
+}
+
+/// Whether a script called `name` looks after an app instead of starting it.
+pub(crate) fn cleans_up(name: &str) -> bool {
+    let name = name.to_lowercase();
+    ["uninstall", "remove", "delete", "clean", "verify", "check", "backup", "redist", "driver", "directx"].iter().any(|w| name.contains(w))
+}
+
+/// Whether a file called `name` that an installer put in the box may be what starts the app: a program, or a script like
+/// `Play Game.bat`.
+pub fn is_offered(name: &str) -> bool {
+    is_program_name(name) || windows_file(name) == Some(WindowsFile::Script) && !cleans_up(name)
 }
 
 /// Whether a folder called `name` is left out wherever it is.
@@ -30,9 +42,9 @@ pub fn is_skipped_folder(name: &str) -> bool {
     SKIPPED_FOLDERS.contains(&name.to_lowercase().as_str())
 }
 
-/// The part of a file name before its `.exe`, in lower case.
+/// The part of a program's name before its `.exe`, in lower case.
 fn exe_stem(name: &str) -> Option<String> {
-    name.to_lowercase().strip_suffix(".exe").map(str::to_string)
+    (windows_file(name) == Some(WindowsFile::Program)).then(|| name[..name.len() - 4].to_lowercase())
 }
 
 /// A file Windows can start.
@@ -45,14 +57,28 @@ pub enum WindowsFile {
     Script,
 }
 
-/// What a file called `name` is to Windows, or `None` for one that cannot be started.
+/// What a file called `name` (or at this path) is to Windows, or `None` for one that cannot be started.
 pub fn windows_file(name: &str) -> Option<WindowsFile> {
-    match name.to_lowercase().rsplit_once('.')?.1 {
+    let (stem, ending) = name.rsplit(['/', '\\']).next()?.rsplit_once('.')?;
+    match ending.to_lowercase().as_str() {
         "exe" => Some(WindowsFile::Program),
+        // A program for DOS has a short name; `www.site.com` is what a download came from.
+        "com" if (1..=8).contains(&stem.len()) && !stem.contains('.') => Some(WindowsFile::Program),
         "msi" => Some(WindowsFile::Installer),
         "bat" | "cmd" => Some(WindowsFile::Script),
         _ => None,
     }
+}
+
+/// Whether the file `name` holds entries for the registry of Windows (`fix.reg`). Play cannot start it; it can be imported
+/// into the registry of the app's sandbox, once.
+pub fn is_registry_file(name: &str) -> bool {
+    name.to_lowercase().rsplit_once('.').is_some_and(|(_, ending)| ending == "reg")
+}
+
+/// Whether `zts run --once` can do something with a file called `name` on Windows.
+pub fn runs_once(name: &str) -> bool {
+    windows_file(name).is_some() || is_registry_file(name)
 }
 
 /// `typed`, the path of a program inside an app's folder, as zts stores it. Windows writes `\\` between folders, and
@@ -60,6 +86,12 @@ pub fn windows_file(name: &str) -> Option<WindowsFile> {
 pub fn inside(typed: &str, kind: crate::profile::AppKind) -> String {
     let path = if kind == crate::profile::AppKind::Windows { typed.replace('\\', "/") } else { typed.to_string() };
     path.strip_prefix("./").map(str::to_string).unwrap_or(path)
+}
+
+/// Whether `program` names a place in an app's box (`C:\\Games\\game.exe`, `/home/player/game`), and not one of its added files.
+pub fn is_in_the_box(program: &str) -> bool {
+    let b = program.as_bytes();
+    program.starts_with(['/', '\\']) || (b.len() > 2 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'\\' | b'/'))
 }
 
 /// Endings of files a Linux system starts. (Most have none; `Game.bin.x86_64` has two.)
@@ -98,6 +130,12 @@ pub fn starts_on_linux(path: &Path) -> bool {
     named && File::open(path).is_ok_and(|file| file.take(4).read_to_end(&mut head).is_ok()) && (head == b"\x7fELF" || head.starts_with(b"#!"))
 }
 
+/// Whether another program of a Linux system opens a file called `name` as an app: Java, or LÖVE for games made with it.
+pub fn is_opened_by_a_program(name: &str) -> bool {
+    let name = name.to_lowercase();
+    name.ends_with(".jar") || name.ends_with(".love")
+}
+
 /// `setup…`, `…-installer` and the like; `stem` is in lower case.
 fn says_installer(stem: &str) -> bool {
     ["setup", "install", "autorun"].iter().any(|w| stem.starts_with(w)) || ["setup", "install", "installer"].iter().any(|w| stem.ends_with(w))
@@ -124,9 +162,18 @@ pub fn is_installer_name(name: &str) -> bool {
     match windows_file(name) {
         Some(WindowsFile::Installer) => is_program_name(&format!("{}exe", &name[..name.len() - 3])),
         Some(WindowsFile::Program) => is_program_name(name) && exe_stem(name).is_some_and(|s| says_installer(&s)),
-        Some(WindowsFile::Script) => false,
+        Some(WindowsFile::Script) => is_installing_script(name),
         None => is_linux_installer_name(name),
     }
+}
+
+/// `setup.bat`, `install game.cmd`, `Extract_me.bat`; not one that sets up something else than the app.
+fn is_installing_script(name: &str) -> bool {
+    let name = name.to_lowercase();
+    let stem = name.rsplit_once('.').map_or(name.as_str(), |(stem, _)| stem);
+    let word = |w: &str| matches!(w, "setup" | "install" | "installer" | "unpack" | "extract");
+    let other = ["redist", "directx", "driver", "dotnet", "service"];
+    stem.split(|c: char| !c.is_alphanumeric()).any(word) && !other.iter().any(|o| stem.contains(o))
 }
 
 /// Whether starting the file `name` sets something up: an installer, an uninstaller, or the setup of a runtime.
@@ -134,7 +181,7 @@ pub fn sets_something_up(name: &str) -> bool {
     match windows_file(name) {
         Some(WindowsFile::Program) => is_installer_name(name) || !is_program_name(name),
         Some(WindowsFile::Installer) => true,
-        _ => is_installer_name(name),
+        _ => is_installer_name(name) || is_registry_file(name),
     }
 }
 
@@ -143,8 +190,9 @@ pub fn installed_name(installer: &str) -> String {
     let stem = exe_stem(installer)
         .or_else(|| installer.to_lowercase().strip_suffix(".msi").map(str::to_string))
         .or_else(|| linux_stem(installer))
+        .or_else(|| windows_file(installer).map(|_| installer[..installer.len() - 4].to_lowercase()))
         .unwrap_or_else(|| installer.to_lowercase());
-    stem.split(|c: char| !c.is_alphanumeric()).filter(|w| !matches!(*w, "" | "setup" | "install" | "installer" | "autorun" | "x64" | "x86" | "64" | "32" | "64bit" | "32bit" | "win" | "windows" | "linux" | "gog")).collect::<Vec<_>>().join("-")
+    stem.split(|c: char| !c.is_alphanumeric()).filter(|w| !matches!(*w, "" | "setup" | "install" | "installer" | "autorun" | "unpack" | "extract" | "x64" | "x86" | "64" | "32" | "64bit" | "32bit" | "win" | "windows" | "linux" | "gog")).collect::<Vec<_>>().join("-")
 }
 
 /// Kinds of file an installer unpacks (its archives), by their ending.
@@ -153,8 +201,8 @@ const PART_ENDINGS: &[&str] = &["bin", "cab", "hdr", "inx", "msi", "mst", "msp",
 /// Whether the file `name` next to the installer `exe` is one of its data files. An installer with a name of its own
 /// (`setup_some_game.exe`) has only the parts that start with that name; for a plain `setup.exe` every archive counts.
 pub fn is_installer_part(exe: &str, name: &str) -> bool {
-    // (An installer for Linux is one file.)
-    if !is_installer_name(exe) || windows_file(exe).is_none() {
+    // (An installer for Linux is one file, and what a script unpacks is known to nobody else.)
+    if !is_installer_name(exe) || matches!(windows_file(exe), None | Some(WindowsFile::Script)) {
         return false;
     }
     let name = name.to_lowercase();
@@ -182,6 +230,24 @@ pub enum NotAProgram {
     Package,
     /// It only says where the app is.
     Shortcut,
+}
+
+impl NotAProgram {
+    /// What to do instead of adding it (on `windows`, or on Linux).
+    pub fn instead(self, windows: bool) -> &'static str {
+        match self {
+            NotAProgram::Archive if windows => "zts cannot unpack this kind of archive. Extract it first (7-Zip can open most of them), then add the extracted folder.",
+            NotAProgram::Archive => "zts cannot unpack this kind of archive. Extract it first, then add the extracted folder.",
+            NotAProgram::Disc if windows => "This is a disc image of a kind that zts cannot open. If Windows opens it as a drive with a double-click, add the setup.exe on that drive.",
+            NotAProgram::Disc => "This is a disc image of a kind that zts cannot open. Extract it first, then add the extracted folder.",
+            NotAProgram::Unfinished => "This download is not finished. Wait until it is complete, or download it again.",
+            NotAProgram::Torrent => "This is only the torrent file. Download the app with it first, then add what was downloaded.",
+            NotAProgram::Package if windows => "zts cannot open this kind of package. Look for a version of the app that comes as an .exe file.",
+            NotAProgram::Package => "zts cannot open this kind of package. Look for a version of the app that comes as an AppImage or an archive, or for its Windows .exe file.",
+            NotAProgram::Shortcut if windows => "This is only a shortcut to an app. Right-click it, choose Open file location, and add the app's .exe file from there, or its whole folder.",
+            NotAProgram::Shortcut => "This is only a shortcut to an app. Add the app's own file, or its whole folder.",
+        }
+    }
 }
 
 /// What a file called `name` is when it is certainly not a program. `None` says nothing: it may be one.
@@ -231,12 +297,23 @@ const HELPER_WORDS: &[&str] = &["server", "utility", "config", "settings", "opti
 /// Whether the program `file` is one that comes with a game, by its name.
 pub fn is_helper_name(file: &str) -> bool {
     let name = file.to_lowercase().replace(|c: char| !c.is_alphanumeric(), "");
-    HELPER_WORDS.iter().any(|w| name.contains(w))
+    HELPER_WORDS.iter().any(|w| name.contains(w)) || is_unpacker(file) || exe_stem(file).is_some_and(|stem| DOS_HELPERS.contains(&stem.as_str()))
+}
+
+/// What comes with a DOS game: programs that give it more memory, and the one that asks for the sound card.
+const DOS_HELPERS: &[&str] = &["dos4gw", "dos32a", "cwsdpmi", "cwsdpr0", "pmodew", "rtm", "32rtm", "dpmi16bi", "emm386", "setsound", "sndsetup", "univbe"];
+
+/// Programs that a script of an installer unpacks and patches with, without the number at the end of their names.
+const UNPACKERS: &[&str] = &["7z", "7za", "7zr", "rar", "unrar", "winrar", "zip", "unzip", "arc", "unarc", "freearc", "xdelta", "bspatch", "hpatchz", "jptch", "precomp", "srep", "xtool", "lzma", "zstd", "oggdec", "flac", "quickbms", "hjsplit"];
+
+/// Whether the program `file` only unpacks what lies next to it, by its name (`arc.exe`, `xdelta3.exe`).
+pub fn is_unpacker(file: &str) -> bool {
+    exe_stem(file).is_some_and(|stem| UNPACKERS.contains(&stem.trim_end_matches(|c: char| c.is_ascii_digit())))
 }
 
 /// `programs` (what an installer put in the box of `title`) with the likeliest game first: the one named like its own
 /// folder or like the title (or the script a Linux installer writes to start it), then the others as they came, then what
-/// is a helper by its name. Only the order changes.
+/// is a helper by its name or a script. Only the order changes.
 pub fn best_first(mut programs: Vec<String>, title: &str) -> Vec<String> {
     let plain = |s: &str| s.to_lowercase().chars().filter(|c| c.is_alphanumeric()).collect::<String>();
     let title = plain(title);
@@ -250,7 +327,7 @@ pub fn best_first(mut programs: Vec<String>, title: &str) -> Vec<String> {
             0
         } else if !stem.is_empty() && (stem == title || parts.iter().skip(1).any(|folder| plain(folder) == stem)) {
             1
-        } else if is_installer_name(file) || is_helper_name(file) {
+        } else if is_installer_name(file) || is_helper_name(file) || windows_file(file) == Some(WindowsFile::Script) {
             3
         } else {
             2
@@ -259,9 +336,155 @@ pub fn best_first(mut programs: Vec<String>, title: &str) -> Vec<String> {
     programs
 }
 
+/// `line` cut at its spaces, but for what is between quotation marks. A backslash is a letter: Windows' paths have them.
+pub fn words(line: &str) -> crate::Result<Vec<String>> {
+    let (mut all, mut word, mut quote) = (Vec::new(), None::<String>, None);
+    for c in line.chars() {
+        match quote {
+            Some(q) if c == q => quote = None,
+            None if c == '"' || c == '\'' => {
+                quote = Some(c);
+                word.get_or_insert_default();
+            }
+            None if c.is_whitespace() => all.extend(word.take()),
+            _ => word.get_or_insert_default().push(c),
+        }
+    }
+    if quote.is_some() {
+        return Err(crate::ZtsError::Usage(format!("a quotation mark is missing in {}", crate::quoted(line))));
+    }
+    all.extend(word);
+    Ok(all)
+}
+
+/// `args` as they are typed on one line: [`words`] takes it apart again.
+pub fn as_typed(args: &[String]) -> String {
+    let piece = |text: &str| if text.contains('"') { format!("'{text}'") } else { format!("\"{text}\"") };
+    let quoted = |arg: &String| match arg {
+        arg if !arg.is_empty() && !arg.contains(|c: char| c.is_whitespace() || c == '"' || c == '\'') => arg.clone(),
+        // (One with both kinds of quotation marks is put together from pieces.)
+        arg if arg.contains('"') && arg.contains('\'') => arg.split_inclusive('"').map(|part| part.strip_suffix('"').map_or_else(|| piece(part), |before| format!("{}'\"'", piece(before)))).collect(),
+        arg => piece(arg),
+    };
+    args.iter().map(quoted).collect::<Vec<_>>().join(" ")
+}
+
+/// How many running programs are named.
+const MAX_NAMED: usize = 20;
+/// What makes an app run on Linux, by its name.
+const MACHINERY: &[&str] = &["bwrap", "zts", "zts-init", "wine", "wine64", "wine-preloader", "wine64-preloader", "wineserver", "gamescope", "gamescope-wl", "gamescopereaper", "xwayland", "pw-cat", "pacat", "sh", "bash", "dash", "env"];
+/// Parts of Windows (and of Wine) that are started next to every app, by their name in `C:\Windows\System32`.
+const WINDOWS_SERVICES: &[&str] =
+    &["services", "winedevice", "plugplay", "svchost", "rpcss", "explorer", "conhost", "start", "wineboot", "winemenubuilder", "tabtip", "dllhost", "ctfmon", "winedbg", "taskhostw"];
+
+/// The programs among `processes` (each with its command line, the program first), each once: without what makes them
+/// run (Wine and Sandboxie, their services, the shell a start script needs).
+pub fn names_of_running(processes: impl IntoIterator<Item = Vec<String>>) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    for line in processes {
+        let Some(name) = name_of_running(&line) else { continue };
+        if names.len() < MAX_NAMED && !names.iter().any(|n| n.eq_ignore_ascii_case(&name)) {
+            names.push(name);
+        }
+    }
+    names
+}
+
+fn name_of_running(line: &[String]) -> Option<String> {
+    let last = |path: &str| path.rsplit(['/', '\\']).next().unwrap_or_default().to_string();
+    let path = line.first()?;
+    let mut name = last(path);
+    if matches!(name.as_str(), "sh" | "bash" | "dash") {
+        name = last(line.get(1).filter(|script| !script.starts_with('-'))?);
+    }
+    let (low, folder) = (name.to_lowercase(), path[..path.len() - last(path).len()].to_lowercase());
+    let service = low.strip_suffix(".exe").is_some_and(|stem| WINDOWS_SERVICES.contains(&stem)) && matches!(folder.as_str(), "c:\\windows\\system32\\" | "c:\\windows\\syswow64\\" | "c:\\windows\\");
+    let sandboxie = (folder.ends_with("\\sandboxie-plus\\") || folder.ends_with("\\sandboxie\\")) && (low.starts_with("sandboxie") || low == "start.exe");
+    let sandbox = folder == "/run/zts/" || sandboxie || low.starts_with("zts-probe");
+    let service = service || (low == "rundll32.exe" && line.get(1).is_some_and(|what| what == "setupapi,InstallHinfSection"));
+    let name = crate::report::plain(&name);
+    (!name.is_empty() && !service && !sandbox && !MACHINERY.contains(&low.as_str())).then_some(name)
+}
+
+/// The one of `programs` (whole paths) that `typed` is the end of: `update.exe`, or `Game\update.exe` where there are
+/// two. `None`: there is none, so `typed` is taken as it is.
+pub fn by_name(programs: &[String], typed: &str) -> crate::Result<Option<String>> {
+    let plain = |path: &str| path.replace('\\', "/");
+    let typed = plain(typed);
+    let ends_so = |path: &str, wanted: &str| path.strip_suffix(wanted).is_some_and(|before| before.is_empty() || before.ends_with('/'));
+    if typed.is_empty() || programs.iter().any(|p| plain(p) == typed) {
+        return Ok(None);
+    }
+    let mut found: Vec<&String> = programs.iter().filter(|p| ends_so(&plain(p), &typed)).collect();
+    if found.is_empty() {
+        found = programs.iter().filter(|p| ends_so(&plain(p).to_lowercase(), &typed.to_lowercase())).collect();
+    }
+    match found[..] {
+        [] => Ok(None),
+        [one] => Ok(Some(one.clone())),
+        _ => Err(crate::ZtsError::Usage(format!("there is more than one {typed}; take one of these:\n{}", found.iter().map(|p| format!("  {p}")).collect::<Vec<_>>().join("\n")))),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_program_is_found_by_the_end_of_its_path() {
+        let all = ["C:\\Games\\G\\Game.exe", "C:\\Games\\G\\bin\\update.exe", "Z:\\app\\b\\t9.exe", "tools/patch.exe", "old/tools/patch.exe", "bin/start", "bin/Start"].map(String::from);
+        let one = |typed: &str| by_name(&all, typed).unwrap();
+        assert_eq!(one("t9.exe").as_deref(), Some("Z:\\app\\b\\t9.exe"));
+        assert_eq!(one("BIN/Update.exe").as_deref(), Some("C:\\Games\\G\\bin\\update.exe"));
+        assert_eq!(one("old\\tools\\patch.exe"), None, "that is the whole path already");
+        assert_eq!(one("Start").as_deref(), Some("bin/Start"), "as it was typed, before any other spelling");
+        for none in ["pdate.exe", "gone.exe", "", "C:\\Games\\H\\Game.exe"] {
+            assert_eq!(one(none), None, "{none}");
+        }
+        assert_eq!(one("tools/patch.exe"), None, "a whole path is meant as such, though another one ends like it");
+        let e = by_name(&all, "patch.exe").unwrap_err().to_string();
+        assert!(e.contains("  tools/patch.exe\n  old/tools/patch.exe"), "{e}");
+    }
+
+    /// The names are for someone who wonders what is still going on in there: the programs, without what makes them run.
+    #[test]
+    fn the_running_programs_are_named_without_what_makes_them_run() {
+        let names = |processes: &[&[&str]]| names_of_running(processes.iter().map(|p| p.iter().map(|a| a.to_string()).collect()));
+        let wine: &[&[&str]] = &[
+            &["/usr/bin/bwrap", "--unshare-user"],
+            &["/run/zts/init", "--ctl", "/run/zts/ctl.sock"],
+            &["/usr/lib/wine/../../bin/wineserver"],
+            &["C:\\windows\\system32\\services.exe"],
+            &["C:\\windows\\system32\\explorer.exe", "/desktop"],
+            &["C:\\windows\\system32\\winedevice.exe"],
+            // Wine setting itself up.
+            &["C:\\windows\\syswow64\\rundll32.exe", "setupapi,InstallHinfSection", "Wow64Install", "128"],
+            &["Z:\\app\\setup.exe", "/VERYSILENT"],
+            &["C:\\users\\player\\Temp\\is-1.tmp\\setup.tmp", "/SL5=..."],
+            &["C:\\Games\\Space Valley\\svhelper.exe", "run"],
+            &["C:\\Games\\Space Valley\\SVHelper.exe"],
+        ];
+        assert_eq!(names(wine), ["setup.exe", "setup.tmp", "svhelper.exe"]);
+        let native: &[&[&str]] = &[&["/bin/sh", "./start.sh"], &["/app/game.x86_64", "-windowed"], &["sh", "-c", "sleep 1"], &["/usr/bin/gamescope"], &["Xwayland", ":1"], &["/usr/bin/pw-cat"], &[]];
+        assert_eq!(names(native), ["start.sh", "game.x86_64"]);
+        let windows: &[&[&str]] = &[
+            &["C:\\Program Files\\Sandboxie-Plus\\SandboxieRpcSs.exe"],
+            &["C:\\Program Files\\Sandboxie-Plus\\SandboxieDcomLaunch.exe"],
+            &["C:\\Windows\\System32\\conhost.exe"],
+            &["C:\\Windows\\System32\\cmd.exe"],
+            // What only calls itself like a part of Windows is named.
+            &["C:\\Games\\x\\svchost.exe"],
+        ];
+        assert_eq!(names(windows), ["cmd.exe", "svchost.exe"]);
+    }
+
+    /// A program writes its own command line, and the names end up in a terminal.
+    #[test]
+    fn a_running_program_cannot_write_into_the_terminal_with_its_name() {
+        let name = names_of_running([vec!["/app/ga\x1b[2Jme".to_string()]]);
+        assert_eq!(name, ["ga[2Jme"]);
+        assert_eq!(names_of_running((0..500).map(|i| vec![format!("/app/{i}")])).len(), MAX_NAMED);
+    }
 
     #[test]
     fn a_game_is_offered_and_what_comes_with_it_is_not() {
@@ -325,7 +548,17 @@ mod tests {
         for (name, what) in [("Game.exe", WindowsFile::Program), ("Tool-1.2-x64.MSI", WindowsFile::Installer), ("play.bat", WindowsFile::Script), ("run.CMD", WindowsFile::Script)] {
             assert_eq!(windows_file(name), Some(what), "{name}");
         }
-        for name in ["game", "exe", "readme.txt", "x.ps1", "x.lnk", "x.dll"] {
+        // What a DOS game brings along to use more memory is not the game.
+        for helper in ["DOS4GW.EXE", "cwsdpmi.exe", "RTM.EXE", "32rtm.exe", "SETSOUND.EXE"] {
+            assert!(is_helper_name(helper), "{helper}");
+        }
+        assert!(!is_helper_name("tyrian2.exe") && !is_helper_name("rtmaster.exe"));
+        // DOS games; and what downloads have in them that only looks like one.
+        for path in ["GAME.COM", "My Old Game v1.2/GAME.COM", "C:\\My Old Games\\GAME.COM"] {
+            assert_eq!(windows_file(path), Some(WindowsFile::Program), "{path}");
+        }
+        assert!(is_program_name("START.COM") && is_installer_name("INSTALL.COM"));
+        for name in ["game", "exe", "readme.txt", "x.ps1", "x.lnk", "x.dll", "www.site.com", "free-games.com", ".com"] {
             assert_eq!(windows_file(name), None, "{name}");
         }
         assert!(is_installer_name("Tool-1.2-x64.msi") && !is_installer_name("vc_redist.msi"));
@@ -333,6 +566,10 @@ mod tests {
         assert!(is_installer_part("Tool.msi", "Data1.cab") && !is_installer_part("Tool.msi", "Tool.exe") && !is_installer_part("Tool.msi", "Other.msi"));
         // What an installer put in the box: a script or an .msi there is not the game.
         assert!(!is_program_name("play.bat") && !is_program_name("Tool.msi"));
+        // Entries for the registry are no program, and zts can import them.
+        assert!(windows_file("fix.reg").is_none() && is_registry_file("My Fix.REG") && !is_registry_file("reg") && !is_registry_file("fix.reg.txt"));
+        assert!(runs_once("fix.reg") && runs_once("a.bat") && !runs_once("a.txt"));
+        assert!(sets_something_up("fix.reg"), "it may name a program to start with Windows");
     }
 
     #[test]
@@ -342,6 +579,27 @@ mod tests {
         }
         for no in ["game.exe", "unins000.exe", "Uninstall.exe", "setup.bin", "QuickSFV.EXE", "dxwebsetup.exe", "vcredist_setup.exe"] {
             assert!(!is_installer_name(no), "{no}");
+        }
+    }
+
+    /// Small repacks unpack themselves with a script.
+    #[test]
+    fn a_script_that_installs_is_known_by_its_name() {
+        for yes in ["setup.bat", "Install.cmd", "install game.bat", "1-Setup.BAT", "UNPACK.bat", "Extract_me.bat", "Game Installer.cmd"] {
+            assert!(is_installer_name(yes), "{yes}");
+        }
+        for no in ["play.bat", "uninstall.bat", "Verify BIN files.bat", "install_vcredist.bat", "install directx.cmd", "setup driver.bat", "installed.bat"] {
+            assert!(!is_installer_name(no), "{no}");
+        }
+        assert_eq!(installed_name("setup.bat"), "");
+        assert_eq!(installed_name("install some game.cmd"), "some-game");
+        // What it unpacks is known to nobody but the script.
+        assert!(!is_installer_part("setup.bat", "data.bin") && !is_installer_part("setup.bat", "data1.cab"));
+        for yes in ["arc.exe", "UnRAR.exe", "7z.exe", "xdelta3.exe", "srep64.exe"] {
+            assert!(is_unpacker(yes) && is_helper_name(yes), "{yes}");
+        }
+        for no in ["Arcade.exe", "arc.dll", "game.exe", "rarity.exe"] {
+            assert!(!is_unpacker(no), "{no}");
         }
     }
 
@@ -389,6 +647,13 @@ mod tests {
         assert!(!is_installer_part("game.exe", "fg-01.bin"), "not an installer");
     }
 
+    #[test]
+    fn a_script_from_an_installer_is_offered_after_the_programs() {
+        assert!(is_offered("Game.exe") && is_offered("Play Game.bat") && is_offered("run.CMD"));
+        assert!(!is_offered("unins000.exe") && !is_offered("Uninstall.bat") && !is_offered("notes.txt") && !is_offered("runtime.msi"));
+        assert_eq!(ordered("other", &["C:\\Games\\G\\G.bat", "C:\\Games\\G\\engine.exe"])[0], "C:\\Games\\G\\engine.exe");
+    }
+
     fn ordered(title: &str, programs: &[&str]) -> Vec<String> {
         best_first(programs.iter().map(|p| p.to_string()).collect(), title)
     }
@@ -407,5 +672,21 @@ mod tests {
         let same = ["C:\\G\\a.exe", "C:\\G\\b.exe", "C:\\G\\deep\\c.exe"];
         assert_eq!(ordered("x", &same), same);
         assert_eq!(ordered("مرحبا", &same), same, "a title without latin letters matches nothing by accident");
+    }
+
+    #[test]
+    fn options_are_split_like_a_command_line_and_backslashes_are_letters() {
+        let words = |line: &str| words(line).unwrap();
+        assert_eq!(words("  -windowed   -w 1280 "), ["-windowed", "-w", "1280"]);
+        assert_eq!(words(r#"-config "C:\My Games\a.ini" -name='a "b"' "" "#), ["-config", r"C:\My Games\a.ini", r#"-name=a "b""#, ""]);
+        assert!(words("").is_empty());
+        assert!(super::words("-name \"a").unwrap_err().to_string().contains("quotation mark"));
+    }
+
+    #[test]
+    fn options_are_shown_the_way_they_can_be_typed_again() {
+        let args = ["-windowed", "two words", "", "it's", "a \"b\" c", "both ' and \"", "\"'", "-path=C:\\Games\\"].map(String::from);
+        assert_eq!(words(&as_typed(&args)).unwrap(), args, "{}", as_typed(&args));
+        assert_eq!(as_typed(&args[..2]), "-windowed \"two words\"");
     }
 }

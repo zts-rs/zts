@@ -70,19 +70,86 @@ pub fn is_disc_drive(root: &Path) -> bool {
     }
 }
 
+/// What the disc (or the image of one) is called that is open as the folder `folder` itself.
+#[cfg(target_os = "linux")]
+pub fn disc_label(folder: &Path) -> Option<String> {
+    let folder = std::fs::canonicalize(folder).ok()?;
+    let device = disc_device(&std::fs::read_to_string("/proc/self/mountinfo").ok()?, &folder)?;
+    label_of(Path::new(&device), Path::new("/dev/disk/by-label"))
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn disc_label(_: &Path) -> Option<String> {
+    None
+}
+
+/// The device of the disc at `folder`, by the kernel's list of what is mounted where.
+#[cfg(target_os = "linux")]
+fn disc_device(mounts: &str, folder: &Path) -> Option<String> {
+    let one = |line: &str| {
+        let (before, after) = line.split_once(" - ")?;
+        let (at, mut on) = (before.split(' ').nth(4)?, after.split(' '));
+        (matches!(on.next()?, "iso9660" | "udf") && Path::new(&at.replace("\\040", " ")) == folder).then(|| on.next().map(String::from))?
+    };
+    mounts.lines().find_map(one)
+}
+
+/// The name of the link in `labels` that leads to `device`. (What cannot be in such a name is written `\x20`.)
+#[cfg(target_os = "linux")]
+fn label_of(device: &Path, labels: &Path) -> Option<String> {
+    let device = std::fs::canonicalize(device).ok()?;
+    let link = std::fs::read_dir(labels).ok()?.flatten().find(|link| std::fs::canonicalize(link.path()).is_ok_and(|to| to == device))?;
+    let name = link.file_name().into_string().ok()?;
+    let mut parts = name.split("\\x");
+    let mut label = parts.next()?.as_bytes().to_vec();
+    for part in parts {
+        let (code, rest) = part.split_at_checked(2)?;
+        label.push(u8::from_str_radix(code, 16).ok()?);
+        label.extend(rest.as_bytes());
+    }
+    String::from_utf8(label).ok()
+}
+
 /// `bytes` for a person: `734 MB`, `45.2 GB`.
 pub fn readable_size(bytes: u64) -> String {
     const GB: u64 = 1_000_000_000;
     if bytes >= GB {
         format!("{:.1} GB", bytes as f64 / GB as f64)
     } else {
-        format!("{} MB", bytes.div_ceil(1_000_000))
+        // (What is there at all is not nothing.)
+        format!("{} MB", ((bytes + 500_000) / 1_000_000).max(u64::from(bytes > 0)))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An .iso that was opened in a file manager, or a disc in its drive.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_disc_that_is_open_as_a_folder_has_a_name() {
+        let mounts = "29 1 0:26 / / rw,relatime shared:1 - btrfs /dev/nvme0n1p2 rw\n\
+            71 29 7:0 / /run/media/me/Space\\040Valley\\0402 ro,nosuid shared:9 - iso9660 /dev/loop0 ro\n\
+            72 29 11:0 / /media/dvd ro - udf /dev/sr0 ro\n\
+            73 29 8:1 / /media/stick rw - vfat /dev/sda1 rw\n";
+        assert_eq!(disc_device(mounts, Path::new("/run/media/me/Space Valley 2")).as_deref(), Some("/dev/loop0"));
+        assert_eq!(disc_device(mounts, Path::new("/media/dvd")).as_deref(), Some("/dev/sr0"));
+        for other in ["/", "/media/stick", "/media/dvd/sub", "/run/media/me"] {
+            assert_eq!(disc_device(mounts, Path::new(other)), None, "{other}");
+        }
+        // What udev calls the disc: a link with that name to the device.
+        let dir = std::env::temp_dir().join(format!("zts-labels-{}", crate::canary::random_token()));
+        std::fs::create_dir_all(dir.join("by-label")).unwrap();
+        for device in ["loop0", "sr0"] {
+            std::fs::write(dir.join(device), "").unwrap();
+        }
+        std::os::unix::fs::symlink("../loop0", dir.join(r"by-label/Space\x20V\xc3\xa4lley")).unwrap();
+        assert_eq!(label_of(&dir.join("loop0"), &dir.join("by-label")).as_deref(), Some("Space Välley"));
+        assert_eq!(label_of(&dir.join("sr0"), &dir.join("by-label")), None);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(disc_label(&std::env::temp_dir()), None);
+    }
 
     #[test]
     fn the_room_on_a_drive_is_known_and_a_folder_that_is_not_there_has_none() {
@@ -96,6 +163,8 @@ mod tests {
     fn sizes_are_readable() {
         assert_eq!(readable_size(1), "1 MB");
         assert_eq!(readable_size(734_000_000), "734 MB");
+        // As the launcher says it.
+        assert_eq!((readable_size(136_314_880), readable_size(136_500_000), readable_size(0)), ("136 MB".into(), "137 MB".into(), "0 MB".into()));
         assert_eq!(readable_size(45_240_000_000), "45.2 GB");
     }
 }

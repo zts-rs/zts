@@ -7,11 +7,11 @@
 
 use std::collections::BTreeSet;
 
-use zts_core::store::{WIN_APPS, WIN_PRIVATE};
+use zts_core::store::{WIN_APPS, WIN_PRIVATE, WIN_UNPACKED};
 
 use crate::boxcfg::{
-    box_root, check_store_root, level_rules, report_pipe_grant, sandboxie_inis, steam_dirs, BoxConfig, BoxInput, CLOSED_IPC, CLOSED_KEYS, CLOSED_PIPES, NETWORK_DEVICES,
-    PATH_SETTINGS, REDIRECTOR_DEVICES, REMOVABLE_DEVICE_PATTERNS, REPORT_PIPE_PREFIX, REPORT_PIPE_TOKEN_LEN, SCALAR_SETTINGS, OFF_SWITCHES,
+    box_root, check_store_root, closed_removable, closed_volumes, level_rules, report_pipe_grant, sandboxie_inis, steam_dirs, BoxConfig, BoxInput, CLOSED_IPC, CLOSED_KEYS, CLOSED_PIPES, NETWORK_DEVICES,
+    PATH_SETTINGS, REDIRECTOR_DEVICES, REPORT_PIPE_PREFIX, REPORT_PIPE_TOKEN_LEN, SCALAR_SETTINGS, OFF_SWITCHES,
 };
 use crate::host::{HostFs, HostInfo, VolumeKind};
 use crate::winpath;
@@ -627,6 +627,7 @@ pub fn audit_applied(generated: &BoxConfig, applied: &AppliedConfig, input: &Box
     required.extend(host.browsers.iter().cloned());
     let store = winpath::norm(&input.store_root);
     required.push(winpath::join(&store, WIN_PRIVATE));
+    required.push(winpath::join(&store, WIN_UNPACKED));
     for sib in &input.siblings {
         required.push(winpath::join(&winpath::join(&store, WIN_APPS), sib));
         required.push(box_root(host, sib));
@@ -635,12 +636,7 @@ pub fn audit_applied(generated: &BoxConfig, applied: &AppliedConfig, input: &Box
     let mut write_only: Vec<String> = Vec::new();
     match &chain {
         Ok(chain) => {
-            let sys_dev = host.system_volume().map(|v| v.device.clone()).unwrap_or_default();
-            for v in &host.volumes {
-                if v.device != sys_dev && v.device != chain.volume_device {
-                    required.push(v.device.clone());
-                }
-            }
+            required.extend(closed_volumes(input, chain).cloned());
             match level_rules(input, chain, fs) {
                 Ok(l) => {
                     required.extend(l.closed);
@@ -656,6 +652,12 @@ pub fn audit_applied(generated: &BoxConfig, applied: &AppliedConfig, input: &Box
         let t = winpath::norm(t);
         if !closed.contains(&expected(&t)) || !closed.contains(&expected(&format!("{t}\\*"))) {
             p.push(format!("required rule missing: ClosedFilePath={t} and {t}\\*"));
+        }
+    }
+    let removable = closed_removable(input.disc.as_deref());
+    for t in &removable {
+        if !closed.contains(&expected(t)) {
+            p.push(format!("required rule missing: ClosedFilePath={t}"));
         }
     }
     let hidden: BTreeSet<String> = applied.box_values("WriteFilePath").map(spell).collect();
@@ -676,7 +678,7 @@ pub fn audit_applied(generated: &BoxConfig, applied: &AppliedConfig, input: &Box
     //    to (drive and device paths, namespace prefixes, UNC, registry hive
     //    spellings), and a file rule must not reach a link on the host.
     let mut file_trees: Vec<(String, bool)> = generated.closed_trees.iter().chain(&generated.write_only).chain(&required).chain(&write_only).flat_map(|t| tree_forms(t, host)).map(|t| (t, true)).collect();
-    file_trees.extend(CLOSED_PIPES.iter().chain(REMOVABLE_DEVICE_PATTERNS).map(|t| tree_of(t)));
+    file_trees.extend(CLOSED_PIPES.iter().copied().chain(removable.iter().map(String::as_str)).map(tree_of));
     let key_trees: Vec<(String, bool)> = CLOSED_KEYS.iter().flat_map(|k| key_forms(k, &host.sid)).map(|t| tree_of(&t)).collect();
     let ipc_trees: Vec<(String, bool)> = CLOSED_IPC.iter().map(|t| tree_of(t)).collect();
     for (src, key, val) in applied.all() {
@@ -878,6 +880,39 @@ mod tests {
         let applied = AppliedConfig { box_section: cfg.settings.clone(), global: vec![("FileRootPath".into(), "C:\\Sandbox\\%USER%\\%SANDBOX%".into())], templates: vec![] };
         let p = audit_applied(&cfg, &applied, &i, &fs);
         assert!(p.iter().any(|x| *x == format!("required rule missing: ClosedFilePath={sib_box} and {sib_box}\\*")), "{p:#?}");
+    }
+
+    /// The drive with the title's own disc is open, and only that one: an inherited rule for another one is refused.
+    #[test]
+    fn the_audit_knows_which_disc_drive_may_be_open() {
+        let (mut h, fs, _, _) = setup();
+        let volume = |n: u32| crate::host::Volume { guid: format!("cd{n}"), device: format!("\\Device\\CdRom{n}"), mount_points: vec![], kind: VolumeKind::CdRom, fs_name: "CDFS".into() };
+        h.volumes.extend([volume(0), volume(1)]);
+        let own = BoxInput { disc: Some("\\Device\\CdRom0".into()), ..input(&h, &default_store()) };
+        let cfg = generate(&own, &fs).unwrap();
+        let mut applied = AppliedConfig { box_section: cfg.settings.clone(), global: vec![], templates: vec![] };
+        for (_, v) in applied.box_section.iter_mut().filter(|(_, v)| v == "\\Device\\LanmanRedirector\\*") {
+            *v = "\\Device\\Mup\\*".into();
+        }
+        assert_eq!(audit_applied(&cfg, &applied, &own, &fs), Vec::<String>::new());
+        // The same rules are not enough for a title whose disc it is not.
+        let p = audit_applied(&cfg, &applied, &input(&h, &default_store()), &fs);
+        assert!(p.iter().any(|x| x.contains("missing: ClosedFilePath=\\Device\\CdRom0 and")) && p.iter().any(|x| x.ends_with("missing: ClosedFilePath=\\Device\\CdRom*")), "{p:#?}");
+        applied.global.push(("OpenFilePath".into(), "\\Device\\CdRom1\\*".into()));
+        let p = audit_applied(&cfg, &applied, &own, &fs);
+        assert!(p.len() == 1 && p[0].contains("inside a closed tree"), "{p:#?}");
+    }
+
+    #[test]
+    fn the_audit_requires_the_folder_of_unpacked_archives_to_be_closed() {
+        let (h, fs, _, _) = setup();
+        let i = input(&h, &default_store());
+        let mut cfg = generate(&i, &fs).unwrap();
+        let unpacked = format!("{}\\unpacked", default_store());
+        cfg.settings.retain(|(_, v)| !v.starts_with(&unpacked));
+        let applied = AppliedConfig { box_section: cfg.settings.clone(), global: vec![("FileRootPath".into(), "C:\\Sandbox\\%USER%\\%SANDBOX%".into())], templates: vec![] };
+        let p = audit_applied(&cfg, &applied, &i, &fs);
+        assert!(p.iter().any(|x| *x == format!("required rule missing: ClosedFilePath={unpacked} and {unpacked}\\*")), "{p:#?}");
     }
 
     #[test]
